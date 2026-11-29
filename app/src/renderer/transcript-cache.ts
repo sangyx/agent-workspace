@@ -40,7 +40,24 @@ export class TranscriptCache {
     this.value = next;
     for (const listener of this.listeners) listener(next);
   }
-  async load(taskId: string) {
+  /** In-flight full loads, so concurrent requests for the same conversation share one fetch. */
+  private inflight = new Map<string, Promise<void>>();
+  /**
+   * Loads a conversation once. After that, live updates (and resets, which force a reload) keep
+   * it current, so showing it again costs nothing: a full transcript can be many megabytes.
+   */
+  load(taskId: string, force = false): Promise<void> {
+    // A forced load (after a reset) always starts afresh; the newest request wins in fetch().
+    const running = this.inflight.get(taskId);
+    if (running && !force) return running;
+    if (!force && this.loaded.has(taskId) && Object.hasOwn(this.value, taskId)) return Promise.resolve();
+    const job = this.fetch(taskId).finally(() => {
+      if (this.inflight.get(taskId) === job) this.inflight.delete(taskId);
+    });
+    this.inflight.set(taskId, job);
+    return job;
+  }
+  private async fetch(taskId: string) {
     this.loaded.add(taskId);
     const request = { updates: new Map<string, TranscriptItem>() };
     this.pending.set(taskId, request);
@@ -59,7 +76,7 @@ export class TranscriptCache {
     }
   }
   async update(items: TranscriptItem[], resets: string[] = []) {
-    const reloads = [...new Set(resets)].filter((id) => this.loaded.has(id)).map((id) => this.load(id));
+    const reloads = [...new Set(resets)].filter((id) => this.loaded.has(id)).map((id) => this.load(id, true));
     const grouped = new Map<string, TranscriptItem[]>();
     for (const item of items) {
       if (!this.loaded.has(item.taskId)) continue;

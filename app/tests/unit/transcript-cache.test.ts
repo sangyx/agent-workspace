@@ -52,8 +52,14 @@ it('reuses stable full loads and preserves the order and removals of the authori
   const read = vi.fn().mockResolvedValueOnce(rows).mockResolvedValueOnce(structuredClone(rows)).mockResolvedValueOnce([item('2')]);
   const cache = new TranscriptCache(read);
   await cache.load('a'); const first = cache.value;
-  await cache.load('a'); expect(cache.value).toBe(first);
-  await cache.load('a'); expect(cache.value.a).toEqual([item('2')]); expect(cache.value.a[0]).toBe(rows[1]);
+  // Showing a loaded conversation again costs nothing: live updates keep it current.
+  await cache.load('a'); expect(read).toHaveBeenCalledTimes(1); expect(cache.value).toBe(first);
+  await cache.load('a', true); expect(cache.value).toBe(first);
+  await cache.load('a', true); expect(cache.value.a).toEqual([item('2')]); expect(cache.value.a[0]).toBe(rows[1]);
+  // Concurrent requests share one fetch.
+  const other = new TranscriptCache(vi.fn().mockResolvedValue(rows));
+  await Promise.all([other.load('b'), other.load('b'), other.load('b')]);
+  expect((other as any).read).toHaveBeenCalledTimes(1);
 });
 it('failed loads can retry and unsubscribed views receive no late updates', async () => {
   const late = deferred<TranscriptItem[]>();
