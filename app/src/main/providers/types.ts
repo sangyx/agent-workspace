@@ -134,6 +134,8 @@ export interface StartArgs {
   permissionMode?: PermissionMode;
   /** Main agent only: workspace tools it may call; the session is limited to these plus read-only tools. */
   tools?: WorkspaceTool[];
+  /** A working agent's tools for calling other agents, added next to its own (Claude Code and Codex). */
+  peerTools?: WorkspaceTool[];
   title: string;
 }
 

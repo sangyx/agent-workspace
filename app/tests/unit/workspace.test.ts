@@ -564,6 +564,40 @@ describe('worktrees', () => {
   });
 });
 
+describe('peer tools', () => {
+  it('let a working agent message, ask and hear back from another agent, never itself or the main agent', async () => {
+    const ws = open();
+    const project = await ws.addProject(repo(), 'lab');
+    const A = await ws.createTask({ projectId: project.projectId, provider: 'mock', name: 'Analysis agent · Lab', title: 'Plans', isolate: true, instruction: 'Draft the plan.' });
+    const B = await ws.createTask({ projectId: project.projectId, provider: 'mock', name: 'Execution agent · Lab', title: 'Runs', isolate: true, mockScript: 'work', instruction: 'Set up.' });
+    const idle = (id: string) => () => ['done', 'idle', 'waiting_for_user'].includes(ws.snapshot().tasks.find((t) => t.taskId === id)!.status);
+    await until(() => idle(A.taskId)() && idle(B.taskId)());
+    const { peerTools } = await import('../../src/main/peer-tools');
+    const tools = Object.fromEntries(peerTools(ws, ws.snapshot().tasks.find((t) => t.taskId === A.taskId)!).map((t) => [t.name, t]));
+
+    const list = await tools.list_workspace_agents.run({});
+    expect(list).toContain('Execution agent · Lab');
+    expect(list).not.toContain('Analysis agent · Lab —');
+    await expect(tools.send_to_agent.run({ agent: 'Analysis agent · Lab', message: 'hi' })).rejects.toThrow(/That is you/);
+
+    // ask_agent waits for the reply and returns it.
+    const answer = await tools.ask_agent.run({ agent: 'Execution agent · Lab', message: 'Run the plan in design/plan.md.', wait_minutes: 1 });
+    expect(answer).toMatch(/Execution agent · Lab replied:/);
+    const asked = ws.transcript(B.taskId).find((i) => i.role === 'user' && i.text.includes('Run the plan in design/plan.md.'));
+    expect(asked?.via).toBe('main');
+    expect(asked?.text).toContain('Message from agent "Analysis agent · Lab"');
+
+    // report_back: the target's next finished turn comes back to the caller as a message, once.
+    expect(await tools.send_to_agent.run({ agent: 'Execution agent · Lab', message: 'Start the full run.', report_back: true })).toMatch(/come back to you/);
+    await until(() => ws.transcript(A.taskId).some((i) => i.role === 'user' && i.text.startsWith('[Report from agent "Execution agent · Lab"]')));
+    await until(idle(B.taskId));
+    await ws.send(B.taskId, 'Anything else?', 'text');
+    await until(idle(B.taskId));
+    await settle(50);
+    expect(ws.transcript(A.taskId).filter((i) => i.text.startsWith('[Report from agent')).length).toBe(1);
+  });
+});
+
 describe('main agent tools', () => {
   it('see every agent, find them by name or role, and message them on the user’s behalf', async () => {
     const ws = open();

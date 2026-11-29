@@ -85,6 +85,27 @@ function mainAgentOptions(sdk: Awaited<ReturnType<typeof loadSdk>>, tools: Works
   };
 }
 
+/**
+ * A working agent's peer tools (peer-tools.ts): an extra in-process MCP server next to the CLI's own
+ * tools. Not pre-approved: each call goes through the session's permission mode like any other tool.
+ */
+function peerToolOptions(sdk: Awaited<ReturnType<typeof loadSdk>>, tools: WorkspaceTool[]) {
+  const server = sdk.createSdkMcpServer({
+    name: 'agents',
+    version: '1.0.0',
+    tools: tools.map((t) =>
+      sdk.tool(t.name, t.description, t.schema.shape, async (args: Record<string, unknown>) => {
+        try {
+          return { content: [{ type: 'text' as const, text: await t.run(args) }] };
+        } catch (error) {
+          return { content: [{ type: 'text' as const, text: (error as Error).message }], isError: true };
+        }
+      }),
+    ),
+  });
+  return { mcpServers: { agents: server } };
+}
+
 /** Entrypoints of saved sessions on this computer, from the first lines of each transcript. */
 async function localEntrypoints(ids: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
@@ -460,7 +481,7 @@ class ClaudeSession implements ProviderSession {
         // Claude in Chrome, as `claude --chrome`: its browser tools (deferred until used) drive the user's Chrome.
         ...(this.args.chrome ? { extraArgs: { chrome: null } } : {}),
         canUseTool: this.canUseTool,
-        ...(this.args.tools?.length ? mainAgentOptions(sdk, this.args.tools) : {}),
+        ...(this.args.tools?.length ? mainAgentOptions(sdk, this.args.tools) : this.args.peerTools?.length ? peerToolOptions(sdk, this.args.peerTools) : {}),
         stderr: () => {
           /* diagnostics may contain private tool arguments; never forwarded */
         },

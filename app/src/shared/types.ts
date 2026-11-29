@@ -72,6 +72,8 @@ export interface Task {
   statusSince?: string;
   /** Sub-agents of the latest turn, kept after it ends; replaced when the next turn starts. */
   subtasks?: SubtaskInfo[];
+  /** May call other agents (list, read, message, ask and wait) with the peer tools; set by the embedding app. */
+  peers?: boolean;
   projectId: string;
   title: string;
   provider: AgentProvider;

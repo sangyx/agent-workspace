@@ -222,6 +222,8 @@ export function createHostMethods({
         });
         if (!a.isolate) created.cwd = a.directory.path;
         created.permissionMode = mode;
+        // The embedding app may let this agent call other agents (peer tools); it keeps its own permissions.
+        if (a.peers === true) created.peers = true;
         if (a.effort && a.effort !== "default")
           await ws.setReasoningEffort(created.taskId, a.effort);
         if (a.instructions)
@@ -370,6 +372,20 @@ export function createHostMethods({
         await ws.respondAttention(item.id, a.decision, a.answers);
         ws.store.flush();
         return { ok: true };
+      }
+      case "peers": {
+        // Turn the peer tools on or off for an existing agent. They are part of the session, so an idle
+        // live session is closed and the next message resumes the same native conversation with them.
+        const t = task(a.id),
+          on = a.enabled !== false;
+        if (!!t.peers === on) return { peers: on, restarted: false };
+        if (["running", "starting"].includes(t.status))
+          throw Error("Wait for the agent to finish its turn before changing what it can call.");
+        t.peers = on || undefined;
+        ws.store.save();
+        ws.store.flush();
+        await ws.stop(t.taskId);
+        return { peers: on, restarted: true };
       }
       case "interrupt":
         cancelledTasks.add(a.id);

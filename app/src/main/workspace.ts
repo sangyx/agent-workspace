@@ -54,6 +54,7 @@ import { aliasFor, JsonStore } from './store';
 import { ALIAS_PROBLEM_TEXT, aliasProblem, normalizeAlias } from '../shared/agent-name';
 import { cleanLabel, labelLang, labelPrompt, labelRequest, labelRetry, needsNewLabel, titleLabel } from './label';
 import { MAIN_AGENT_PROMPT, pickMainProvider, workspaceTools } from './main-agent';
+import { PEER_TOOLS_NOTE, peerTools } from './peer-tools';
 import { gitRoot, WorktreeService } from './worktree';
 import { GROUPING_PROMPT, GROUPING_UPDATE_NOTE, GROUPING_VERSION, mergeGrouping, parseGrouping, turnsDigest, turnsOf, type MapGrouping } from '../shared/session-map';
 import { localPath, readLocal, readRemote, workDirs, type PreviewWhere } from './preview';
@@ -1288,6 +1289,8 @@ export class Workspace {
     this.changed();
 
     const isMain = task === this.store.data.mainAgent;
+    // Peer tools: only for agents the embedding app opted in, and only on the CLIs that take extra tools next to their own.
+    const peersOn = !isMain && !!task.peers && (task.provider === 'claude' || task.provider === 'codex' || task.provider === 'mock');
     const instructions = [instructionsFor(task, injected), rewindInstructions(this.store.transcript(taskId))].filter(Boolean).join('\n\n');
     const skills = isMain ? undefined : await this.skillsFor(task);
     const history: TranscriptItem[] = [];
@@ -1300,12 +1303,13 @@ export class Workspace {
         resumeNativeSessionId: resumeId,
         loadHistory: !!resumeId,
         // The main agent gets its role and the workspace tools; it never edits code itself.
-        developerInstructions: isMain ? [MAIN_AGENT_PROMPT, instructions].filter(Boolean).join('\n\n') : instructions,
+        developerInstructions: isMain ? [MAIN_AGENT_PROMPT, instructions].filter(Boolean).join('\n\n') : peersOn ? [instructions, PEER_TOOLS_NOTE].filter(Boolean).join('\n\n') : instructions,
         mockScript: task.mockScript,
         model: task.model,
         reasoningEffort: task.reasoningEffort,
         permissionMode: isMain ? 'ask' : this.permissionModeOf(task),
         tools: isMain ? workspaceTools(this) : undefined,
+        peerTools: peersOn ? peerTools(this, task) : undefined,
         skills,
         // As the interactive CLI has them (each use still asks first). The browser is the user's own
         // Chrome, on this Mac; the main agent only coordinates.
@@ -2585,6 +2589,7 @@ export class Workspace {
           break;
         }
         const text = event.finalText?.trim() ?? '';
+        this.reportToPeer(task, text);
         if (task === this.store.data.mainAgent) {
           task.status = 'done';
           task.unread = true;
@@ -3577,6 +3582,60 @@ export class Workspace {
         return `[${who}] ${clip(i.text, 1500)}`;
       })
       .join('\n\n');
+  }
+
+  // ---------------------------------------------------------------- peer tools (peer-tools.ts)
+
+  /** Callers waiting for an agent's next finished turn (send_to_agent with report_back). */
+  private peerReports = new Map<string, Set<string>>();
+
+  sendFromPeer(fromId: string, toId: string, text: string, opts: { interrupt?: boolean; reportBack?: boolean }) {
+    const from = this.task(fromId);
+    if (fromId === toId) return Promise.resolve({ ok: false, error: 'An agent cannot message itself.' });
+    if (toId === this.store.data.mainAgent?.taskId) return Promise.resolve({ ok: false, error: 'The main agent takes messages from the user only.' });
+    if (opts.reportBack) {
+      const set = this.peerReports.get(toId) ?? new Set<string>();
+      set.add(fromId);
+      this.peerReports.set(toId, set);
+    }
+    return this.send(toId, `[Message from agent "${from.name}"; reply in your normal way, it reads your answer]\n${text}`, 'main', { interrupt: opts.interrupt });
+  }
+
+  /** Sends an agent's finished turn back to the callers that asked for a report (each report is sent once). */
+  private reportToPeer(task: Task, text: string): void {
+    const callers = this.peerReports.get(task.taskId);
+    if (!callers?.size) return;
+    this.peerReports.delete(task.taskId);
+    for (const id of callers)
+      if (this.findTask(id)) void this.send(id, `[Report from agent "${task.name}"]\n${clip(text || task.summary || 'Finished the turn.', 6000)}`, 'main').catch(() => undefined);
+  }
+
+  async waitForTurn(taskId: string, timeoutMs: number): Promise<string | undefined> {
+    const since = Date.now();
+    const busy = () => {
+      const t = this.findTask(taskId);
+      return !!t && (['running', 'starting'].includes(t.status) || this.connecting.has(taskId));
+    };
+    let started = false;
+    while (Date.now() - since < timeoutMs) {
+      if (busy()) started = true;
+      else if (started || Date.now() - since > 5000) {
+        const t = this.findTask(taskId);
+        const reply = this.store
+          .transcript(taskId)
+          .filter((i) => i.role === 'assistant' && Date.parse(i.createdAt) >= since - 1000)
+          .map((i) => i.text)
+          .join('\n\n')
+          .trim();
+        return clip(reply || t?.summary || '', 8000);
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    return undefined;
+  }
+
+  turnOf(taskId: string): number {
+    return this.store.transcript(taskId).filter((i) => i.role === 'user').length;
   }
 
   sendFromMain(taskId: string, text: string, interrupt: boolean, withImages = false) {
