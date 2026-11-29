@@ -428,6 +428,8 @@ export function Sidebar({
             title={tr('New agent or research')}
             aria-haspopup="menu"
             onClick={(e) => {
+              // A host that turns research off (data-host-no-research) gets a plain "new agent" button.
+              if (document.documentElement.dataset.hostNoResearch === 'true') return onNewTask();
               const r = e.currentTarget.getBoundingClientRect();
               menu.open({
                 x: r.left,
