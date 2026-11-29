@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
@@ -26,6 +26,35 @@ const cancelled: RequestPermissionResponse = { outcome: { outcome: 'cancelled' }
 const authRequired = (error: unknown) => error instanceof RequestError && error.code === -32000;
 const modeIds: Record<PermissionMode, string> = { ask: 'default', edits: 'accept-edits', auto: 'auto' };
 const workspaceContext = /^<agent-workspace-context>[\s\S]*?<\/agent-workspace-context>\s*/;
+
+/**
+ * The physical path of a working folder (symlinks resolved). agy scopes "files in the workspace" by the
+ * session's cwd, so a logical path through a symlink (e.g. /home/me/Project -> /data/me/Project) puts
+ * every real edit path outside the workspace and Auto / Accept edits still ask. Cached per host+path.
+ */
+const physicalCache = new Map<string, string>();
+export async function physicalCwd(
+  cwd: string,
+  host?: string,
+  run: (host: string, command: string) => Promise<{ code: number; stdout: string }> = sshRun,
+): Promise<string> {
+  const key = `${host ?? ''}\0${cwd}`;
+  const known = physicalCache.get(key);
+  if (known) return known;
+  let resolved = cwd;
+  try {
+    if (host) {
+      const target = cwd === '~' ? '"$HOME"' : cwd.startsWith('~/') ? `"$HOME"/${shq(cwd.slice(2))}` : shq(cwd);
+      const r = await run(host, `cd -P -- ${target} && pwd`);
+      const line = r.code === 0 ? r.stdout.trim().split('\n').pop()?.trim() : undefined;
+      if (line?.startsWith('/')) resolved = line;
+    } else {
+      resolved = await realpath(cwd === '~' ? homedir() : cwd.startsWith('~/') ? join(homedir(), cwd.slice(2)) : cwd);
+    }
+  } catch { /* Unreachable or missing: keep the path as given. */ }
+  physicalCache.set(key, resolved);
+  return resolved;
+}
 
 function openClient(executable: string, cwd: string | undefined, handlers?: {
   update: (notification: SessionNotification) => void;
@@ -247,13 +276,22 @@ class AntigravitySession implements ProviderSession {
     try {
       const init = await this.transport.initialize();
       if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error('Antigravity uses an unsupported ACP protocol version.');
-      const args = { cwd: this.args.cwd, mcpServers: [] };
+      // The session's workspace is the physical folder (see physicalCwd); the task keeps showing its own path.
+      const logical = this.args.cwd;
+      const cwd = logical ? await physicalCwd(logical, this.args.host) : logical;
+      const args = { cwd, mcpServers: [] };
       const previous = this.id;
       this.loading = !!previous && (historyOnly || !!this.args.loadHistory);
       let session: SessionOptions;
       if (previous) {
         const request = { ...args, sessionId: previous };
-        session = await rpc.request(agent.session.load, request, timeout(25_000));
+        try {
+          session = await rpc.request(agent.session.load, request, timeout(25_000));
+        } catch (error) {
+          // Sessions created before this fix were saved under the logical path.
+          if (cwd === logical || authRequired(error)) throw error;
+          session = await rpc.request(agent.session.load, { ...request, cwd: logical }, timeout(25_000));
+        }
       } else {
         const created = await rpc.request<NewSessionResponse>(agent.session.new, args, timeout(25_000));
         this.id = created.sessionId;

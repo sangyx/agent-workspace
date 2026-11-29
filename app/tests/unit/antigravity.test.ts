@@ -138,3 +138,27 @@ require(${JSON.stringify(executable)});
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+// agy scopes "inside the workspace" by the session cwd: a symlinked project folder must become its real path.
+it('resolves the physical working folder for agy sessions, over SSH and locally, once per host and path', async () => {
+  const { physicalCwd } = await import('../../src/main/providers/antigravity');
+  const run = vi.fn(async (_host: string, _command: string) => ({ code: 0, stdout: 'Welcome banner\n/data/syx/BrandConcept\n' }));
+  expect(await physicalCwd('/home/me/BrandConcept', 'ut-test', run)).toBe('/data/syx/BrandConcept');
+  expect(await physicalCwd('/home/me/BrandConcept', 'ut-test', run)).toBe('/data/syx/BrandConcept');
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(run.mock.calls[0][1]).toBe("cd -P -- '/home/me/BrandConcept' && pwd");
+  // A host that fails keeps the path as given.
+  const failing = vi.fn(async (_host: string, _command: string) => ({ code: 1, stdout: '' }));
+  expect(await physicalCwd('/home/me/Other', 'ut-test', failing)).toBe('/home/me/Other');
+  // Locally: the real path of a symlink.
+  const { mkdtempSync, symlinkSync, realpathSync } = await import('node:fs');
+  const real = mkdtempSync(join(tmpdir(), 'amw-agy-real-'));
+  const link = join(tmpdir(), `amw-agy-link-${Date.now()}`);
+  symlinkSync(real, link);
+  try {
+    expect(await physicalCwd(link)).toBe(realpathSync(real));
+  } finally {
+    rmSync(link, { force: true });
+    rmSync(real, { recursive: true, force: true });
+  }
+});
