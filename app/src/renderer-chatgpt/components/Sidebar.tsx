@@ -122,7 +122,7 @@ export function Sidebar({
   const listedProjects = new Set(teamList.map((team) => team.project.projectId));
   for (const project of snapshot.projects) {
     if (!listedProjects.has(project.projectId)) {
-      live.push({ project, members: [], idle: [], counts: { waiting: 0, running: 0, failed: 0 }, active: true });
+      live.push({ project, members: [], idle: [], archived: [], counts: { waiting: 0, running: 0, failed: 0 }, active: true });
     }
   }
   const hasResearch=snapshot.projects.some(p=>p.kind==='research');

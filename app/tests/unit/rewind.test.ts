@@ -76,6 +76,6 @@ it('keeps a source worktree while a rewound conversation still uses it', async (
   const { task: branch } = ws.rewindTask(task.taskId, 'u2');
   const remove = vi.spyOn((ws as any).worktrees, 'removeIfClean');
   expect(branch.worktree).toBeUndefined();
-  expect(await ws.remove(task.taskId)).toContain('another conversation uses it');
+  expect(await ws.remove(task.taskId)).toContain('its worktree is kept'); // upstream: a removed agent's worktree always stays
   expect(remove).not.toHaveBeenCalled(); expect(ws.store.data.tasks).toContain(branch);
 });

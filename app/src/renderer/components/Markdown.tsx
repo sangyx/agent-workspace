@@ -1,6 +1,6 @@
-import { normalizeMathMarkdown, mathRemarkPlugins, mathRehypePlugins } from '../../../../packages/embedded-chat/src/math';
+import { normalizeMathMarkdown, mathRemarkPlugins, mathRehypePlugins } from '../math';
 import 'katex/dist/katex.min.css';
-import '../../../../packages/embedded-chat/src/math.css';
+import '../math.css';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
@@ -136,8 +136,7 @@ function remarkHtmlAsText() {
 const cjk = [remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough];
 const remarkPlugins = [...mathRemarkPlugins, remarkGfm, ...cjk, remarkBreaks, remarkHtmlAsText, remarkFilePaths];
 /** What the user wrote: their @-mentions show as chips too. */
-const userRemarkPlugins = (isAgent?: (ref: string) => boolean) =>
-  [...mathRemarkPlugins, remarkGfm, ...cjk, remarkBreaks, remarkHtmlAsText, [remarkMentions, isAgent], remarkFilePaths] as never;
+const userRemarkPlugins = (isAgent?: (ref: string) => boolean) => [...mathRemarkPlugins, remarkGfm, ...cjk, remarkBreaks, remarkHtmlAsText, [remarkMentions, isAgent], remarkFilePaths] as never;
 const rehypePlugins = [...mathRehypePlugins, [rehypeHighlight, { detect: false }]] as never;
 
 /** Streaming text re-renders at most this often; the final text renders at once. */

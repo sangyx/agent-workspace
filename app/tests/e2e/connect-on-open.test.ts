@@ -78,13 +78,13 @@ describe('connect on open', () => {
     expect(await rail()).toEqual(railBefore);
     expect((await invoke<Array<{ text: string }>>(page, 'transcript:get', { taskId: a.taskId })).length).toBeLessThanOrEqual(transcriptBefore);
 
-    // The set-aside one, opened from its team's idle row: not claimed, still set aside.
-    await page.getByTestId('team-idle').click();
+    // The archived one, opened from the Archived section: connected, still archived.
+    await page.getByTestId('team-archive-head').click();
     await row(b.alias).click();
     await page.waitForTimeout(1_000);
     expect((await snap(page)).connectedTaskIds).not.toContain(b.taskId);
     expect(visible(await task(b.taskId))).toEqual(before[b.taskId]);
-    await expect.poll(() => page.getByTestId('set-aside').getAttribute('aria-pressed')).toBe('true');
+    expect((await task(b.taskId)).setAside).toBe(true);
 
     // Messaged: that is using it (activity, back from set aside); the native session is resumed now.
     await page.getByTestId('composer-input').fill('One more thing.');
