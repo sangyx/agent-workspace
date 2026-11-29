@@ -611,8 +611,17 @@ export class AcpAdapter implements ProviderAdapter {
 
   /** The models a session of this CLI offered on that machine (ACP lists them per session). */
   async listModels(host?: string): Promise<ModelOption[]> {
-    const list = this.models.get(host ?? '');
-    if (!list) throw new Error(`${this.spec.label} lists its models once the agent has started.`);
+    const known = this.models.get(host ?? '');
+    if (known) return known;
+    // No agent has started yet: ask the CLI with a throwaway session in a scratch folder (no prompt sent).
+    const list = await this.oneOff(this.scratchDir(host), host, async (conn, caps) => {
+      const result = rec(await conn.rpc('session/new', { cwd: this.scratchDir(host), mcpServers: [] }, 60_000));
+      const id = str(result.sessionId);
+      if (id && rec(caps.sessionCapabilities).close !== undefined) await conn.rpc('session/close', { sessionId: id }, 5_000).catch(() => undefined);
+      return modelsOf(result)?.list;
+    }).catch(() => undefined);
+    if (!list?.length) throw new Error(`${this.spec.label} lists its models once the agent has started.`);
+    this.models.set(host ?? '', list);
     return list;
   }
 
@@ -833,7 +842,8 @@ class AcpSession implements ProviderSession {
       if (instructions && !sessionCaps.systemPrompt && !agyAppend) this.instructionsDue = instructions;
       this.readModes(result ?? {});
       this.readModels(result ?? {}, true);
-      await this.applyPermissionMode().catch(() => undefined);
+      // A mode the agent refused must show: otherwise Auto silently behaves like Ask.
+      await this.applyPermissionMode().catch((e: Error) => this.emit({ type: 'progress', text: `Permission mode not applied: ${e.message}` }));
       if (this.args.model && this.model && this.args.model !== this.model.current) await this.setModel(this.args.model).catch((e: Error) => this.emit({ type: 'progress', text: `Model not changed: ${e.message}` }));
       this.plan = planOf(result ?? {});
       this.emit({ type: 'sessionStarted', nativeSessionId: this.sessionId!, resumed });
