@@ -20,7 +20,9 @@ it('keeps conversation icons beside Projects and sorts expanded project conversa
     expect(await header.getByTestId('resume-session').count()).toBe(1);
     expect(await page.locator('.sidebar-tools').count()).toBe(0);
     expect(await page.getByTestId('add-project').count()).toBe(0);
+    // "+" opens a menu (New agent / New research), as upstream.
     await header.getByTestId('sidebar-new-task').click();
+    await page.getByRole('menuitem', { name: 'New agent', exact: true }).click();
     await page.getByRole('dialog').waitFor(); await page.keyboard.press('Escape');
     await header.getByTestId('resume-session').click();
     await page.getByRole('dialog').waitFor(); await page.keyboard.press('Escape');
@@ -28,8 +30,8 @@ it('keeps conversation icons beside Projects and sorts expanded project conversa
     if (await team.getByTestId('team-head').getAttribute('aria-expanded') !== 'true') await team.getByTestId('team-head').click();
     const ids = () => team.getByTestId('rail-item').evaluateAll(rows => rows.map(row => row.getAttribute('data-alias')));
     await expect.poll(ids).toEqual(['newest', 'middle', 'older']);
-    await team.getByTestId('team-idle').click();
-    await expect.poll(ids).toEqual(['newest', 'aside-recent', 'middle', 'older']);
+    // An archived (set aside) conversation waits in the Archived section, not in its project's rows.
+    expect(await ids()).not.toContain('aside-recent');
     const more = page.getByTestId('project-list-options');
     if (await more.count()) {
       await more.click(); await page.getByRole('menuitem', { name: 'Add existing folder as project…' }).waitFor();
