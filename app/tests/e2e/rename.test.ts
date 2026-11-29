@@ -60,7 +60,7 @@ describe('right-click menu and renaming', () => {
     // Sidebar row: the agent's items, in the shared menu; the keyboard moves the highlight, Esc closes.
     await row(a.alias).click({ button: 'right' });
     await menu.waitFor();
-    expect(await items()).toEqual(['menu-rename-agent', 'menu-rename-title', 'menu-set-aside', 'menu-open', 'menu-merge', 'menu-archive-conversation', 'menu-delete-conversation']);
+    expect(await items()).toEqual(['menu-rename-agent', 'menu-rename-title', 'menu-set-aside', 'menu-open', 'menu-archive-conversation', 'menu-delete-conversation', 'menu-merge']);
     // From the pointer nothing is highlighted until a key or the pointer moves.
     expect(await menu.locator('button.active').count()).toBe(0);
     await page.keyboard.press('ArrowDown');
@@ -68,7 +68,8 @@ describe('right-click menu and renaming', () => {
     expect(await menu.locator('button.active').getAttribute('data-testid')).toBe('menu-rename-title');
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('ArrowUp');
-    expect(await menu.locator('button.active').getAttribute('data-testid')).toBe('menu-delete-conversation');
+    // (Wraps to the last item: into a research.)
+    expect(await menu.locator('button.active').getAttribute('data-testid')).toBe('menu-merge');
     const box = (await menu.boundingBox())!;
     expect(box.x + box.width).toBeLessThanOrEqual(1440);
     await page.screenshot({ path: join(shots, 'rename-01-row-menu.png') });
@@ -164,7 +165,7 @@ describe('right-click menu and renaming', () => {
     await user.click({ button: 'right' });
     const msgMenu = page.getByTestId('message-menu');
     await msgMenu.waitFor();
-    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-remember', 'menu-copy']);
+    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-rewind', 'menu-remember', 'menu-copy']);
     expect(await msgMenu.evaluate((e) => e.className)).toBe('context-menu');
     await page.screenshot({ path: join(shots, 'rename-04-message-menu.png') });
     await page.getByTestId('menu-copy').click();
@@ -180,7 +181,7 @@ describe('right-click menu and renaming', () => {
 
     // Project: right-click its head, rename in place.
     await page.getByTestId('team-head').first().click({ button: 'right' });
-    expect(await items()).toEqual(['menu-rename-project']);
+    expect(await items()).toEqual(['menu-new-chat', 'menu-import-conversation', 'menu-rename-project']);
     await page.getByTestId('menu-rename-project').click();
     await page.getByTestId('rename-project-input').fill('Shop front');
     await page.getByTestId('rename-project-input').press('Enter');

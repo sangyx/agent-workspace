@@ -19,6 +19,7 @@ export const zh: Record<string, string> = {
   'macOS secure storage did not respond or could not unlock the saved API key. Your saved key is unchanged. Retry access in Settings > OpenAI.': 'macOS 安全存储未响应或无法解锁已保存的 API 密钥。密钥保持不变。请在设置 > OpenAI 中重试访问。',
   'Enabled': '已启用',
   'Chat style': '聊天样式',
+  'Standard': '标准',
   'Custom style': '自定义样式',
   'Enable custom style': '启用自定义样式',
   'Replace CSS…': '替换 CSS…',
