@@ -618,12 +618,14 @@ describe('dispatch', () => {
     const worker = ws.snapshot().tasks.find((t) => t.name === 'Execution · exp-1')!;
     expect(worker.dispatchedBy).toBe(lead.taskId);
     expect(worker.cwd).toBe(leadTask.cwd);
-    // Never more permissions than the workspace default, even when the lead has more.
-    expect(worker.permissionMode).toBe('edits');
+    // The worker inherits the lead's permission mode (not the workspace default).
+    expect(worker.permissionMode).toBe('auto');
     await until(() => ws.transcript(lead.taskId).some((i) => i.text.startsWith('[Report from agent "Execution · exp-1"]')));
     await until(idle(worker.taskId));
-    // The same name reuses the worker.
+    // The same name reuses the worker, which follows the lead's current mode.
+    await ws.setPermissionMode(lead.taskId, 'ask');
     expect(await tools.start_agent.run({ name: 'Execution · exp-1', instruction: 'Now run it.' })).toMatch(/Reused Execution · exp-1/);
+    expect(ws.snapshot().tasks.find((t) => t.taskId === worker.taskId)!.permissionMode).toBe('ask');
     expect(ws.snapshot().tasks.filter((t) => t.name === 'Execution · exp-1')).toHaveLength(1);
     // A worker cannot dispatch further.
     await expect(ws.createFromPeer(worker.taskId, { name: 'x', provider: 'mock' })).rejects.toThrow(/may not start/);

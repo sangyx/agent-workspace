@@ -3635,23 +3635,28 @@ export class Workspace {
   }
 
   /**
-   * A lead agent starts a worker in its own project folder (same host), never with more permissions
-   * than the lead or the workspace default. The worker answers through report-back; it does not dispatch.
+   * A lead agent starts a worker in its own project folder (same host). The worker inherits the lead's
+   * current permission mode (approvals still go through the worker's own CLI), answers through
+   * report-back and does not dispatch further.
    */
   async createFromPeer(callerId: string, args: { name: string; provider: AgentProvider }): Promise<Task> {
     const caller = this.task(callerId);
     if (!caller.canDispatch) throw new Error('This agent may not start other agents.');
-    const RANK: Record<PermissionMode, number> = { ask: 0, edits: 1, auto: 2 };
-    const fallback = this.store.data.settings.permissionMode ?? 'auto';
-    const own = caller.permissionMode ?? fallback;
-    const permissionMode = RANK[own] <= RANK[fallback] ? own : fallback;
     const task = await this.createTask({ projectId: caller.projectId, provider: args.provider, title: args.name, name: args.name, isolate: false });
     if (task.cwd !== caller.cwd) task.cwd = caller.cwd;
     task.dispatchedBy = callerId;
-    task.permissionMode = permissionMode;
+    task.permissionMode = this.permissionModeOf(caller);
     this.store.save();
     this.changed();
     return task;
+  }
+
+  /** A reused worker follows its lead's current permission mode (not while it is mid-turn). */
+  async inheritPermission(callerId: string, workerId: string): Promise<void> {
+    const mode = this.permissionModeOf(this.task(callerId));
+    const worker = this.task(workerId);
+    if (worker.permissionMode === mode || ['running', 'starting'].includes(worker.status)) return;
+    await this.setPermissionMode(workerId, mode);
   }
 
   turnOf(taskId: string): number {

@@ -24,6 +24,8 @@ export interface PeerHost {
   turnOf(taskId: string): number;
   /** Lead agents only: start a worker in the caller's own project folder. */
   createFromPeer(callerId: string, args: { name: string; provider: AgentProvider }): Promise<Task>;
+  /** A reused worker takes its lead's current permission mode. */
+  inheritPermission(callerId: string, workerId: string): Promise<void>;
   availableProviders(): AgentProvider[];
 }
 
@@ -138,7 +140,7 @@ export function peerTools(host: PeerHost, caller: Task): WorkspaceTool[] {
           {
             name: 'start_agent',
             description:
-              'Hand a piece of work to a worker agent in this project folder (same machine or SSH host) and get its reply back as a message when it finishes. If an agent with this name already exists it is reused (the instruction goes to it), so keep one stable name per job, e.g. "Execution · exp-12". The worker keeps its own permissions and asks the user for approvals itself.',
+              'Hand a piece of work to a worker agent in this project folder (same machine or SSH host) and get its reply back as a message when it finishes. If an agent with this name already exists it is reused (the instruction goes to it), so keep one stable name per job, e.g. "Execution · exp-12". The worker inherits your current permission mode; approvals still go through its own CLI to the user.',
             schema: z.object({
               name: z.string().min(1).describe('A stable name for the worker, e.g. "Execution · exp-12".'),
               instruction: z.string().min(1).describe('What it should do, with file paths; it reads the files itself.'),
@@ -148,6 +150,7 @@ export function peerTools(host: PeerHost, caller: Task): WorkspaceTool[] {
               const name = String(a.name).trim();
               const existing = host.findAgent(name);
               if (existing && existing.taskId !== caller.taskId) {
+                await host.inheritPermission(caller.taskId, existing.taskId);
                 const r = await host.sendFromPeer(caller.taskId, existing.taskId, String(a.instruction), { reportBack: true });
                 return r.ok ? `Reused ${existing.name} (${existing.provider}); its reply will come back to you as a message.` : `Not delivered to ${existing.name}: ${r.error}`;
               }
@@ -165,7 +168,7 @@ export function peerTools(host: PeerHost, caller: Task): WorkspaceTool[] {
 }
 
 /** One line for an agent's instructions: what the peer tools are for. */
-export const DISPATCH_NOTE = 'You lead this work: start_agent hands a job to a worker agent in this project folder (one stable name per job; an existing name is reused) and its reply comes back to you as a message.';
+export const DISPATCH_NOTE = 'You lead this work: start_agent hands a job to a worker agent in this project folder (one stable name per job; an existing name is reused) and its reply comes back to you as a message. Workers inherit your permission mode; their approvals still go to the user.';
 
 export const PEER_TOOLS_NOTE =
   'You can call other agents with the tools list_workspace_agents, read_agent, send_to_agent and ask_agent (another CLI or host, e.g. the project’s execution agent or a reviewer). Each agent keeps its own permissions; hand over file paths rather than pasting long text, and do not call agents in a loop.';
