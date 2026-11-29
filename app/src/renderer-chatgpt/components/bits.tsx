@@ -90,6 +90,7 @@ export const KIND_LABEL: Record<AttentionKind, string> = {
   review: 'Review',
   completion: 'Report',
   error: 'Error',
+  signin: 'Sign-in needed',
 };
 
 /** Both task graphs use the chart palette defined in styles.css. */

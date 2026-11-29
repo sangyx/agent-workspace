@@ -12,7 +12,7 @@ export interface MenuItem {
   id: string;
   label: string;
   icon?: IconName;
-  onSelect: () => void;
+  onSelect?: () => void;
   disabled?: boolean;
 }
 
@@ -112,7 +112,7 @@ export function ContextMenu({ menu, onClose }: { menu: MenuState; onClose: () =>
     const it = items[i];
     if (!it || it === '-' || it.disabled) return;
     onClose();
-    it.onSelect();
+    it.onSelect?.();
   };
   const step = (by: number) => {
     if (!enabled.length) return;

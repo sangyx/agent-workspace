@@ -60,7 +60,7 @@ describe('right-click menu and renaming', () => {
     // Sidebar row: the agent's items, in the shared menu; the keyboard moves the highlight, Esc closes.
     await row(a.alias).click({ button: 'right' });
     await menu.waitFor();
-    expect(await items()).toEqual(['menu-rename-agent', 'menu-rename-title', 'menu-set-aside', 'menu-open', 'menu-archive-conversation', 'menu-delete-conversation']);
+    expect(await items()).toEqual(['menu-rename-agent', 'menu-rename-title', 'menu-set-aside', 'menu-open', 'menu-merge', 'menu-archive-conversation', 'menu-delete-conversation']);
     // From the pointer nothing is highlighted until a key or the pointer moves.
     expect(await menu.locator('button.active').count()).toBe(0);
     await page.keyboard.press('ArrowDown');

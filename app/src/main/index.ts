@@ -1,14 +1,25 @@
-import { app, BrowserWindow, session, shell } from "electron";
+import { app, BrowserWindow, net, session, shell } from "electron";
 import { join } from "node:path";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createElectronWorkspaceHost } from "./electron-host";
+import { Updater } from "./updater";
 const appRoot = app.getAppPath();
 const demoMode = process.env.AMW_MODE === "demo";
 const userBase = app.isPackaged
   ? join(app.getPath("appData"), "Agent Workspace")
   : appRoot;
+// A test build can carry its own data folder (electron-builder `-c.extraMetadata.amwDataDir=…`).
+const builtDataDir = (() => {
+  try {
+    return (JSON.parse(readFileSync(join(appRoot, "package.json"), "utf8")) as { amwDataDir?: string }).amwDataDir;
+  } catch {
+    return undefined;
+  }
+})();
 const dataDir =
   process.env.AMW_DATA_DIR ??
+  builtDataDir ??
   join(
     userBase,
     app.isPackaged
@@ -21,6 +32,29 @@ const dataDir =
   );
 mkdirSync(dataDir, { recursive: true });
 app.setPath("userData", join(dataDir, "electron"));
+// Updating from inside the app: packaged builds (and tests, against a local release feed and a stated version).
+const updater =
+  app.isPackaged || process.env.AMW_UPDATE_API
+    ? new Updater({
+        version: process.env.AMW_UPDATE_VERSION ?? app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        exe: process.env.AMW_UPDATE_EXE ?? app.getPath("exe"),
+        mounts: () => (process.platform === "darwin" ? execFileSync("/sbin/mount", { encoding: "utf8" }) : ""),
+        pid: process.pid,
+        dir: join(dataDir, "updates"),
+        fetch: (url, init) => net.fetch(String(url), init),
+        api: process.env.AMW_UPDATE_API,
+        onChange: (state) => host?.workspace.setUpdate(state),
+        quit: () => app.quit(),
+        log: (...args: unknown[]) => { if (process.env.AMW_DEBUG) console.log("[amw]", ...args); },
+        env: {
+          ...Object.fromEntries(["AMW_UPDATE_API", "AMW_NO_OPENAI", "AMW_NO_AUTOLISTEN", "AMW_MAIN_AGENT"].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []))),
+          ...(process.env.AMW_DATA_DIR || builtDataDir ? { AMW_DATA_DIR: dataDir } : {}),
+        },
+        dryRun: process.env.AMW_UPDATE_DRY_RUN === "1",
+      })
+    : undefined;
 app.setName("Agent Workspace");
 let rendererStyle: 'claude' | 'chatgpt' | undefined;
 function renderInterface(style: 'claude' | 'chatgpt' = 'claude') {
@@ -109,12 +143,17 @@ app.whenReady().then(() => {
       process.env.AMW_MODELS_DIR ??
       join(userBase, app.isPackaged ? "Models" : ".models"),
     demo: demoMode,
+    updater,
     memorySync: !demoMode || process.env.AMW_MEMORY_SYNC === "1",
     afterInvoke: (channel, input, _result, workspace) => {
       if (channel === 'settings:update' && (input as {chatAppearance?: unknown}).chatAppearance && !process.env.VITE_DEV_SERVER_URL)
         setTimeout(() => renderInterface(workspace.snapshot().settings.chatAppearance?.interfaceStyle), 0);
     },
   });
+  if (updater) {
+    host.workspace.setUpdate(updater.snapshot);
+    if (!demoMode) updater.start(process.env.AMW_UPDATE_API ? 500 : 15_000);
+  }
   if (!process.env.VITE_DEV_SERVER_URL) renderInterface(host.workspace.snapshot().settings.chatAppearance?.interfaceStyle);
 });
 let quitting = false;

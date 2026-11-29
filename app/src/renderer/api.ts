@@ -1,4 +1,5 @@
 import type { MapGrouping } from '../shared/session-map';
+import type { ResearchDoc, ResearchNotes } from '../shared/research';
 import type { FileMatch } from '../shared/file-match';
 import type { IpcChannel, IpcInput } from '../shared/ipc';
 import type { FoundSkill, LibrarySkill } from '../shared/skills';
@@ -38,6 +39,8 @@ export interface Outputs {
   'project:models': ModelOption[];
   'task:setReasoningEffort': void;
   'workspace:snapshot': WorkspaceSnapshot;
+  'update:check': void;
+  'update:install': void;
   'transcript:get': TranscriptItem[];
   'project:pickDirectory': string | null;
   'project:add': Project;
@@ -57,6 +60,21 @@ export interface Outputs {
   'acp:loginCancel': void;
   'task:create': Task;
   'task:send': DispatchResult;
+  'research:get': ResearchDoc | null;
+  'research:save': ResearchDoc;
+  'research:create': ResearchDoc;
+  'research:message': { taskId: string; alias: string };
+  'research:notes': ResearchNotes;
+  'research:view': void;
+  'research:html': string;
+  'research:dissolve': { kept: string };
+  'research:moveAgents': { moved: string[]; busy: string[] };
+  'research:folders': Array<{ name: string; git: boolean; research: boolean }>;
+  'research:import': { researchId: string };
+  'research:setProvider': void;
+  'research:switchAgent': { taskId: string; alias: string };
+  'research:fromTasks': { researchId: string };
+  'research:addTasks': void;
   'attachment:save': ImageRef;
   'task:interrupt': void;
   'task:models': ModelOption[];
@@ -108,6 +126,7 @@ export interface Outputs {
   'voice:liveStart': { sessionId: string; sdp: string };
   'voice:liveEnd': void;
   'voice:liveTurn': { text: string; status: 'done' | 'working' | 'waiting' | 'failed' };
+  'attention:openLink': void;
   'voice:ensureMic': boolean;
   'voice:transcribe': { text: string };
   'route:decide': RouteDecision;

@@ -321,11 +321,13 @@ const MAIN_AGENT_CONFIG = {
  * permissions profile on top of `:workspace` that also keeps the private folders unreadable
  * (an explicit `sandbox` would override the profile).
  */
-function workspaceSandbox(cwd: string, host?: string): Record<string, unknown> {
+function workspaceSandbox(cwd: string, host?: string, extra: string[] = []): Record<string, unknown> {
   const deny = host ? [] : privateFolders(cwd);
-  if (!deny.length) return { sandbox: 'workspace-write' };
-  const filesystem = Object.fromEntries(deny.map((dir) => [dir, 'deny']));
-  return { config: { default_permissions: 'amw', permissions: { amw: { extends: ':workspace', filesystem } } } };
+  // Folders it also works in (a research's scratch space) are writable too.
+  const roots = extra.length ? { sandbox_workspace_write: { writable_roots: extra } } : {};
+  if (!deny.length) return { sandbox: 'workspace-write', ...(extra.length ? { config: roots } : {}) };
+  const filesystem = { ...Object.fromEntries(deny.map((dir) => [dir, 'deny'])), ...Object.fromEntries(extra.map((dir) => [dir, 'write'])) };
+  return { config: { default_permissions: 'amw', permissions: { amw: { extends: ':workspace', filesystem } }, ...roots } };
 }
 
 /**
@@ -624,9 +626,11 @@ class CodexSession implements ProviderSession {
       ? { approvalPolicy: 'never', sandbox: 'read-only', config: MAIN_AGENT_CONFIG, dynamicTools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) }
       : {
           ...codexPolicy(this.args.permissionMode ?? 'auto'),
-          ...workspaceSandbox(this.args.cwd, this.args.host),
-          // A working agent's peer tools (peer-tools.ts), next to Codex's own.
-          ...(this.args.peerTools?.length ? { dynamicTools: this.args.peerTools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) } : {}),
+          ...(this.args.noEdits ? { sandbox: 'read-only' } : workspaceSandbox(this.args.cwd, this.args.host, this.args.additionalDirectories)),
+          // Tools next to Codex's own: a research's tools and the peer tools for calling other agents (answered via item/tool/call).
+          ...(this.args.extraTools?.length || this.args.peerTools?.length
+            ? { dynamicTools: [...(this.args.extraTools ?? []), ...(this.args.peerTools ?? [])].map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) }
+            : {}),
         };
     const instructions = this.args.developerInstructions
       ? { developerInstructions: this.args.developerInstructions }
@@ -936,7 +940,7 @@ class CodexSession implements ProviderSession {
     const requestId = `codex-${String(rpcId)}-${str(p.itemId) || Date.now()}`;
     if (method === 'item/tool/call') {
       // A workspace tool call from the main agent: run it here and answer.
-      const tool = (this.args.tools ?? this.args.peerTools)?.find((t) => t.name === str(p.tool));
+      const tool = [...(this.args.tools ?? []), ...(this.args.extraTools ?? []), ...(this.args.peerTools ?? [])].find((t) => t.name === str(p.tool));
       const reply = (text: string, success: boolean) => this.server?.reply(rpcId, { contentItems: [{ type: 'inputText', text }], success });
       if (!tool) return reply(`Unknown tool ${str(p.tool)}`, false);
       void tool

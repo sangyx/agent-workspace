@@ -20,7 +20,7 @@ export function composerCommands(cli: SlashCommand[] | undefined, opts: { btw?: 
  * A line under the menu when the CLI has no list for it: Codex takes no "/" commands from apps, and the
  * others report theirs only once a session has run on that machine.
  */
-export function commandsHint(provider: string, cli: SlashCommand[] | undefined): string | undefined {
+export function commandsHint(provider: string | undefined, cli: SlashCommand[] | undefined): string | undefined {
   if (provider === 'codex') return "Codex doesn't accept / commands from apps";
   return cli?.length ? undefined : 'Commands appear once this agent has started';
 }

@@ -762,7 +762,7 @@ export function WaitingOnYou({
 }
 
 /** Short kind tags for the bar's rows. */
-const KIND_TAG: Record<AttentionItem['kind'], string> = { approval: 'Permission', question: 'Question', error: 'Error', review: 'Review', completion: 'Report' };
+const KIND_TAG: Record<AttentionItem['kind'], string> = { approval: 'Permission', question: 'Question', error: 'Error', review: 'Review', completion: 'Report', signin: 'Sign-in' };
 
 /** The decisions a permission request can take right on its row: allow (once, if offered) and deny. */
 function quickOptions(item: AttentionItem): NonNullable<AttentionItem['options']> {

@@ -136,6 +136,16 @@ export interface StartArgs {
   tools?: WorkspaceTool[];
   /** A working agent's tools for calling other agents, added next to its own (Claude Code and Codex). */
   peerTools?: WorkspaceTool[];
+  /** Any agent: tools added to its own (the research tools of its project), pre-approved; nothing else changes. */
+  extraTools?: WorkspaceTool[];
+  /** Built-in tools this agent goes without (a research's lead and aspect agents hand work out through the research, not to hidden sub-agents). */
+  disallowedTools?: string[];
+  /** Folders (glob paths) it may read but not write: changed through tools instead (.research/). */
+  denyEdit?: string[];
+  /** Folders it also works in besides its own (a research's scratch space): edits there count as in its workspace. */
+  additionalDirectories?: string[];
+  /** Edits no files (a research's lead, unless the user asked it to do the work): looks, runs, hands out. */
+  noEdits?: boolean;
   title: string;
 }
 

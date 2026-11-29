@@ -14,6 +14,7 @@ import { ImportDialog, NewTaskDialog } from './components/Dialogs';
 import { readiness, ReadinessBadge, SettingsPage } from './components/Settings';
 import { PROVIDER_LABEL } from './components/bits';
 import { FocusView } from './components/FocusView';
+import { NewResearchDialog, ResearchView, researchVoiceKey } from './components/Research';
 import { SubtaskView } from './components/SubtaskView';
 import { Onboarding } from './components/Onboarding';
 import { Sidebar } from './components/Sidebar';
@@ -137,8 +138,12 @@ export function App() {
   const [focusId, setFocusId] = useState<string | null>(() => sessionStorage.getItem('amw.appearanceReturn') ? sessionStorage.getItem('amw.appearanceTask') : null);
   // A task created from a dialog shows up with the next snapshot; focus it then.
   const [pendingFocus, setPendingFocus] = useState<string | null>(null);
-  const [dialog, setDialogState] = useState<{ kind: 'new' | 'import'; projectId?: string } | null>(null);
-  const setDialog = (kind: 'new' | 'import' | null, projectId?: string) => setDialogState(kind ? { kind, projectId } : null);
+  const [dialog, setDialogState] = useState<{ kind: 'new' | 'import' | 'import-research'; projectId?: string } | null>(null);
+  const setDialog = (kind: 'new' | 'import' | 'import-research' | null, projectId?: string) => setDialogState(kind ? { kind, projectId } : null);
+  // A project's research page, and the project a new research is being started in.
+  const [researchOf, setResearchOf] = useState<string | null>(null);
+  /** The new-research dialog: open with a project suggested ('' for the most recent). */
+  const [newResearchIn, setNewResearchIn] = useState<string | null>(null);
   // Settings is a page in the main area, like VS Code, not a dialog.
   const [settingsOpen, setSettingsOpen] = useState(() => sessionStorage.getItem('amw.appearanceReturn') === '1');
   // Opened from elsewhere (e.g. an agent's memory chip) at a given section.
@@ -204,8 +209,10 @@ export function App() {
   const [galleryEl, setGalleryEl] = useState<HTMLDivElement | null>(null);
   const galleryW = useElementWidth(galleryEl);
   const openAll = snapshot?.attention.filter((a) => a.state === 'open') ?? [];
+  // A research's agents live on its page (its one row in the sidebar), not one by one in their project's team.
+  const researchIds = new Set(snapshot?.research.flatMap((r) => r.taskIds) ?? []);
   const idleDays = snapshot?.settings.idleAfterDays;
-  const teamList = snapshot ? recentConversationTeams(teams(snapshot.tasks, snapshot.projects, openAll, now, idleDays === undefined ? IDLE_AFTER_MS : idleDays === 0 ? Infinity : idleDays * 86_400_000)) : [];
+  const teamList = snapshot ? recentConversationTeams(teams(snapshot.tasks.filter((t) => !researchIds.has(t.taskId)), snapshot.projects, openAll, now, idleDays === undefined ? IDLE_AFTER_MS : idleDays === 0 ? Infinity : idleDays * 86_400_000)) : [];
   const order = visibleOrder(teamList, expanded);
   // Overview: busy or recently busy agents, by priority, in as many tiles as the layout has.
   const layout = snapshot?.settings.overviewSlots ?? 0;
@@ -285,11 +292,13 @@ export function App() {
       const typing = e.target instanceof HTMLElement && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName);
       if (e.key === 'Escape' && !typing && !dialog) {
         // Esc steps back one level: settings / focus first, then the Overview selection.
+        // From an agent opened on a research page, back to that page.
         if (subView) setSubView(null);
         else if (settingsOpen || focusId) {
           setSettingsOpen(false);
           setFocusId(null);
-        } else setSelectedId(null);
+        } else if (researchOf) setResearchOf(null);
+        else setSelectedId(null);
       }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && /^[0-9]$/.test(e.key) && snapshot) {
         e.preventDefault();
@@ -300,7 +309,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [dialog, snapshot, settingsOpen, focusId, subView]);
+  }, [dialog, snapshot, settingsOpen, focusId, subView, researchOf]);
 
   const [hostUsageOpen,setHostUsageOpen]=useState(false);
   const embeddingCommand = useCallback((command: import('../renderer/embedding').WorkspaceHostCommand) => {
@@ -332,7 +341,7 @@ export function App() {
 
   return (
     <ToolsOpenContext.Provider value={snapshot?.settings.toolsOpen ?? 'folded'}>
-    <div className="app" style={{ ['--sidebar-w' as string]: `${sidebarW}px` }}>
+    <div className={`app${researchOf && !focusTask && !settingsOpen && !subView ? ' research-open' : ''}`} style={{ ['--sidebar-w' as string]: `${sidebarW}px` }}>
       <SidebarResizer width={sidebarW} min={sidebarMin} onChange={setSidebarW} />
       <Sidebar
         snapshot={snapshot}
@@ -340,13 +349,23 @@ export function App() {
         onSelect={(id) => {
           setSettingsOpen(false);
           setSubView(null);
+          setResearchOf(null);
           setFocusId(id);
         }}
         onOverview={() => {
           setSettingsOpen(false);
           setSubView(null);
+          setResearchOf(null);
           setFocusId(null);
         }}
+        researchOpen={!focusTask && !settingsOpen ? researchOf : null}
+        onOpenResearch={(id) => {
+          setSettingsOpen(false);
+          setSubView(null);
+          setFocusId(null);
+          setResearchOf(id);
+        }}
+        onNewResearch={setNewResearchIn}
         onOpenSubtask={(taskId, subtaskId) => {
           setSettingsOpen(false);
           setSubView({ taskId, subtaskId });
@@ -384,6 +403,8 @@ export function App() {
             // An agent just made (a fork) may not be in the snapshot yet: opened once it is, not dropped.
             onOpen={(id) => (snapshot.tasks.some((x) => x.taskId === id) || snapshot.main?.taskId === id ? setFocusId(id) : setPendingFocus(id))}
           />
+        ) : researchOf && snapshot.research.some((r) => r.id === researchOf) ? (
+          <ResearchView snapshot={snapshot} researchId={researchOf} onOpenAgent={setFocusId} />
         ) : onboarding ? (
           <Onboarding snapshot={snapshot} now={now} onSettings={() => setSettingsOpen(true)} />
         ) : (
@@ -505,7 +526,7 @@ export function App() {
           </>
         )}
 
-        <VoiceDock snapshot={snapshot} focusedTaskId={settingsOpen ? null : focusTask ? focusId : selectedId} composeTo={!settingsOpen && !subView && focusTask ? focusTask.taskId : null} onDispatched={flashTile} onView={setFocusId} mainTranscript={snapshot.main ? (transcripts[snapshot.main.taskId] ?? []) : []} onSettings={() => { setSettingsSection("voice"); setSettingsOpen(true); }} />
+        <VoiceDock snapshot={snapshot} focusedTaskId={settingsOpen ? null : focusTask ? focusId : selectedId} composeTo={!settingsOpen && !subView && focusTask ? focusTask.taskId : !settingsOpen && !subView && researchOf ? researchVoiceKey(researchOf) : null} onDispatched={flashTile} onView={setFocusId} mainTranscript={snapshot.main ? (transcripts[snapshot.main.taskId] ?? []) : []} onSettings={() => { setSettingsSection("voice"); setSettingsOpen(true); }} />
         </div>
         </SideSlot.Provider>
         {/* The agent view's preview and memory panels, full height on the right. */}
@@ -527,7 +548,41 @@ export function App() {
       </div>
 
       {dialog?.kind === 'new' ? <NewTaskDialog snapshot={snapshot} initialProjectId={dialog.projectId} onClose={() => setDialog(null)} onCreated={(id) => { toast(t('Agent created'), id); setPendingFocus(id); }} onContinue={(projectId) => setDialog('import', projectId)} /> : null}
-      {dialog?.kind === 'import' ? <ImportDialog snapshot={snapshot} initialProjectId={dialog.projectId} onClose={() => setDialog(null)} onImported={(id) => { toast(t('Session imported'), id); setPendingFocus(id); }} /> : null}
+      {newResearchIn !== null ? (
+        <NewResearchDialog
+          snapshot={snapshot}
+          projectId={newResearchIn}
+          onClose={() => setNewResearchIn(null)}
+          onCreated={(id) => {
+            setResearchOf(id);
+            setFocusId(null);
+            setSettingsOpen(false);
+            setNewResearchIn(null);
+          }}
+          onContinue={() => {
+            setNewResearchIn(null);
+            setDialog('import-research');
+          }}
+        />
+      ) : null}
+      {dialog?.kind === 'import' || dialog?.kind === 'import-research' ? (
+        <ImportDialog
+          snapshot={snapshot}
+          initialProjectId={dialog.projectId}
+          start={dialog.kind === 'import-research' ? 'research' : 'session'}
+          onClose={() => setDialog(null)}
+          onImported={(id) => {
+            toast(t('Session imported'), id);
+            setPendingFocus(id);
+          }}
+          onImportedResearch={(id) => {
+            setResearchOf(id);
+            setFocusId(null);
+            setSettingsOpen(false);
+            setDialog(null);
+          }}
+        />
+      ) : null}
     </div>
     </ToolsOpenContext.Provider>
   );

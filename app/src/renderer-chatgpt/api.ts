@@ -1,3 +1,4 @@
+import type { ResearchDoc, ResearchNotes } from '../shared/research';
 import type { MapGrouping } from '../shared/session-map';
 import type { FileMatch } from '../shared/file-match';
 import type { IpcChannel, IpcInput } from '../shared/ipc';
@@ -146,6 +147,24 @@ export interface Outputs {
   'stt:cancel': void;
   'stt:delete': void;
   'demo:seed': void;
+  'attention:openLink': void;
+  'update:check': void;
+  'update:install': void;
+  'research:get': ResearchDoc | null;
+  'research:save': ResearchDoc;
+  'research:create': ResearchDoc;
+  'research:message': { taskId: string; alias: string };
+  'research:notes': ResearchNotes;
+  'research:view': void;
+  'research:html': string;
+  'research:dissolve': { kept: string };
+  'research:moveAgents': { moved: string[]; busy: string[] };
+  'research:folders': Array<{ name: string; git: boolean; research: boolean }>;
+  'research:import': { researchId: string };
+  'research:setProvider': void;
+  'research:switchAgent': { taskId: string; alias: string };
+  'research:fromTasks': { researchId: string };
+  'research:addTasks': void;
 }
 
 export function call<C extends IpcChannel>(channel: C, payload: IpcInput<C>): Promise<Outputs[C]> {

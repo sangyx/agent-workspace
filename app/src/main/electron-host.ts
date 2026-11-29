@@ -5,6 +5,7 @@ import { LiveVoiceService } from './live-voice';
 import {presentTranscriptItem} from '../shared/presentation';
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   writeFileSync,
@@ -12,7 +13,8 @@ import {
   readFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type { ResearchDoc } from "../shared/research";
 import {
   app,
   BrowserWindow,
@@ -34,6 +36,7 @@ import {
 } from "../shared/ipc";
 import { openableKind } from "../shared/preview";
 import type {
+  AgentProvider,
   ImageRef,
   NativeProvider,
   PermissionMode,
@@ -107,6 +110,8 @@ export interface ElectronWorkspaceHostOptions {
   ) => void | Promise<void>;
   afterInvoke?: (channel:string,input:unknown,result:unknown,workspace:Workspace)=>boolean|void|Promise<boolean|void>;
   workspaceOptions?: Partial<ConstructorParameters<typeof Workspace>[0]>;
+  /** Updating the app from inside it: only the standalone app has one (an embedding host updates itself). */
+  updater?: { check(): unknown; install(): unknown; readonly snapshot: import("../shared/types").UpdateState; start(delayMs: number): void };
 }
 export function createElectronWorkspaceHost(
   options: ElectronWorkspaceHostOptions,
@@ -274,16 +279,17 @@ export function createElectronWorkspaceHost(
     });
   }
 
-  /** Keeps the latest few documents (one per refresh); older frames show "expired". */
+  /** Keeps the latest few documents (one per refresh); older frames show "expired". `key`: the same document keeps its address. */
   function addPreviewDoc(
     body: string | Uint8Array,
     type = "text/html; charset=utf-8",
     csp: string | undefined = PREVIEW_CSP,
+    key: string = randomUUID(),
   ): string {
-    const key = randomUUID();
+    previewDocs.delete(key);
     previewDocs.set(key, { body, type, csp });
     for (const k of previewDocs.keys())
-      if (previewDocs.size > 8) previewDocs.delete(k);
+      if (previewDocs.size > 40) previewDocs.delete(k);
     return `${PREVIEW_SCHEME}://doc/${key}`;
   }
 
@@ -304,6 +310,36 @@ export function createElectronWorkspaceHost(
       workspace.listProjectModels(i),
     "project:add": (i: { rootPath: string; name?: string; host?: string }) =>
       workspace.addProject(i.rootPath, i.name, i.host),
+    "research:get": (i: { researchId: string }) => workspace.researchLoad(i.researchId),
+    "research:save": (i: { researchId: string; doc: ResearchDoc }) => workspace.researchSave(i.researchId, i.doc),
+    "research:notes": (i: { researchId: string }) => workspace.researchLoadNotes(i.researchId),
+    "research:message": (i: { researchId: string; nodeIds: string[]; text: string; images?: ImageRef[] }) =>
+      workspace.researchMessage(i.researchId, i.nodeIds, i.text, i.images),
+    "research:dissolve": (i: { researchId: string }) => workspace.researchDissolve(i.researchId),
+    "research:moveAgents": (i: { researchId: string }) => workspace.researchMoveAgents(i.researchId),
+    "research:folders": (i: { projectId: string }) => workspace.researchFolders(i.projectId),
+    "research:import": (i: { projectId: string; dir?: string }) => workspace.researchImport(i.projectId, i.dir),
+    "research:setProvider": (i: { researchId: string; nodeId?: string; provider: AgentProvider | null }) =>
+      workspace.researchSetProvider(i.researchId, i.nodeId, i.provider),
+    "research:switchAgent": (i: { researchId: string; taskId: string; provider: AgentProvider }) =>
+      workspace.researchSwitchAgent(i.researchId, i.taskId, i.provider).then((t) => ({ taskId: t.taskId, alias: t.alias })),
+    "research:fromTasks": (i: { projectId: string; taskIds: string[]; title?: string; dir?: string }) =>
+      workspace.researchFromTasks(i.projectId, i.taskIds, i.title, i.dir),
+    "research:addTasks": (i: { researchId: string; taskIds: string[] }) => workspace.researchAddTasks(i.researchId, i.taskIds),
+    // A research view's HTML block: served like a preview (its own CSP; the iframe's sandbox has no same-origin), by its content.
+    "research:html": (i: { html: string }) =>
+      addPreviewDoc(i.html, undefined, undefined, `v-${createHash("sha256").update(i.html).digest("hex").slice(0, 32)}`),
+    "research:view": (i: { researchId: string; key: string; text: string }) => workspace.researchSetView(i.researchId, i.key, i.text),
+    "update:check": () => options.updater?.check(),
+    "update:install": () => options.updater?.install(),
+    "attention:openLink": async (i: { attentionId: string }) => {
+      const url = workspace.signInUrl(i.attentionId);
+      // Tests record the link instead of opening a browser.
+      if (process.env.AMW_OPEN_LINKS_LOG) appendFileSync(process.env.AMW_OPEN_LINKS_LOG, `${url}\n`);
+      else await shell.openExternal(url);
+    },
+    "research:create": (i: { projectId: string; dir?: string; title: string; goal: string; sample: boolean }) =>
+      workspace.researchCreate(i.projectId, i.title, i.goal, i.sample, i.dir),
     "ssh:hosts": () => workspace.sshHosts(),
     "ssh:setEnabled": (i: { host: string; enabled: boolean }) =>
       workspace.setHostEnabled(i.host, i.enabled),
