@@ -417,10 +417,32 @@ export function Sidebar({
 
       <div className="sidebar-section">
         <span>{tr('Projects')}</span>
-        <ProjectConversationActions onNewChat={() => onNewTask()} onContinue={() => onResume()} />
-        <button className="icon-btn" aria-label={tr('New research')} title={tr('New research')} onClick={() => onNewResearch('')} data-testid="sidebar-new-research">
-          <Icon name="flask" />
-        </button>
+        <span className="sidebar-section-actions">
+          <button className="icon-btn" aria-label={tr('Continue a session…')} title={tr('Continue a session…')} onClick={() => onResume()} data-testid="resume-session">
+            <Icon name="history" />
+          </button>
+          {/* New: an agent, or a research (its project is chosen in the dialog), as upstream. */}
+          <button
+            className="icon-btn"
+            aria-label={tr('New')}
+            title={tr('New agent or research')}
+            aria-haspopup="menu"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              menu.open({
+                x: r.left,
+                y: r.bottom + 4,
+                items: [
+                  { id: 'new-agent', label: tr('New agent'), icon: 'plus', onSelect: () => onNewTask() },
+                  { id: 'new-research', label: tr('New research'), icon: 'flask', onSelect: () => onNewResearch('') },
+                ],
+              });
+            }}
+            data-testid="sidebar-new-task"
+          >
+            <Icon name="plus" />
+          </button>
+        </span>
       </div>
       <nav className="agent-list" aria-label={tr('Projects')} onScroll={showScrollbarAWhile} data-testid="agent-list">
         {snapshot.tasks.length === 0 ? <div className="muted small pad-x">{tr('No agents yet.')}</div> : null}
