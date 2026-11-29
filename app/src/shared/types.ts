@@ -750,6 +750,8 @@ export interface WorkspaceSnapshot {
 
 export interface DispatchResult {
   ok: boolean;
+  /** Stopped during connection: preserve the composer's unsent draft without an error. */
+  cancelled?: boolean;
   taskId?: string;
   error?: string;
   /** turn: started work; steer: added to the running turn; interrupt: stopped it and started over. */

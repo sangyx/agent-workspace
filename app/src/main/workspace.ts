@@ -186,6 +186,7 @@ export class Workspace {
   /** `!command` output not yet handed to the agent (providers without their own shell). */
   private shellOutput = new Map<string, string[]>();
   private connecting = new Map<string, Promise<LiveSession>>();
+  private interruptEpoch = new Map<string,number>();
   /** Connects under way in the background (opening a page), whose failures stay quiet. */
   private warming = new Set<string>();
   private historyReads = new Map<string, Promise<TranscriptItem[] | undefined>>();
@@ -2414,8 +2415,10 @@ export class Workspace {
   }
 
   async interrupt(taskId: string): Promise<void> {
+    this.interruptEpoch.set(taskId,(this.interruptEpoch.get(taskId)||0)+1);
     if (this.findTask(taskId)?.awayRun) return this.finishAway(taskId, 'interrupted');
     const l = this.live.get(taskId);
+    if(this.connecting.has(taskId)&&!l?.turnActive){const task=this.task(taskId);task.status='idle';task.summary='Stopped. Your unsent draft is kept.';this.changed();return;}
     if (!l) throw new Error('This task is not connected.');
     if (this.cancelRetry(taskId)) {
       // Nothing runs between tries; stopping means not trying again.
@@ -3035,6 +3038,7 @@ export class Workspace {
   /** `keepAsks`: not the user's reply (a research's own message between its agents): what the agent asked the user stays open. */
   async send(taskId: string, text: string, via: TranscriptItem['via'], opts: { interrupt?: boolean; images?: ImageRef[]; openRequest?: string; keepAsks?: boolean } = {}): Promise<DispatchResult> {
     const task = this.task(taskId);
+    const epoch=this.interruptEpoch.get(taskId)||0;
     // Still working on its host from before the app was closed: ⌘↵ stops that and sends now; otherwise the
     // message waits and goes as soon as that turn is over.
     if (task.awayRun) {
@@ -3073,6 +3077,7 @@ export class Workspace {
         }
       }
       const live = await this.connect(taskId);
+      if((this.interruptEpoch.get(taskId)||0)!==epoch){task.status='idle';this.changed();return {ok:false,taskId,cancelled:true};}
       live.lastUsed = Date.now();
       const busy = live.turnActive;
       if (busy && live.session.canSteer === false && !opts.interrupt) {

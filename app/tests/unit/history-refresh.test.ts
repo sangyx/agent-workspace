@@ -21,6 +21,16 @@ async function setup() {
   return { ws, task, project, cwd, readHistory, createSession, session };
 }
 afterEach(async () => { for (const ws of opened.splice(0)) await ws.shutdown(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+it('stops a reply without disconnecting or deleting the conversation',async()=>{
+  const {ws,task,session}=await setup();await ws.resume(task.taskId);
+  const before=structuredClone(ws.transcript(task.taskId));await ws.interrupt(task.taskId);
+  expect(session.interrupt).toHaveBeenCalledTimes(1);expect(session.close).not.toHaveBeenCalled();expect(ws.transcript(task.taskId)).toEqual(before);
+});
+it('cancels an unsent message while connecting and leaves the native session available',async()=>{
+  const {ws,task,session}=await setup();const pending=deferred<void>();vi.mocked(session.start).mockReturnValue(pending.promise);
+  const sending=ws.send(task.taskId,'Unsent draft','text');await vi.waitFor(()=>expect(session.start).toHaveBeenCalled());
+  await ws.interrupt(task.taskId);pending.resolve();expect(await sending).toMatchObject({ok:false,cancelled:true});expect(session.send).not.toHaveBeenCalled();expect(session.close).not.toHaveBeenCalled();
+});
 it('refreshes externally appended messages without creating a writer or changing project/session identity', async () => {
   const { ws, task, project, readHistory, createSession } = await setup();
   const sessions = structuredClone(ws.store.data.sessions), localId = task.sessionLocalId, updatedAt = task.updatedAt;
