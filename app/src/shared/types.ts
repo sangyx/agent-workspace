@@ -74,6 +74,10 @@ export interface Task {
   subtasks?: SubtaskInfo[];
   /** May call other agents (list, read, message, ask and wait) with the peer tools; set by the embedding app. */
   peers?: boolean;
+  /** May also start agents in its own project folder (start_agent): a lead agent that dispatches work. */
+  canDispatch?: boolean;
+  /** The agent that started this one with start_agent (its taskId). */
+  dispatchedBy?: string;
   projectId: string;
   title: string;
   provider: AgentProvider;

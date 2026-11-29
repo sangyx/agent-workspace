@@ -598,6 +598,38 @@ describe('peer tools', () => {
   });
 });
 
+describe('dispatch', () => {
+  it('lets a lead agent start a worker in its own folder, reuse it by name, and hear back; others cannot dispatch', async () => {
+    const ws = open();
+    const project = await ws.addProject(repo(), 'lab');
+    const lead = await ws.createTask({ projectId: project.projectId, provider: 'mock', name: 'Main agent · Lab', title: 'Lead', isolate: false, instruction: 'Hi.' });
+    const idle = (id: string) => () => ['done', 'idle', 'waiting_for_user'].includes(ws.snapshot().tasks.find((t) => t.taskId === id)!.status);
+    await until(idle(lead.taskId));
+    const plain = await import('../../src/main/peer-tools');
+    const leadTask = ws.snapshot().tasks.find((t) => t.taskId === lead.taskId)!;
+    expect(plain.peerTools(ws, leadTask).map((t) => t.name)).not.toContain('start_agent');
+    leadTask.canDispatch = true;
+    ws.updateSettings({ permissionMode: 'edits' });
+    leadTask.permissionMode = 'auto';
+    // The mock CLI stands in for an available provider.
+    vi.spyOn(ws, 'availableProviders').mockReturnValue(['mock'] as never);
+    const tools = Object.fromEntries(plain.peerTools(ws, leadTask).map((t) => [t.name, t]));
+    expect(await tools.start_agent.run({ name: 'Execution · exp-1', instruction: 'Implement design/experiments/exp-1.md.', provider: 'mock' })).toMatch(/Started Execution · exp-1 \(mock\)/);
+    const worker = ws.snapshot().tasks.find((t) => t.name === 'Execution · exp-1')!;
+    expect(worker.dispatchedBy).toBe(lead.taskId);
+    expect(worker.cwd).toBe(leadTask.cwd);
+    // Never more permissions than the workspace default, even when the lead has more.
+    expect(worker.permissionMode).toBe('edits');
+    await until(() => ws.transcript(lead.taskId).some((i) => i.text.startsWith('[Report from agent "Execution · exp-1"]')));
+    await until(idle(worker.taskId));
+    // The same name reuses the worker.
+    expect(await tools.start_agent.run({ name: 'Execution · exp-1', instruction: 'Now run it.' })).toMatch(/Reused Execution · exp-1/);
+    expect(ws.snapshot().tasks.filter((t) => t.name === 'Execution · exp-1')).toHaveLength(1);
+    // A worker cannot dispatch further.
+    await expect(ws.createFromPeer(worker.taskId, { name: 'x', provider: 'mock' })).rejects.toThrow(/may not start/);
+  });
+});
+
 describe('main agent tools', () => {
   it('see every agent, find them by name or role, and message them on the user’s behalf', async () => {
     const ws = open();

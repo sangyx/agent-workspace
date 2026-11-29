@@ -3,7 +3,7 @@
 // and use the answer in its own work. Every agent keeps its own permission mode: a message from a peer
 // is only a message, and nothing here answers another agent's approval requests.
 import { z } from 'zod';
-import type { Task } from '../shared/types';
+import { CODING_PROVIDERS, type AgentProvider, type CodingProvider, type Task } from '../shared/types';
 import type { WorkspaceTool } from './main-agent';
 
 /** What the peer tools need from the workspace (implemented by Workspace). */
@@ -22,6 +22,9 @@ export interface PeerHost {
   waitForTurn(taskId: string, timeoutMs: number): Promise<string | undefined>;
   /** Counts the caller's user messages: call limits are per message, like the main agent's. */
   turnOf(taskId: string): number;
+  /** Lead agents only: start a worker in the caller's own project folder. */
+  createFromPeer(callerId: string, args: { name: string; provider: AgentProvider }): Promise<Task>;
+  availableProviders(): AgentProvider[];
 }
 
 /** Calls per message the caller receives: a backstop against loops between agents, not a working limit. */
@@ -130,9 +133,39 @@ export function peerTools(host: PeerHost, caller: Task): WorkspaceTool[] {
           : `${t.name} replied:\n${reply || '(no text in its reply)'}`;
       },
     },
+    ...(caller.canDispatch
+      ? [
+          {
+            name: 'start_agent',
+            description:
+              'Hand a piece of work to a worker agent in this project folder (same machine or SSH host) and get its reply back as a message when it finishes. If an agent with this name already exists it is reused (the instruction goes to it), so keep one stable name per job, e.g. "Execution · exp-12". The worker keeps its own permissions and asks the user for approvals itself.',
+            schema: z.object({
+              name: z.string().min(1).describe('A stable name for the worker, e.g. "Execution · exp-12".'),
+              instruction: z.string().min(1).describe('What it should do, with file paths; it reads the files itself.'),
+              provider: z.enum(CODING_PROVIDERS as [CodingProvider, ...CodingProvider[]]).optional().describe('Which CLI runs it (default: the first available).'),
+            }),
+            run: async (a: Record<string, unknown>) => {
+              const name = String(a.name).trim();
+              const existing = host.findAgent(name);
+              if (existing && existing.taskId !== caller.taskId) {
+                const r = await host.sendFromPeer(caller.taskId, existing.taskId, String(a.instruction), { reportBack: true });
+                return r.ok ? `Reused ${existing.name} (${existing.provider}); its reply will come back to you as a message.` : `Not delivered to ${existing.name}: ${r.error}`;
+              }
+              const providers = host.availableProviders();
+              const provider = (a.provider as AgentProvider | undefined) ?? providers[0];
+              if (!provider || !providers.includes(provider)) return `Provider ${String(a.provider)} is not available here. Available: ${providers.join(', ') || 'none'}.`;
+              const t = await host.createFromPeer(caller.taskId, { name, provider });
+              const r = await host.sendFromPeer(caller.taskId, t.taskId, String(a.instruction), { reportBack: true });
+              return r.ok ? `Started ${t.name} (${provider}${t.host ? ` on ${t.host}` : ''}); its reply will come back to you as a message.` : `Started ${t.name}, but the instruction was not delivered: ${r.error}`;
+            },
+          } satisfies WorkspaceTool,
+        ]
+      : []),
   ]);
 }
 
 /** One line for an agent's instructions: what the peer tools are for. */
+export const DISPATCH_NOTE = 'You lead this work: start_agent hands a job to a worker agent in this project folder (one stable name per job; an existing name is reused) and its reply comes back to you as a message.';
+
 export const PEER_TOOLS_NOTE =
   'You can call other agents with the tools list_workspace_agents, read_agent, send_to_agent and ask_agent (another CLI or host, e.g. the project’s execution agent or a reviewer). Each agent keeps its own permissions; hand over file paths rather than pasting long text, and do not call agents in a loop.';

@@ -54,7 +54,7 @@ import { aliasFor, JsonStore } from './store';
 import { ALIAS_PROBLEM_TEXT, aliasProblem, normalizeAlias } from '../shared/agent-name';
 import { cleanLabel, labelLang, labelPrompt, labelRequest, labelRetry, needsNewLabel, titleLabel } from './label';
 import { MAIN_AGENT_PROMPT, pickMainProvider, workspaceTools } from './main-agent';
-import { PEER_TOOLS_NOTE, peerTools } from './peer-tools';
+import { DISPATCH_NOTE, PEER_TOOLS_NOTE, peerTools } from './peer-tools';
 import { gitRoot, WorktreeService } from './worktree';
 import { GROUPING_PROMPT, GROUPING_UPDATE_NOTE, GROUPING_VERSION, mergeGrouping, parseGrouping, turnsDigest, turnsOf, type MapGrouping } from '../shared/session-map';
 import { localPath, readLocal, readRemote, workDirs, type PreviewWhere } from './preview';
@@ -1303,7 +1303,7 @@ export class Workspace {
         resumeNativeSessionId: resumeId,
         loadHistory: !!resumeId,
         // The main agent gets its role and the workspace tools; it never edits code itself.
-        developerInstructions: isMain ? [MAIN_AGENT_PROMPT, instructions].filter(Boolean).join('\n\n') : peersOn ? [instructions, PEER_TOOLS_NOTE].filter(Boolean).join('\n\n') : instructions,
+        developerInstructions: isMain ? [MAIN_AGENT_PROMPT, instructions].filter(Boolean).join('\n\n') : peersOn ? [instructions, PEER_TOOLS_NOTE, task.canDispatch ? DISPATCH_NOTE : ''].filter(Boolean).join('\n\n') : instructions,
         mockScript: task.mockScript,
         model: task.model,
         reasoningEffort: task.reasoningEffort,
@@ -3632,6 +3632,26 @@ export class Workspace {
       await new Promise((r) => setTimeout(r, 2000));
     }
     return undefined;
+  }
+
+  /**
+   * A lead agent starts a worker in its own project folder (same host), never with more permissions
+   * than the lead or the workspace default. The worker answers through report-back; it does not dispatch.
+   */
+  async createFromPeer(callerId: string, args: { name: string; provider: AgentProvider }): Promise<Task> {
+    const caller = this.task(callerId);
+    if (!caller.canDispatch) throw new Error('This agent may not start other agents.');
+    const RANK: Record<PermissionMode, number> = { ask: 0, edits: 1, auto: 2 };
+    const fallback = this.store.data.settings.permissionMode ?? 'auto';
+    const own = caller.permissionMode ?? fallback;
+    const permissionMode = RANK[own] <= RANK[fallback] ? own : fallback;
+    const task = await this.createTask({ projectId: caller.projectId, provider: args.provider, title: args.name, name: args.name, isolate: false });
+    if (task.cwd !== caller.cwd) task.cwd = caller.cwd;
+    task.dispatchedBy = callerId;
+    task.permissionMode = permissionMode;
+    this.store.save();
+    this.changed();
+    return task;
   }
 
   turnOf(taskId: string): number {
