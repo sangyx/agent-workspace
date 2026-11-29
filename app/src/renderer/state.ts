@@ -57,17 +57,31 @@ export function useTick(ms = 30_000): number {
   return t;
 }
 
-/** Refresh the visible conversation on entry, app focus and while it remains open. */
+/** The conversation warmed last, and when: showing it again soon after does not warm it again. */
+let lastWarm: { taskId: string; at: number } | undefined;
+/** Warm now? Another conversation: yes; the same one: only once the interval (less a second for timer drift) has passed. */
+export function shouldWarm(last: { taskId: string; at: number } | undefined, taskId: string, now: number, every: number): boolean {
+  return !last || last.taskId !== taskId || now - last.at >= every - 1_000;
+}
+
+/**
+ * Refresh the visible conversation when it is opened, on app focus and while it remains open. Warming
+ * can wake a session (on an SSH host too), so returning to the same conversation, or the page being
+ * shown again, warms it only once the refresh interval has passed; opening another one warms at once.
+ */
 export function useHistoryRefresh(taskId: string, host?: string): void {
   useEffect(() => {
     let pending = false;
+    const every = host ? 30_000 : 15_000;
     const refresh = () => {
       if (pending || document.visibilityState === 'hidden') return;
+      if (!shouldWarm(lastWarm, taskId, Date.now(), every)) return;
       pending = true;
+      lastWarm = { taskId, at: Date.now() };
       void call('task:warm', { taskId }).catch(() => {}).finally(() => { pending = false; });
     };
     refresh();
-    const timer = setInterval(refresh, host ? 30_000 : 15_000);
+    const timer = setInterval(refresh, every);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
