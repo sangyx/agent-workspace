@@ -1163,6 +1163,13 @@ export function ChatPage({ pid, id }: { pid?: string; id?: string }) {
                   minInputHeight={44}
                   voiceOptions={settings?.voice}
                   commands={composerCommands}
+                  commandsHint={
+                    detail?.provider === "codex"
+                      ? tx("Codex doesn't accept / commands from apps")
+                      : live && !changing && !detail?.commands?.length
+                        ? tx("Commands appear once this agent has started")
+                        : undefined
+                  }
                   onSideChat={openSideChat}
                   sideChatDisabled={
                     !live ||

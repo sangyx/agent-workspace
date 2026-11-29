@@ -71,6 +71,11 @@
 .prompt-composer .composer-command-description {
   color: var(--muted);
 }
+.prompt-composer .composer-command-note {
+  color: var(--muted);
+  font-size: 0.8rem;
+  cursor: default;
+}
 .prompt-composer .composer-command-description {
   font-size: 0.8rem;
   line-height: 1.35;

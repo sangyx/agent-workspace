@@ -38,7 +38,7 @@ import { OpenInApp } from './OpenInApp';
 import { AttachButton, AttachmentStrip, MessageImages, useAttachments } from './Attachments';
 import { dropMentions, MentionHighlight, MentionMenu, useMentions } from './Mentions';
 import { CommandMenu, useCommandMenu } from './CommandMenu';
-import { composerCommands } from '../../shared/commandMenu';
+import { commandsHint, composerCommands } from '../../shared/commandMenu';
 import { savedPreview, savePreview, type PreviewState } from '../preview-store';
 import { useDraft, setDraftText, setDraftImages } from '../drafts';
 import { RewindButton, RewindDialog } from '../../renderer/components/Rewind';
@@ -1235,7 +1235,7 @@ function Composer({
   const mention = useMentions(task.taskId, box, draft, setDraft, { browseOnly: isMainAgent(task) });
   // The "/" menu: the CLI's own commands (it runs them), plus /btw where side questions work.
   const commandList = useMemo(() => composerCommands(task.commands, { btw: !!onBtw }), [task.commands, onBtw]);
-  const command = useCommandMenu(commandList, box, draft, setDraft);
+  const command = useCommandMenu(commandList, box, draft, setDraft, commandsHint(task.provider, task.commands));
   // Other files dropped here are mentioned with @, as if picked from the list.
   const attach = useAttachments(async (files) => {
     const text = await dropMentions(task.taskId, files);

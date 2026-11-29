@@ -33,7 +33,7 @@ import type { ModelOption,
   ToolCallInfo,
   TranscriptItem,
   TransientKind,
-  WorkspaceSnapshot, BtwEntry, ImageRef, AgentStatus, TaskUsage, ProviderLimits, LimitWindow } from '../shared/types';
+  WorkspaceSnapshot, SlashCommand, BtwEntry, ImageRef, AgentStatus, TaskUsage, ProviderLimits, LimitWindow } from '../shared/types';
 import { accountKey, isSlashCommand, NATIVE_PROVIDERS } from '../shared/types';
 import { CODING_PROVIDERS, type CodingProvider } from '../shared/types';
 import { acpAgent, isAcpProvider } from '../shared/acp-agents';
@@ -557,7 +557,7 @@ export class Workspace {
     const d = this.store.data;
     return {
       projects: d.projects,
-      tasks: d.tasks,
+      tasks: withKnownCommands(d.tasks, d.commandsByAccount),
       sessions: d.sessions,
       attention: d.attention,
       memory: d.memory,
@@ -2475,6 +2475,7 @@ export class Workspace {
         break;
       case 'commands':
         task.commands = event.commands.length ? event.commands : undefined;
+        if (event.commands.length) (this.store.data.commandsByAccount ??= {})[accountKey(task)] = event.commands;
         return this.changedThrottled();
       case 'suggestion':
         task.suggestion = clip(event.text, 500);
@@ -3902,4 +3903,15 @@ export function forkCut(items: Pick<TranscriptItem, 'role' | 'text'>[], points: 
   const nth = points.slice(0, at).filter((p) => same(p.prompt, prompt)).length;
   const users = items.flatMap((i, n) => (i.role === 'user' ? [n] : []));
   return users.slice(1).filter((n) => same(items[n].text, prompt))[nth];
+}
+
+/**
+ * A CLI reports its "/" commands only once a session runs, so idle and resumed tasks would list none.
+ * Such a task shows the latest list its provider reported on the same machine (skills differ by host);
+ * older data without a cache is seeded from any task that has a live list.
+ */
+export function withKnownCommands(tasks: Task[], cache: Record<string, SlashCommand[]> | undefined): Task[] {
+  const known: Record<string, SlashCommand[]> = { ...cache };
+  for (const t of tasks) if (t.commands?.length && !known[accountKey(t)]) known[accountKey(t)] = t.commands;
+  return tasks.map((t) => (t.commands?.length || !known[accountKey(t)] ? t : { ...t, commands: known[accountKey(t)] }));
 }

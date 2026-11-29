@@ -62,3 +62,46 @@ it.each(['claude', 'chatgpt'])('/ lists the agent’s commands, completes the ch
     await app.close();
   }
 });
+
+// An idle agent whose session has not started yet: before any list exists the menu explains why;
+// once another agent of the same provider has reported its commands, the idle one lists them too.
+it.each(['claude', 'chatgpt'])('/ shows a note before any list exists, then the commands another agent of the provider reported (%s interface)', async (style) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'amw-slash2-')));
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && k !== 'ELECTRON_RUN_AS_NODE') env[k] = v;
+  const app = await electron.launch({ executablePath: electronPath, args: [appDir], cwd: appDir, env: { ...env, HOME: home, AMW_MAIN_AGENT: 'off', AMW_DATA_DIR: mkdtempSync(join(tmpdir(), 'amw-slash2d-')), AMW_MOCK_DELAY_MS: '20', AMW_NO_OPENAI: '1', AMW_NO_AUTOLISTEN: '1' } });
+  try {
+    const page = await app.firstWindow();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForSelector('.app');
+    const inv = (c: string, p: unknown) => page.evaluate(([c, p]) => (window as any).amw.invoke(c, p), [c, p] as const) as Promise<any>;
+    await inv('settings:update', { onboarding: { dismissed: true }, chatAppearance: { interfaceStyle: style } });
+    await expect.poll(() => page.locator('html').getAttribute('data-chat-interface'), { timeout: 15000 }).toBe(style);
+    const dir = join(home, 'shop');
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    const p = await inv('project:add', { rootPath: dir, name: 'shop' });
+    const idle = await inv('task:create', { projectId: p.projectId, provider: 'mock', title: 'idle', name: 'idle', mockScript: 'quick', isolate: false });
+    await page.getByTestId('agent-card').first().dblclick();
+    const box = page.getByTestId('composer-input');
+    await box.click();
+    await box.pressSequentially('/');
+    await expect.poll(() => page.getByTestId('command-hint').allInnerTexts(), { timeout: 10000 }).toEqual(['Commands appear once this agent has started']);
+    if (process.env.AMW_SLASH_SHOT) await page.screenshot({ path: process.env.AMW_SLASH_SHOT.replace(/\.png$/, `-before-${style}.png`) });
+    await box.fill('');
+
+    // Another agent of the same provider starts and reports its list.
+    const other = await inv('task:create', { projectId: p.projectId, provider: 'mock', title: 'other', name: 'other', mockScript: 'quick', isolate: false });
+    await inv('task:send', { taskId: other.taskId, text: 'hello', via: 'text' });
+    await expect.poll(async () => ((await inv('workspace:snapshot', {})) as any)?.tasks?.find((t: any) => t.taskId === idle.taskId)?.commands?.length ?? 0, { timeout: 15000 }).toBeGreaterThan(0);
+    await box.click();
+    await box.pressSequentially('/');
+    await expect.poll(() => page.getByTestId('command-item').allInnerTexts(), { timeout: 10000 }).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^\/compact/), expect.stringMatching(/^\/review/)]),
+    );
+    await expect.poll(() => page.getByTestId('command-hint').count()).toBe(0);
+    if (process.env.AMW_SLASH_SHOT) await page.screenshot({ path: process.env.AMW_SLASH_SHOT.replace(/\.png$/, `-cached-${style}.png`) });
+  } finally {
+    await app.close();
+  }
+});

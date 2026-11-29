@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
-import { matchCommands, menuKey } from '../../shared/commandMenu';
+import { matchCommands, menuKey, typingCommand } from '../../shared/commandMenu';
 import type { SlashCommand } from '../../shared/types';
 
 /** The composer's "/" menu (logic in shared/commandMenu, the same in every interface). */
-export function useCommandMenu(commands: SlashCommand[], box: RefObject<HTMLTextAreaElement | null>, draft: string, setDraft: (text: string) => void) {
+export function useCommandMenu(commands: SlashCommand[], box: RefObject<HTMLTextAreaElement | null>, draft: string, setDraft: (text: string) => void, hint?: string) {
   const [active, setActive] = useState(0);
   // Escape hides the menu for what is typed now; typing something else shows it again.
   const [dismissed, setDismissed] = useState<string | null>(null);
   const items = useMemo(() => matchCommands(commands, draft), [commands, draft]);
-  const open = items.length > 0 && dismissed !== draft;
+  const open = (items.length > 0 || (!!hint && typingCommand(draft))) && dismissed !== draft;
   useEffect(() => setActive(0), [draft]);
   const choose = (command: SlashCommand) => {
     setDraft('/' + command.name + ' ');
@@ -25,7 +25,7 @@ export function useCommandMenu(commands: SlashCommand[], box: RefObject<HTMLText
     else choose(action.command);
     return true;
   };
-  return { open, items, active, setActive, choose, onKeyDown };
+  return { open, items, active, setActive, choose, onKeyDown, hint };
 }
 
 export function CommandMenu({ m }: { m: ReturnType<typeof useCommandMenu> }) {
@@ -58,6 +58,11 @@ export function CommandMenu({ m }: { m: ReturnType<typeof useCommandMenu> }) {
             </span>
           </button>
         ))}
+        {m.hint ? (
+          <div className="project-item muted small" data-testid="command-hint" style={{ color: 'var(--text-3, var(--muted))', cursor: 'default' }}>
+            {m.hint}
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -49,6 +49,7 @@ export function PromptComposer({
   sideChatDisabled = false,
   sideChatHint,
   commands = [],
+  commandsHint,
 }: {
   tx: (text: string) => string;
   Icon: ComponentType<{ name: string; size?: number }>;
@@ -70,6 +71,8 @@ export function PromptComposer({
   sideChatDisabled?: boolean;
   sideChatHint?: string;
   commands?: ComposerCommand[];
+  /** A muted line under the "/" menu when the CLI has reported no commands for it. */
+  commandsHint?: string;
 }) {
   const fallback = useRef<HTMLTextAreaElement>(null),
     input = inputRef || fallback;
@@ -83,7 +86,10 @@ export function PromptComposer({
     () => matchCommands(commands, value),
     [commands, value],
   );
-  const menuOpen = matches.length > 0 && dismissed !== value && !recording;
+  const menuOpen =
+    (matches.length > 0 || (!!commandsHint && /^\/\S*$/.test(value))) &&
+    dismissed !== value &&
+    !recording;
   useEffect(() => setActive(0), [value]);
   const activeItem = useRef<HTMLLIElement | null>(null);
   useEffect(() => activeItem.current?.scrollIntoView({ block: "nearest" }), [
@@ -154,6 +160,11 @@ export function PromptComposer({
               )}
             </li>
           ))}
+          {commandsHint && (
+            <li className="composer-command-note" aria-disabled="true">
+              {commandsHint}
+            </li>
+          )}
         </ul>
       )}
       <textarea

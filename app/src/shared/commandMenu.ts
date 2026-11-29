@@ -16,6 +16,18 @@ export function composerCommands(cli: SlashCommand[] | undefined, opts: { btw?: 
   return list;
 }
 
+/**
+ * A line under the menu when the CLI has no list for it: Codex takes no "/" commands from apps, and the
+ * others report theirs only once a session has run on that machine.
+ */
+export function commandsHint(provider: string, cli: SlashCommand[] | undefined): string | undefined {
+  if (provider === 'codex') return "Codex doesn't accept / commands from apps";
+  return cli?.length ? undefined : 'Commands appear once this agent has started';
+}
+
+/** Whether the message is "/" plus a name being typed (the menu may show). */
+export const typingCommand = (value: string) => /^\/\S*$/.test(value);
+
 /** Entries for what is typed so far: prefix matches first, then matches inside the name or description. */
 export function matchCommands(commands: SlashCommand[], value: string): SlashCommand[] {
   const typed = /^\/(\S*)$/.exec(value);
