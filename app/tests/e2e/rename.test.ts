@@ -181,7 +181,7 @@ describe('right-click menu and renaming', () => {
 
     // Project: right-click its head, rename in place.
     await page.getByTestId('team-head').first().click({ button: 'right' });
-    expect(await items()).toEqual(['menu-new-chat', 'menu-import-conversation', 'menu-rename-project']);
+    expect(await items()).toEqual(['menu-new-chat', 'menu-import-conversation', 'menu-rename-project', 'menu-archive-project']);
     await page.getByTestId('menu-rename-project').click();
     await page.getByTestId('rename-project-input').fill('Shop front');
     await page.getByTestId('rename-project-input').press('Enter');

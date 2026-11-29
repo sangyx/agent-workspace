@@ -33,6 +33,10 @@ export interface Project {
   externalId?: string;
   externalName?: string;
   kind?: "research" | "chat";
+  /** Chat display only (never sent to the host): set aside in the sidebar's Archived section. */
+  chatArchived?: boolean;
+  /** Chat display only: the sidebar section chosen by the user, overriding `kind`. */
+  section?: "research" | "chat";
   projectId: string;
   name: string;
   rootPath: string;

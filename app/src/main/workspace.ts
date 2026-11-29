@@ -2094,6 +2094,21 @@ export class Workspace {
     return p;
   }
 
+  /** How Chat lists a project (archived, section); kept in this store only, never sent to the host. */
+  setProjectDisplay(projectId: string, change: { archived?: boolean; section?: 'research' | 'chat' | null }): Project {
+    const p = this.project(projectId);
+    if (change.archived !== undefined) {
+      if (change.archived) p.chatArchived = true;
+      else delete p.chatArchived;
+    }
+    if (change.section !== undefined) {
+      if (change.section && change.section !== (p.kind ?? 'chat')) p.section = change.section;
+      else delete p.section;
+    }
+    this.changed();
+    return p;
+  }
+
   async remove(taskId: string, options: { keepFiles?: boolean } = {}): Promise<string> {
     const t = this.task(taskId);
     await this.stop(taskId);

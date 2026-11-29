@@ -306,6 +306,8 @@ export function createElectronWorkspaceHost(
     },
     "project:rename": (i: { projectId: string; name: string }) =>
       workspace.renameProject(i.projectId, i.name),
+    "project:display": (i: { projectId: string; archived?: boolean; section?: "research" | "chat" | null }) =>
+      workspace.setProjectDisplay(i.projectId, i),
     "project:models": (i: Parameters<Workspace["listProjectModels"]>[0]) =>
       workspace.listProjectModels(i),
     "project:add": (i: { rootPath: string; name?: string; host?: string }) =>

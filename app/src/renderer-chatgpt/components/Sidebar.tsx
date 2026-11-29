@@ -3,7 +3,7 @@ import { ArchivedConversations } from '../../renderer/components/ArchivedConvers
 import { useConversationActions } from '../../renderer/components/ConversationActions';
 import { ProjectConversationActions, projectConversationItems } from '../../renderer/components/ProjectConversationActions';
 import { useState, type MouseEvent } from 'react';
-import { needsYou, recentConversations, type Team } from '../../shared/agent-order';
+import { needsYou, projectSection, recentConversations, sidebarProjects, type Team } from '../../shared/agent-order';
 import type { Task, WorkspaceSnapshot } from '../../shared/types';
 import { displayName, Icon, liveSubtasks, PROVIDER_LABEL, STATUS_LABEL, SubtaskDots, SubtaskThread } from './bits';
 import { AccountLimits } from './SessionUsage';
@@ -74,7 +74,6 @@ export function Sidebar({
       const rootPath = await call('project:pickDirectory', {});
       if (rootPath) {
         const project = await call('project:add', { rootPath });
-        setShowProjects(true);
         setEditing({ projectId: project.projectId });
       }
     } catch (error) {
@@ -90,7 +89,19 @@ export function Sidebar({
   const [editing, setEditing] = useState<{ taskId: string; field: AgentField; needs: boolean } | { projectId: string } | null>(null);
   const editingField = (t: Task, needs: boolean) => (editing && 'taskId' in editing && editing.taskId === t.taskId && editing.needs === needs ? editing.field : null);
   const editingProject = (id: string) => !!editing && 'projectId' in editing && editing.projectId === id;
-  const projectItems = (projectId: string): MenuItem[] => [...projectConversationItems(projectId, onNewTask, onResume), { id: 'rename-project', label: tr('Rename project…'), icon: 'pencil', onSelect: () => setEditing({ projectId }) }];
+  const projectItems = (projectId: string): MenuItem[] => {
+    const p = snapshot.projects.find((x) => x.projectId === projectId);
+    const display = (change: { archived?: boolean; section?: 'research' | 'chat' | null }) => void call('project:display', { projectId, ...change });
+    const other = p && projectSection(p) === 'research' ? 'chat' : 'research';
+    return [
+      ...projectConversationItems(projectId, onNewTask, onResume),
+      { id: 'rename-project', label: tr('Rename project…'), icon: 'pencil', onSelect: () => setEditing({ projectId }) },
+      // How Chat lists the project; kept in Agent Workspace only, the host's projects are not changed.
+      ...(p?.chatArchived ? [] : [{ id: 'project-section', label: tr(other === 'research' ? 'Show under Research projects' : 'Show under Other projects'), icon: 'folder' as const, onSelect: () => display({ section: other }) }]),
+      ...(p?.section && !p.chatArchived ? [{ id: 'project-section-default', label: tr('Use default section'), onSelect: () => display({ section: null }) }] : []),
+      { id: 'archive-project', label: tr(p?.chatArchived ? 'Unarchive project' : 'Archive project'), icon: 'archive', onSelect: () => display({ archived: !p?.chatArchived }) },
+    ];
+  };
   const projectMenu = (e: MouseEvent, projectId: string) => menu.open(menuAt(e, projectItems(projectId)));
   const projectNameEdit = (team: Team) => (
     <InlineEdit
@@ -115,20 +126,10 @@ export function Sidebar({
   const now = useTick(snapshot.tasks.some((t) => t.subtasks?.some((x) => x.status === 'running')) ? 1000 : 30_000);
   const waiting = needsYou(snapshot.tasks, openAll);
   const projectName = (id: string) => snapshot.projects.find((p) => p.projectId === id)?.name ?? '';
-  // Projects where nothing is going on (every agent idle for days or set aside) fold into one
-  // "Archived" row at the end, so the list does not grow with every project ever used. A project
-  // comes back by itself as soon as one of its agents does something, or is opened or messaged.
-  const live = teamList.filter((team) => team.active);
-  const listedProjects = new Set(teamList.map((team) => team.project.projectId));
-  for (const project of snapshot.projects) {
-    if (!listedProjects.has(project.projectId)) {
-      live.push({ project, members: [], idle: [], archived: [], counts: { waiting: 0, running: 0, failed: 0 }, active: true });
-    }
-  }
-  const hasResearch=snapshot.projects.some(p=>p.kind==='research');
-  const [showProjects, setShowProjects] = useState(false);
-  const visibleProjects = showProjects ? live : live.filter((team, i) => i < 6 || team.members.some((task) => task.taskId === focusId) || team.idle.some((task) => task.taskId === focusId) || editingProject(team.project.projectId));
-  const archived = teamList.filter((team) => !team.active);
+  // Every project is listed (a quiet one folds its agents into "N idle"); only the projects the user
+  // archived here go to the "Archived" row at the end, until unarchived.
+  const { live, archived } = sidebarProjects(teamList, snapshot.projects);
+  const hasResearch = live.some((team) => projectSection(team.project) === 'research');
   const [archiveOpen, setArchiveOpenState] = useState(() => localStorage.getItem('amw.archiveOpen') === '1');
   const setArchiveOpen = (on: boolean) => {
     localStorage.setItem('amw.archiveOpen', on ? '1' : '0');
@@ -343,19 +344,18 @@ export function Sidebar({
       <nav className="agent-list" aria-label={tr('Projects')} onScroll={showScrollbarAWhile} data-testid="agent-list">
         {snapshot.projects.length === 0 ? <div className="muted small pad-x">{tr('No projects yet.')}</div> : null}
         {(['research','chat'] as const).map(kind=>{
-          const teams=visibleProjects.filter(team=>(team.project.kind||'chat')===kind);
+          const teams=live.filter(team=>projectSection(team.project)===kind);
           return teams.length ? <div key={kind} data-project-kind={kind}>{hasResearch?<div className="sidebar-section"><span>{tr(kind==='research'?'Research projects':'Other projects')}</span></div>:null}{teams.map(renderTeam)}</div>:null;
         })}
-        {live.length > 6 ? <button className="team-idle" aria-expanded={showProjects} onClick={() => setShowProjects(!showProjects)}>{tr(showProjects ? 'Show less' : 'Show more')}</button> : null}
         <ArchivedConversations tasks={snapshot.tasks} projects={snapshot.projects} renderRow={row} />
         {archived.length ? (
           <div className="team-archive" data-testid="team-archive">
-            <button className="team-head team-archive-head" onClick={() => setArchiveOpen(!archiveShown)} aria-expanded={archiveShown} data-testid="team-archive-head" title={tr('Nothing going on for 3 days; a project comes back when one of its agents is used.')}>
+            <button className="team-head team-archive-head" onClick={() => setArchiveOpen(!archiveShown)} aria-expanded={archiveShown} data-testid="team-archive-head" title={tr('Projects you archived here; right-click one to unarchive it.')}>
               <span className="team-chevron" aria-hidden>
                 <Icon name="chevron" size={12} />
               </span>
               <span className="team-name truncate">{tr('Archived')}</span>
-              <span className="team-count idle">{tr('{n} projects', { n: archived.length })}</span>
+              <span className="team-count idle">{archived.length === 1 ? tr('1 project') : tr('{n} projects', { n: archived.length })}</span>
             </button>
             {archiveShown ? archived.map(renderArchived) : null}
           </div>

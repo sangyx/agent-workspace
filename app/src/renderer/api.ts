@@ -45,6 +45,7 @@ export interface Outputs {
   'project:pickDirectory': string | null;
   'project:add': Project;
   'project:rename': Project;
+  'project:display': Project;
   'ssh:hosts': Array<{ host: string; hostName?: string; user?: string }>;
   'ssh:setEnabled': void;
   'ssh:check': RemoteHostStatus;

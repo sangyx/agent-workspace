@@ -86,7 +86,15 @@ export function Sidebar({
   const [editing, setEditing] = useState<{ taskId: string; field: AgentField; needs: boolean } | { projectId: string } | null>(null);
   const editingField = (t: Task, needs: boolean) => (editing && 'taskId' in editing && editing.taskId === t.taskId && editing.needs === needs ? editing.field : null);
   const editingProject = (id: string) => !!editing && 'projectId' in editing && editing.projectId === id;
-  const projectItems = (projectId: string): MenuItem[] => [...projectConversationItems(projectId, onNewTask, onResume), { id: 'rename-project', label: tr('Rename project…'), icon: 'pencil', onSelect: () => setEditing({ projectId }) }];
+  const projectItems = (projectId: string): MenuItem[] => {
+    const archivedHere = !!snapshot.projects.find((x) => x.projectId === projectId)?.chatArchived;
+    return [
+      ...projectConversationItems(projectId, onNewTask, onResume),
+      { id: 'rename-project', label: tr('Rename project…'), icon: 'pencil', onSelect: () => setEditing({ projectId }) },
+      // Kept in Agent Workspace only; the host's projects are not changed.
+      { id: 'archive-project', label: tr(archivedHere ? 'Unarchive project' : 'Archive project'), icon: 'archive', onSelect: () => void call('project:display', { projectId, archived: !archivedHere }) },
+    ];
+  };
   const projectMenu = (e: MouseEvent, projectId: string) => menu.open(menuAt(e, projectItems(projectId)));
   const projectNameEdit = (team: Team) => (
     <InlineEdit
@@ -187,11 +195,12 @@ export function Sidebar({
   };
   // A project whose agents are all in its research has no team of its own: its research still shows.
   const teamless = [...new Set(snapshot.research.map((r) => r.projectId))].filter((id) => !teamList.some((team) => team.project.projectId === id) && snapshot.projects.some((p) => p.projectId === id));
-  const live = teamList.filter((team) => team.active);
+  const shelved = (team: Team) => !team.active || !!team.project.chatArchived;
+  const live = teamList.filter((team) => !shelved(team));
   // The Archived section, by project: projects with nothing going on (all their agents), and the agents
   // archived one by one from projects still in use.
-  const archived = teamList.filter((team) => !team.active || team.archived.length);
-  const archivedAgents = (team: Team) => (team.active ? team.archived : [...team.members, ...team.idle, ...team.archived]);
+  const archived = teamList.filter((team) => shelved(team) || team.archived.length);
+  const archivedAgents = (team: Team) => (shelved(team) ? [...team.members, ...team.idle, ...team.archived] : team.archived);
   const archivedCount = archived.reduce((n, team) => n + archivedAgents(team).length, 0);
   const [archiveOpen, setArchiveOpenState] = useState(() => localStorage.getItem('amw.archiveOpen') === '1');
   const setArchiveOpen = (on: boolean) => {

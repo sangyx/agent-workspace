@@ -105,7 +105,7 @@ export function needsYou(tasks: Task[], open: AttentionItem[]): Task[] {
 }
 
 export interface Team {
-  project: Pick<Project, 'projectId' | 'name' | 'kind'>;
+  project: Pick<Project, 'projectId' | 'name' | 'kind' | 'chatArchived' | 'section'>;
   /** Members to show: working, waiting, or touched within IDLE_AFTER_MS; most urgent first. */
   members: Task[];
   /** Members folded into "N idle". */
@@ -128,7 +128,7 @@ function leadKey(t: Task, open: AttentionItem[]): { g: Group; at: number } {
  * first, then teams with someone working (the one that started first on top), then the rest, teams
  * whose members have all gone idle (folded) last.
  */
-export function teams(tasks: Task[], projects: Array<Pick<Project, 'projectId' | 'name' | 'kind'>>, open: AttentionItem[], now: number, idleAfterMs = IDLE_AFTER_MS): Team[] {
+export function teams(tasks: Task[], projects: Array<Team['project']>, open: AttentionItem[], now: number, idleAfterMs = IDLE_AFTER_MS): Team[] {
   const out: Array<Team & { lead: { g: Group; at: number } }> = [];
   for (const project of projects) {
     const all = rank(
@@ -156,6 +156,21 @@ export function teams(tasks: Task[], projects: Array<Pick<Project, 'projectId' |
   return out
     .sort((a, b) => a.lead.g - b.lead.g || Number(b.active) - Number(a.active) || a.lead.at - b.lead.at || a.project.name.localeCompare(b.project.name))
     .map(({ lead: _lead, ...team }) => team);
+}
+
+/** The sidebar section a project is listed under: the user's choice in Chat, else the host's category. */
+export function projectSection(p: Pick<Project, 'kind' | 'section'>): 'research' | 'chat' {
+  return p.section ?? p.kind ?? 'chat';
+}
+
+/**
+ * Every project for the sidebar: teams first (in their order), then projects with no agents yet;
+ * the ones the user archived in Chat go to `archived`, all others stay listed.
+ */
+export function sidebarProjects(list: Team[], projects: Array<Team['project']>): { live: Team[]; archived: Team[] } {
+  const listed = new Set(list.map((team) => team.project.projectId));
+  const all = [...list, ...projects.filter((p) => !listed.has(p.projectId)).map((project): Team => ({ project, members: [], idle: [], archived: [], counts: { waiting: 0, running: 0, failed: 0 }, active: true }))];
+  return { live: all.filter((team) => !team.project.chatArchived), archived: all.filter((team) => team.project.chatArchived) };
 }
 
 /** Agents in sidebar order as shown (expanded teams' members): what ⌘1–9 point at. */
