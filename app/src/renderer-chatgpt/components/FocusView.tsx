@@ -2,7 +2,7 @@ import { QuestionReplyMessage } from '../../renderer/QuestionReplyMessage';
 import { useHistoryRefresh } from '../../renderer/state';
 import {presentTranscriptItem} from '../../shared/presentation';
 import {ContextNotes} from '../../renderer/ContextNotes';
-import { Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { SideSlot } from '../side-slot';
 import { accountKey } from '../../shared/types';
@@ -41,7 +41,6 @@ import { CommandMenu, useCommandMenu } from './CommandMenu';
 import { commandsHint, composerCommands } from '../../shared/commandMenu';
 import { savedPreview, savePreview, type PreviewState } from '../preview-store';
 import { useDraft, setDraftText, setDraftImages } from '../drafts';
-import { RewindButton, RewindDialog } from '../../renderer/components/Rewind';
 import { nextListItem } from '../numbered-list';
 
 export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot }: { snapshot: WorkspaceSnapshot; task: Task; transcript: TranscriptItem[]; now: number; onOpen?: (taskId: string) => void; onVoiceSlot: (slot: HTMLSpanElement | null) => void }) {
@@ -253,7 +252,8 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
   // Every panel alike: beside the conversation when both fit, else (or maximized) in its place.
   const covering = !!sideKind && (previewMax || narrow);
   const shownWidth = Math.min(Math.max((previewShare ?? PREVIEW_SHARE) * bodyW, PREVIEW_MIN), previewMaxWidth(bodyW));
-  const [forking, setForking] = useState(false);
+  const [forking, setForking] = useState<false | { fromPrompt?: string }>(false);
+  const forkFrom = useCallback((prompt: string) => setForking({ fromPrompt: prompt }), []);
   const [syncing, setSyncing] = useState(false);
   const [removing, setRemoving] = useState(false);
   // Conversations on this computer can be forked once saved, when their provider supports it.
@@ -331,7 +331,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
       <section className="focus-main">
         <header className="focus-head drag">
           <div className="focus-name">
-            <TaskName key={task.taskId} task={task} tasks={snapshot.tasks} onFork={forkable ? () => setForking(true) : undefined} onControls={() => setChatControls(true)} />
+            <TaskName key={task.taskId} task={task} tasks={snapshot.tasks} onFork={forkable ? () => setForking({}) : undefined} onControls={() => setChatControls(true)} />
           </div>
           <button
             className="icon-btn task-index-toggle"
@@ -436,7 +436,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
                   aria-label={t('Fork')}
                   data-testid="fork-task"
                   disabled={task.status === 'running' || task.status === 'starting'}
-                  onClick={() => { setChatControls(false); setForking(true); }}
+                  onClick={() => { setChatControls(false); setForking({}); }}
                   data-tip={task.status === 'running' || task.status === 'starting' ? t('Fork after this turn') : t('Fork')}
                 >
                   <Icon name="branch" />
@@ -502,13 +502,13 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
             onClose={() => setRemoving(false)}
           />
         ) : null}
-        {forking ? <ForkDialog snapshot={snapshot} task={task} onClose={() => setForking(false)} onForked={(id) => onOpen?.(id)} /> : null}
+        {forking ? <ForkDialog snapshot={snapshot} task={task} fromPrompt={forking.fromPrompt} onClose={() => setForking(false)} onForked={(id) => onOpen?.(id)} /> : null}
 
         <div className="focus-body" ref={bodyRef}>
           {/* Kept mounted while the preview is maximized, so the conversation keeps its place. */}
           <div className="focus-thread" hidden={covering} ref={threadRef}>
             <PreviewContext.Provider value={{ preview: setPreview, openExternal }}>
-              <Transcript items={transcript} main={isMainAgent(task)} task={task} snapshot={snapshot} onOpen={onOpen} />
+              <Transcript items={transcript} main={isMainAgent(task)} task={task} snapshot={snapshot} onOpen={onOpen} onForkFrom={forkable ? forkFrom : undefined} />
             </PreviewContext.Provider>
             {/* Requests wait at the end of the conversation, where the agent asked, above the reply box. */}
             {items.length || task.retry ? (
@@ -871,14 +871,12 @@ function TaskName({ task, tasks, onFork, onControls }: { task: Task; tasks: Task
 
 // Memoized: resizing the window (or the side column) re-renders the view on every frame; the
 // conversation itself only when what it shows changes.
-const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void }) {
+const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void }) {
+  // A fork starts before one of the user's prompts after the first (the first is a new agent).
+  const firstPrompt = items.find((x) => x.role === 'user')?.id;
   const ref = useRef<HTMLDivElement>(null);
   // "Keep as memory" on one of the user's messages: the dialog, and the right-click menu that opens it.
   const [remember, setRemember] = useState<string | null>(null);
-  const [rewind, setRewind] = useState<string | null>(null);
-  const canRewind = !main && !!onOpen;
-  const rewindBusy = ['running', 'starting'].includes(task.status);
-  useEffect(() => setRewind(null), [task.taskId]);
   // Right-click on a message: Copy, and on what the user said themselves, Keep as memory.
   const menu = useContextMenu();
   const stick = useRef(true);
@@ -969,9 +967,9 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
                         menuAt(
                           e,
                           [
-                            item.role === 'user' && item.via !== 'main' && canRewind && { id: 'rewind', label: t('Rewind to this message'), icon: 'history' as const, disabled: rewindBusy, onSelect: () => setRewind(item.id) },
                             item.role === 'user' && item.via !== 'main' && { id: 'remember', label: t('Keep as memory…'), icon: 'remember' as const, onSelect: () => setRemember(item.id) },
                             !!text.trim() && { id: 'copy', label: picked ? t('Copy selection') : t('Copy'), icon: 'copy' as const, onSelect: () => void navigator.clipboard.writeText(text).catch(() => {}) },
+                            item.role === 'user' && item.id !== firstPrompt && !!onForkFrom && !!item.text.trim() && { id: 'fork-from', label: t('Fork from here…'), icon: 'branch' as const, onSelect: () => onForkFrom(item.text) },
                           ],
                           'message-menu',
                         ),
@@ -1007,7 +1005,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
               {item.streaming ? <span className="cursor" aria-hidden /> : null}
               {item.role === 'user' || (item.role === 'assistant' && !item.streaming) ? (
                 <div className="message-actions">
-                  {item.role === 'user' && item.via !== 'main' && canRewind ? <RewindButton disabled={rewindBusy} onClick={() => setRewind(item.id)} /> : null}
                   {item.role === 'user' && item.via !== 'main' ? <RememberButton onClick={() => setRemember(item.id)} /> : null}
                   {item.text.trim() ? <MessageCopyButton text={item.text} /> : null}
                 </div>
@@ -1066,10 +1063,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
         })}
       </div>
       {menu.element}
-      {rewind ? <RewindDialog task={task} messageId={rewind} onClose={() => setRewind(null)} onRewound={(taskId, text, images) => {
-        setDraftImages(taskId, images); setDraftText(taskId, text); onOpen?.(taskId);
-        requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus());
-      }} /> : null}
       {remember ? <RememberDialog task={task} itemId={remember} snapshot={snapshot} onClose={() => setRemember(null)} /> : null}
     </div>
     </>

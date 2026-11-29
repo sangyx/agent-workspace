@@ -41,7 +41,6 @@ import { CommandMenu, useCommandMenu } from './CommandMenu';
 import { commandsHint, composerCommands } from '../../shared/commandMenu';
 import { savedPreview, savePreview, type PreviewState } from '../preview-store';
 import { useDraft, setDraftText, setDraftImages } from '../drafts';
-import { RewindButton, RewindDialog } from '../../renderer/components/Rewind';
 
 export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapshot: WorkspaceSnapshot; task: Task; transcript: TranscriptItem[]; now: number; onOpen?: (taskId: string) => void }) {
   const directoryWarning = warningText(task.sharedCwdWarning || '');
@@ -884,10 +883,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
   const ref = useRef<HTMLDivElement>(null);
   // "Keep as memory" on one of the user's messages: the dialog, and the right-click menu that opens it.
   const [remember, setRemember] = useState<string | null>(null);
-  const [rewind, setRewind] = useState<string | null>(null);
-  const canRewind = !main && !!onOpen;
-  const rewindBusy = ['running', 'starting'].includes(task.status);
-  useEffect(() => setRewind(null), [task.taskId]);
   // Right-click on a message: Copy, and on what the user said themselves, Keep as memory.
   const menu = useContextMenu();
   const stick = useRef(true);
@@ -996,7 +991,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
                         menuAt(
                           e,
                           [
-                            item.role === 'user' && item.via !== 'main' && canRewind && { id: 'rewind', label: t('Rewind to this message'), icon: 'history' as const, disabled: rewindBusy, onSelect: () => setRewind(item.id) },
                             item.role === 'user' && item.via !== 'main' && { id: 'remember', label: t('Keep as memory…'), icon: 'remember' as const, onSelect: () => setRemember(item.id) },
                             !!text.trim() && { id: 'copy', label: picked ? t('Copy selection') : t('Copy'), icon: 'copy' as const, onSelect: () => void navigator.clipboard.writeText(text).catch(() => {}) },
                             item.role === 'user' && item.id !== firstPrompt && !!onForkFrom && !!item.text.trim() && { id: 'fork-from', label: t('Fork from here…'), icon: 'branch' as const, onSelect: () => onForkFrom(item.text) },
@@ -1014,7 +1008,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
                   {item.delivery === 'steer' ? <span className="delivery-tag">{t('added mid-turn')}</span> : null}
                   {item.delivery === 'interrupt' ? <span className="delivery-tag interrupt">{t('stopped the turn')}</span> : null}
                   {/* What the user said themselves can become memory (not what the main agent relayed). */}
-                  {item.via !== 'main' && canRewind ? <RewindButton disabled={rewindBusy} onClick={() => setRewind(item.id)} /> : null}
                   {item.via !== 'main' ? <RememberButton onClick={() => setRemember(item.id)} /> : null}
                 </div> : null}
               {item.role === 'user' && item.contextNotes?.length ? <ContextNotes notes={item.contextNotes}/> : null}
@@ -1082,10 +1075,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
         })}
       </div>
       {menu.element}
-      {rewind ? <RewindDialog task={task} messageId={rewind} onClose={() => setRewind(null)} onRewound={(taskId, text, images) => {
-        setDraftImages(taskId, images); setDraftText(taskId, text); onOpen?.(taskId);
-        requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus());
-      }} /> : null}
       {remember ? <RememberDialog task={task} itemId={remember} snapshot={snapshot} onClose={() => setRemember(null)} /> : null}
     </div>
     </>

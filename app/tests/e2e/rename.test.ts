@@ -165,7 +165,7 @@ describe('right-click menu and renaming', () => {
     await user.click({ button: 'right' });
     const msgMenu = page.getByTestId('message-menu');
     await msgMenu.waitFor();
-    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-rewind', 'menu-remember', 'menu-copy']);
+    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-remember', 'menu-copy']);
     expect(await msgMenu.evaluate((e) => e.className)).toBe('context-menu');
     await page.screenshot({ path: join(shots, 'rename-04-message-menu.png') });
     await page.getByTestId('menu-copy').click();

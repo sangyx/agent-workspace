@@ -1,6 +1,6 @@
 import { recognitionSchema, vocabularyWords } from '../shared/voice-settings';
 import {presentTranscriptItem} from '../shared/presentation';
-import { keepRewindHistory, rewindInstructions, rewindMessage } from '../shared/rewind';
+import { keepRewindHistory, rewindInstructions } from '../shared/rewind';
 import {sessionKey} from '../shared/session-identity';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -2797,33 +2797,6 @@ export class Workspace {
     return adapter.forkPoints(nativeSessionId, task.cwd, task.host);
   }
 
-  /** Rewind by branching before an exact display message ID, on any provider or host.
-   * A fresh native session avoids both future-context leakage and shared-writer conflicts. */
-  rewindTask(taskId: string, messageId: string): { task: Task; message: TranscriptItem } {
-    const source = this.task(taskId);
-    if (source === this.store.data.mainAgent) throw new Error('Open a project chat to rewind a message.');
-    if (this.connecting.has(taskId) || this.live.get(taskId)?.turnActive || ['running', 'starting'].includes(source.status))
-      throw new Error('Wait for the current turn to finish or stop it before rewinding.');
-    const saved = this.store.transcript(taskId);
-    const index = saved.findIndex(item => item.id === messageId);
-    const selected = saved[index];
-    if (!selected || selected.role !== 'user' || selected.via === 'main') throw new Error('Choose a message you sent to rewind.');
-    const task = this.addTask(this.newTaskIds(), {
-      projectId: source.projectId, provider: source.provider, host: source.host,
-      cwd: source.cwd, keepsOriginalFolder: true,
-      name: `${source.name} (rewind)`, nameSource: 'user', title: source.title,
-      status: 'idle', summary: 'Rewound conversation. Edit the message below to continue.',
-      permissionMode: source.permissionMode, model: source.model, mockScript: source.mockScript,
-      forkedFrom: { taskId: source.taskId, alias: source.alias },
-    });
-    task.reasoningEffort = source.reasoningEffort;
-    this.store.setTranscript(task.taskId, saved.slice(0, index).map(item => ({
-      ...structuredClone(item), id: `rewind-${randomUUID()}`, taskId: task.taskId,
-      inherited: true, streaming: undefined,
-    })));
-    this.changed();
-    return { task, message: rewindMessage(selected) };
-  }
 
   /**
    * A new agent that continues a copy of this agent's conversation, from now or from just before
