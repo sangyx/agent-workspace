@@ -1,5 +1,6 @@
-// Opening an agent's page starts its session in the background, so the first message does not wait
-// for it; looking is not using, so nothing the user sees of the agent (place, set aside, summary) changes.
+// In this fork, opening an agent's page refreshes its history read-only (it never claims a native session
+// another writer may be using) and the session is resumed when the agent is messaged; looking is not
+// using, so nothing the user sees of the agent (place, set aside, summary) changes.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -68,30 +69,30 @@ describe('connect on open', () => {
     const railBefore = await rail();
     const transcriptBefore = (await invoke<Array<{ text: string }>>(page, 'transcript:get', { taskId: a.taskId })).length;
 
-    // Opened: connected without a message; the header says so; nothing else moved.
+    // Opened: history refreshed read-only, no session claimed; nothing else moved.
     await row(a.alias).click();
-    await expect.poll(async () => (await snap(page)).connectedTaskIds, { timeout: 15_000 }).toContain(a.taskId);
-    await expect.poll(() => page.locator('.focus-head .status').getAttribute('title')).toBe('Provider session connected');
+    await expect.poll(() => page.getByTestId('transcript').count()).toBeGreaterThan(0);
+    await page.waitForTimeout(1_000);
+    expect((await snap(page)).connectedTaskIds).not.toContain(a.taskId);
     expect(visible(await task(a.taskId))).toEqual(before[a.taskId]);
     expect(await rail()).toEqual(railBefore);
     expect((await invoke<Array<{ text: string }>>(page, 'transcript:get', { taskId: a.taskId })).length).toBeLessThanOrEqual(transcriptBefore);
 
-    // The set-aside one, opened from its team's idle row: connected, still set aside.
+    // The set-aside one, opened from its team's idle row: not claimed, still set aside.
     await page.getByTestId('team-idle').click();
     await row(b.alias).click();
-    await expect.poll(async () => (await snap(page)).connectedTaskIds, { timeout: 15_000 }).toContain(b.taskId);
+    await page.waitForTimeout(1_000);
+    expect((await snap(page)).connectedTaskIds).not.toContain(b.taskId);
     expect(visible(await task(b.taskId))).toEqual(before[b.taskId]);
     await expect.poll(() => page.getByTestId('set-aside').getAttribute('aria-pressed')).toBe('true');
 
-    // Messaged: that is using it, as before (activity, back from set aside), on the session already there.
-    const sessions = (await snap(page)).sessions.length;
+    // Messaged: that is using it (activity, back from set aside); the native session is resumed now.
     await page.getByTestId('composer-input').fill('One more thing.');
     await page.getByTestId('composer-input').press('Enter');
     await expect.poll(async () => (await task(b.taskId)).setAside ?? false).toBe(false);
     const after = await task(b.taskId);
     expect(after.lastUserActivityAt).not.toBe(before[b.taskId].lastUserActivityAt);
     expect(after.updatedAt).not.toBe(before[b.taskId].updatedAt);
-    expect((await snap(page)).sessions.length).toBe(sessions);
     await expect.poll(() => page.getByTestId('transcript').innerText(), { timeout: 15_000 }).toMatch(/Resumed native mock session/);
   });
 });
