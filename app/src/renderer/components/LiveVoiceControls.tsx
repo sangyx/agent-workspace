@@ -3,6 +3,9 @@ import { LiveConversation, type LiveState } from '../voice/live';
 import { call } from '../api';
 import { Icon } from './bits';
 import { t } from '../i18n';
+/** How long a hidden view keeps a live voice chat before it ends (a page switch or a menu is shorter). */
+export const VOICE_STOP_GRACE_MS = 1_500;
+
 export function LiveVoiceControls({
   taskId,
   available,
@@ -38,9 +41,18 @@ export function LiveVoiceControls({
     session.current = controller;
     setState({ phase: 'off' });
     setMuted(false);
-    const stop = () => controller.end();
+    // An embedding host asks to stop voice whenever it hides this view, also for a moment (a page
+    // switch, a menu over it). End only if the view is still hidden (or on Settings) a moment later.
+    let pendingStop: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      clearTimeout(pendingStop);
+      pendingStop = setTimeout(() => {
+        if (document.visibilityState === 'hidden' || document.documentElement.dataset.hostPage === 'settings') controller.end();
+      }, VOICE_STOP_GRACE_MS);
+    };
     window.addEventListener('amw:voice-stop', stop);
     return () => {
+      clearTimeout(pendingStop);
       window.removeEventListener('amw:voice-stop', stop);
       controller.dispose();
       if (session.current === controller) session.current = undefined;
