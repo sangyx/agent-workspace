@@ -58,7 +58,7 @@ export function ChatAppearanceSettings({ settings }: { settings: Settings }) {
             })
           }
         >
-          <option value="claude">Claude</option>
+          <option value="claude">{t("Standard")}</option>
           <option value="chatgpt">ChatGPT</option>
         </select>
       </div>
@@ -154,8 +154,11 @@ export function useChatAppearance(
   renderer: "claude" | "chatgpt",
 ) {
   const css = activeChatCSS(settings?.chatAppearance?.customStyle);
+  // The chat style is a theme on this one interface (theme-chatgpt.css), not a separate renderer.
+  const chatStyle = settings?.chatAppearance?.interfaceStyle ?? "claude";
   useLayoutEffect(() => {
     document.documentElement.dataset.chatInterface = renderer;
+    document.documentElement.dataset.chatStyle = chatStyle;
     if (focusId) sessionStorage.setItem("amw.appearanceTask", focusId);
     let style = document.getElementById(
       "amw-chat-custom-style",
@@ -170,5 +173,5 @@ export function useChatAppearance(
       settingsOpen || document.documentElement.dataset.hostPage === "settings"
         ? "not all"
         : "all";
-  }, [css, settingsOpen, focusId, renderer]);
+  }, [css, settingsOpen, focusId, renderer, chatStyle]);
 }
