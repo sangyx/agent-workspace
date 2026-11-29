@@ -1223,6 +1223,7 @@ function Composer({
   const [permissionError, setPermissionError] = useState('');
   const [savingPermission, setSavingPermission] = useState(false);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   // Images pasted, dropped or picked go with the next message (the main agent passes them on when the work is about them).
   // @ lists the files in the agent's folder (the main agent has none: only @~/ and @/ browse there).
   const mention = useMentions(task.taskId, box, draft, setDraft, { browseOnly: isMainAgent(task) });
@@ -1275,7 +1276,7 @@ function Composer({
           setDraft('');
           attach.clear();
         }
-      } else {
+      } else if (!('cancelled' in r && r.cancelled)) {
         if (shell) setDraft((d) => d || text);
         setError(r.error ?? t('Not delivered'));
       }
@@ -1284,6 +1285,18 @@ function Composer({
       setError(errorText(e));
     } finally {
       setSending(false);
+    }
+  };
+  const stop = async () => {
+    if (stopping) return;
+    setStopping(true);
+    setError('');
+    try {
+      await call('task:interrupt', { taskId: task.taskId });
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setStopping(false);
     }
   };
   return (
@@ -1398,9 +1411,17 @@ function Composer({
               <Icon name="btw" />
             </button>
           ) : null}
-          <button className="send-btn" aria-label={t('Send')} title={t('Send')} disabled={(!draft.trim() && !(attach.items.length && !shell)) || sending || attach.busy || needsTurn} onClick={() => void send()}>
-            <Icon name="send" />
-          </button>
+          {working && !shell ? (
+            <button className="send-btn" aria-label={t('Stop generating')} title={t('Stop generating')} disabled={stopping} data-testid="composer-stop" onClick={() => void stop()}>
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
+              </svg>
+            </button>
+          ) : (
+            <button className="send-btn" aria-label={t('Send')} title={t('Send')} disabled={(!draft.trim() && !(attach.items.length && !shell)) || sending || attach.busy || needsTurn} onClick={() => void send()}>
+              <Icon name="send" />
+            </button>
+          )}
         </div>
       </div>
       {under ? <div className="composer-under">{under}</div> : null}
