@@ -23,7 +23,7 @@ export interface PeerHost {
   /** Counts the caller's user messages: call limits are per message, like the main agent's. */
   turnOf(taskId: string): number;
   /** Lead agents only: start a worker in the caller's own project folder. */
-  createFromPeer(callerId: string, args: { name: string; provider: AgentProvider }): Promise<Task>;
+  createFromPeer(callerId: string, args: { name: string; provider: AgentProvider; model?: string }): Promise<Task>;
   /** A reused worker takes its lead's current permission mode. */
   inheritPermission(callerId: string, workerId: string): Promise<void>;
   availableProviders(): AgentProvider[];
@@ -145,6 +145,7 @@ export function peerTools(host: PeerHost, caller: Task): WorkspaceTool[] {
               name: z.string().min(1).describe('A stable name for the worker, e.g. "Execution · exp-12".'),
               instruction: z.string().min(1).describe('What it should do, with file paths; it reads the files itself.'),
               provider: z.enum(CODING_PROVIDERS as [CodingProvider, ...CodingProvider[]]).optional().describe('Which CLI runs it (default: the first available).'),
+              model: z.string().min(1).optional().describe('Model for a new worker (default: a strong code model for that CLI at high reasoning effort).'),
             }),
             run: async (a: Record<string, unknown>) => {
               const name = String(a.name).trim();
@@ -157,7 +158,7 @@ export function peerTools(host: PeerHost, caller: Task): WorkspaceTool[] {
               const providers = host.availableProviders();
               const provider = (a.provider as AgentProvider | undefined) ?? providers[0];
               if (!provider || !providers.includes(provider)) return `Provider ${String(a.provider)} is not available here. Available: ${providers.join(', ') || 'none'}.`;
-              const t = await host.createFromPeer(caller.taskId, { name, provider });
+              const t = await host.createFromPeer(caller.taskId, { name, provider, model: a.model ? String(a.model) : undefined });
               const r = await host.sendFromPeer(caller.taskId, t.taskId, String(a.instruction), { reportBack: true });
               return r.ok ? `Started ${t.name} (${provider}${t.host ? ` on ${t.host}` : ''}); its reply will come back to you as a message.` : `Started ${t.name}, but the instruction was not delivered: ${r.error}`;
             },

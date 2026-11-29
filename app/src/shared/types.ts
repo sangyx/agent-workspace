@@ -517,6 +517,8 @@ export interface SubtaskInfo {
 }
 
 export interface Settings {
+  /** Model a lead's start_agent gives a new worker, by provider (overrides the built-in WORKER_MODELS). */
+  workerModels?: Partial<Record<AgentProvider, string>>;
   recognition?: import('./voice-settings').RecognitionSettings;
   liveVoice?: import('./voice-settings').LiveVoiceSettings;
   /** Chat interface and imported CSS, owned by Workspace rather than an embedding app. */

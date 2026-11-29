@@ -4682,10 +4682,18 @@ export class Workspace {
    * current permission mode (approvals still go through the worker's own CLI), answers through
    * report-back and does not dispatch further.
    */
-  async createFromPeer(callerId: string, args: { name: string; provider: AgentProvider }): Promise<Task> {
+  async createFromPeer(callerId: string, args: { name: string; provider: AgentProvider; model?: string }): Promise<Task> {
     const caller = this.task(callerId);
     if (!caller.canDispatch) throw new Error('This agent may not start other agents.');
-    const task = await this.createTask({ projectId: caller.projectId, provider: args.provider, title: args.name, name: args.name, isolate: false });
+    // Workers write code: by default a strong code model at high reasoning effort, unless the lead
+    // names a model or Settings › workerModels overrides the default. A model the CLI does not offer
+    // falls back to the CLI's own default rather than failing the dispatch.
+    const wanted = workerModel(args.provider, args.model, this.store.data.settings.workerModels);
+    const host = this.store.data.projects.find((p) => p.projectId === caller.projectId)?.host;
+    const offered = wanted.model ? await this.modelsFor(args.provider, host).catch(() => []) : [];
+    const chosen = offered.find((m) => m.id === wanted.model);
+    const task = await this.createTask({ projectId: caller.projectId, provider: args.provider, model: chosen?.id, title: args.name, name: args.name, isolate: false });
+    if (chosen && wanted.effort && chosen.reasoningEfforts?.includes(wanted.effort)) task.reasoningEffort = wanted.effort;
     if (task.cwd !== caller.cwd) task.cwd = caller.cwd;
     task.dispatchedBy = callerId;
     task.permissionMode = this.permissionModeOf(caller);
@@ -5004,4 +5012,18 @@ export function carriedTool(i: Pick<TranscriptItem, 'text' | 'toolLabel' | 'tool
   if (!parts.length && i.text.trim() && i.text.trim() !== title) parts.push(clipMiddle(i.text, failed ? 600 : 300, failed ? 1800 : 300));
   const body = parts.filter((p) => p.trim()).join('\n');
   return [head, body].filter(Boolean).join('\n');
+}
+
+/** A new worker's model and effort: the lead's choice, else Settings › workerModels, else the built-in default. */
+export const WORKER_MODELS: Partial<Record<AgentProvider, { model: string; effort?: ReasoningEffort }>> = {
+  codex: { model: 'gpt-6.2-sol', effort: 'high' },
+  claude: { model: 'claude-opus-5-5', effort: 'high' },
+  // Antigravity's model id carries the effort.
+  antigravity: { model: 'gemini-4-neon-high' },
+};
+export function workerModel(provider: AgentProvider, requested?: string, overrides?: Partial<Record<AgentProvider, string>>): { model?: string; effort?: ReasoningEffort } {
+  const base = WORKER_MODELS[provider];
+  const model = requested ?? overrides?.[provider] ?? base?.model;
+  // High effort only with the built-in model; a model chosen elsewhere keeps its own default effort.
+  return { model, effort: model && model === base?.model ? base?.effort : undefined };
 }

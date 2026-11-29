@@ -1412,6 +1412,27 @@ describe('dispatch', () => {
   });
 });
 
+describe('worker models', () => {
+  it('give a new worker a strong code model at high effort, unless the lead or Settings choose another', async () => {
+    const { workerModel, WORKER_MODELS } = await import('../../src/main/workspace');
+    expect(workerModel('codex')).toEqual({ model: WORKER_MODELS.codex!.model, effort: 'high' });
+    expect(workerModel('claude')).toEqual({ model: 'claude-opus-5-5', effort: 'high' });
+    expect(workerModel('antigravity')).toEqual({ model: 'gemini-4-neon-high', effort: undefined });
+    expect(workerModel('codex', undefined, { codex: 'gpt-mini' })).toEqual({ model: 'gpt-mini', effort: undefined });
+    expect(workerModel('codex', 'chosen', { codex: 'gpt-mini' })).toEqual({ model: 'chosen', effort: undefined });
+    expect(workerModel('mock')).toEqual({ model: undefined, effort: undefined });
+  });
+  it('fall back to the CLI default when the model is not offered, instead of failing the dispatch', async () => {
+    const ws = open();
+    const project = await ws.addProject(repo(), 'shop');
+    const lead = await ws.createTask({ projectId: project.projectId, provider: 'mock', name: 'Lead', title: 'Lead', isolate: false, instruction: 'Plan.' });
+    lead.canDispatch = true;
+    const worker = await ws.createFromPeer(lead.taskId, { name: 'Execution · exp-2', provider: 'mock', model: 'not-a-model' });
+    expect(worker.model).toBeUndefined();
+    expect(worker.reasoningEffort ?? null).toBeNull();
+  });
+});
+
 describe('main agent tools', () => {
   it('see every agent, find them by name or role, and message them on the user’s behalf', async () => {
     const ws = open();
