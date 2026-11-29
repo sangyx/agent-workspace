@@ -2,7 +2,7 @@ import { recognitionSchema, vocabularyWords } from '../shared/voice-settings';
 import {presentTranscriptItem} from '../shared/presentation';
 import { keepRewindHistory, rewindInstructions } from '../shared/rewind';
 import {sessionKey} from '../shared/session-identity';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -57,7 +57,7 @@ import { cleanLabel, labelLang, labelPrompt, labelRequest, labelRetry, needsNewL
 import { MAIN_AGENT_PROMPT, pickMainProvider, workspaceTools } from './main-agent';
 import { DISPATCH_NOTE, PEER_TOOLS_NOTE, peerTools } from './peer-tools';
 import { gitRoot, repoOf, WorktreeService } from './worktree';
-import { GROUPING_PROMPT, GROUPING_UPDATE_NOTE, GROUPING_VERSION, mergeGrouping, parseGrouping, turnsDigest, turnsOf, type MapGrouping } from '../shared/session-map';
+import { GROUPING_PROMPT, GROUPING_UPDATE_NOTE, GROUPING_VERSION, mergeGrouping, parseGrouping, groupingDigest, turnsDigest, turnsOf, type MapGrouping } from '../shared/session-map';
 import { localPath, readLocal, readRemote, workDirs, type PreviewWhere } from './preview';
 import { run } from './util/exec';
 import { DISTILL_SYSTEM, distillPrompt, parseDistill } from './memory-distill';
@@ -137,6 +137,8 @@ export function shellContext(command: string, stdout: string, stderr: string): s
 }
 
 export interface WorkspaceOptions {
+  /** An embedding host may enforce its own document approvals before a peer dispatch. */
+  beforePeerAction?: (action:"create"|"send", caller:Task, target:Pick<Task,"name"|"projectId"|"dispatchedBy">) => Promise<void>;
   dataDir: string;
   adapters: Partial<Record<AgentProvider, ProviderAdapter>>;
   openai?: OpenAiClient;
@@ -159,6 +161,9 @@ export interface WorkspaceOptions {
   home?: string;
   /** Replaces the CLIs' one-shot answers for background jobs (tests). */
   backgroundModel?: (system: string, prompt: string) => Promise<string>;
+  /** Task-index batching and background deadline (tests may shorten them). */
+  mapRefreshMs?: number;
+  backgroundTimeoutMs?: number;
   /** How long a label stands before new work may rewrite it (tests use 0). */
   labelRefreshMs?: number;
   /** Waits between attempts to reach a host again after its connection went (ms; the last repeats). */
@@ -585,6 +590,8 @@ export class Workspace {
 
   async shutdown(): Promise<void> {
     this.closed = true;
+    for(const timer of this.mapTimers.values())clearTimeout(timer);
+    this.mapTimers.clear();
     clearInterval(this.memSync.timer);
     this.memSync.started = false;
     // Detach first so close-time events are dropped; restart recovery then marks state honestly.
@@ -1481,6 +1488,7 @@ export class Workspace {
       // Read from the cached groupings only: nothing is asked of a model to fill it.
       limits: d.limits ?? {},
       update: this.updateState,
+      sessionMaps: d.sessionMaps ?? {},
       workTitles: Object.fromEntries(Object.entries(d.sessionMaps ?? {}).flatMap(([id, g]) => (g.version === GROUPING_VERSION && g.tasks.length ? [[id, g.tasks.at(-1)!.title]] : []))),
     };
   }
@@ -1891,7 +1899,10 @@ export class Workspace {
   private backgroundQueue: Promise<unknown> = Promise.resolve();
 
   private serial<T>(job: () => Promise<T>): Promise<T> {
-    const result = this.backgroundQueue.then(job);
+    const result = this.backgroundQueue.then(() => new Promise<T>((resolve,reject)=>{
+      const timeout=setTimeout(()=>reject(Error('Background summary timed out')),this.opts.backgroundTimeoutMs ?? 45_000);
+      Promise.resolve().then(job).then(resolve,reject).finally(()=>clearTimeout(timeout));
+    }));
     this.backgroundQueue = result.catch(() => {});
     return result;
   }
@@ -1924,30 +1935,55 @@ export class Workspace {
     const cached = cache[taskId] as MapGrouping | undefined;
     const current = cached?.version === GROUPING_VERSION ? cached : undefined;
     if (!turns) return null;
-    if (current && current.turns === turns) return current;
+    const digest=turnsDigest(items);
+    const fingerprint=createHash('sha256').update(digest).digest('hex');
+    if(current && current.turns===turns && !current.fingerprint){current.fingerprint=fingerprint;return current;}
+    if (current && current.turns === turns && current.fingerprint === fingerprint) return current;
+    const retry=this.mapRetry.get(taskId);
+    if(retry && Date.now()<retry.at && retry.fingerprint===fingerprint)return current ?? null;
+    // Batch a burst of small changes; keep the old map visible while a summary catches up.
+    const cooldown=this.opts.mapRefreshMs ?? 30_000;
+    if(current?.updatedAt && Date.now()-current.updatedAt<cooldown){
+      if(!this.mapTimers.has(taskId)){
+        const timer=setTimeout(()=>{this.mapTimers.delete(taskId);if(!this.closed)void this.sessionMapGrouping(taskId).catch(()=>{});},cooldown-(Date.now()-current.updatedAt)+10);
+        timer.unref();this.mapTimers.set(taskId,timer);
+      }
+      return current;
+    }
     if (!this.canLabel()) return current ?? null;
     const ask = this.backgroundAsk();
     if (!ask) return current ?? null;
     const pending = this.mapAsks.get(taskId);
-    if (pending) return pending;
+    if (pending) return current ?? pending;
     const job = (async () => {
       try {
         // Few new turns: only the latest task is looked at again (earlier ones stay as they were);
         // many, or none cached yet: the whole session.
         const last = current?.tasks.at(-1);
         let grouping: MapGrouping | null;
-        if (current && last && turns - current.turns <= 15) {
-          const note = GROUPING_UPDATE_NOTE(last.start, current.tasks.slice(0, -1).map((t) => t.title));
-          const fresh = parseGrouping(await ask(GROUPING_PROMPT, `${note}\n\n${turnsDigest(items, last.start)}`), turns, last.start);
+        if (current && last && turns >= current.turns && turns - current.turns <= 15) {
+          const window=groupingDigest(items,last.start);
+          const note = GROUPING_UPDATE_NOTE(window.first, current.tasks.filter(t=>t.start<window.first).map((t) => t.title));
+          const fresh = parseGrouping(await ask(GROUPING_PROMPT, `${note}\n\n${window.text}`), turns, window.first);
           grouping = fresh ? mergeGrouping(current, fresh) : null;
-        } else grouping = parseGrouping(await ask(GROUPING_PROMPT, turnsDigest(items)), turns);
+        } else {
+          const window=groupingDigest(items);
+          grouping=parseGrouping(await ask(GROUPING_PROMPT, window.text),turns,window.first);
+          if(grouping && window.first>0)grouping.tasks.unshift({start:0,title:'Earlier conversation (not summarized)'});
+        }
         if (grouping) {
+          const latest=this.store.transcript(taskId);
+          // A rewind/edit during the request cannot install a grouping for the old transcript.
+          if(turnsOf(latest).length < turns || (turnsOf(latest).length===turns && createHash('sha256').update(turnsDigest(latest)).digest('hex')!==fingerprint))return current ?? null;
+          grouping.fingerprint=fingerprint;grouping.updatedAt=Date.now();
           cache[taskId] = grouping;
           // Its last task's title is what the sidebar and header show for the agent: send a new snapshot.
           this.changed();
         }
+        if(!grouping)this.mapRetry.set(taskId,{at:Date.now()+60_000,fingerprint});
         return grouping ?? current ?? null;
       } catch (error) {
+        this.mapRetry.set(taskId,{at:Date.now()+60_000,fingerprint});
         this.log('session map grouping failed', error);
         return current ?? null;
       } finally {
@@ -1955,9 +1991,11 @@ export class Workspace {
       }
     })();
     this.mapAsks.set(taskId, job);
-    return job;
+    return current ?? job;
   }
 
+  private mapRetry = new Map<string,{at:number;fingerprint:string}>();
+  private mapTimers = new Map<string,ReturnType<typeof setTimeout>>();
   private mapAsks = new Map<string, Promise<MapGrouping | null>>();
 
   // ---------------------------------------------------------------- side questions ("btw")
@@ -4875,8 +4913,9 @@ export class Workspace {
   /** Callers waiting for an agent's next finished turn (send_to_agent with report_back). */
   private peerReports = new Map<string, Set<string>>();
 
-  sendFromPeer(fromId: string, toId: string, text: string, opts: { interrupt?: boolean; reportBack?: boolean }) {
+  async sendFromPeer(fromId: string, toId: string, text: string, opts: { interrupt?: boolean; reportBack?: boolean }) {
     const from = this.task(fromId);
+    await this.opts.beforePeerAction?.("send",from,this.task(toId));
     if (fromId === toId) return Promise.resolve({ ok: false, error: 'An agent cannot message itself.' });
     if (toId === this.store.data.mainAgent?.taskId) return Promise.resolve({ ok: false, error: 'The main agent takes messages from the user only.' });
     if (opts.reportBack) {
@@ -4928,6 +4967,7 @@ export class Workspace {
   async createFromPeer(callerId: string, args: { name: string; provider: AgentProvider; model?: string }): Promise<Task> {
     const caller = this.task(callerId);
     if (!caller.canDispatch) throw new Error('This agent may not start other agents.');
+    await this.opts.beforePeerAction?.("create",caller,{name:args.name,projectId:caller.projectId,dispatchedBy:callerId});
     // Workers write code: by default a strong code model at high reasoning effort, unless the lead
     // names a model or Settings › workerModels overrides the default. A model the CLI does not offer
     // falls back to the CLI's own default rather than failing the dispatch.

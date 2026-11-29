@@ -126,9 +126,9 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   // conversation when the window leaves room, else in the side column.
   const threadRef = useRef<HTMLDivElement>(null);
   const turnCount = useMemo(() => transcript.filter((i) => i.role === 'user').length, [transcript]);
-  const [grouping, setGrouping] = useState<MapGrouping | null>(null);
+  const [grouping, setGrouping] = useState<MapGrouping | null>(()=>snapshot.sessionMaps?.[task.taskId] ?? null);
   const settled = task.status !== 'running' && task.status !== 'starting';
-  useEffect(() => setGrouping(null), [task.taskId]);
+  useEffect(() => setGrouping(snapshot.sessionMaps?.[task.taskId] ?? null), [task.taskId, snapshot.sessionMaps?.[task.taskId]?.fingerprint, snapshot.sessionMaps?.[task.taskId]?.updatedAt]);
   useEffect(() => {
     if (turnCount < 2 || !settled) return;
     let live = true;

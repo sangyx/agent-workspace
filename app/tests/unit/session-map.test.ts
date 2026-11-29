@@ -1,8 +1,8 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { mergeGrouping, parseGrouping, GROUPING_VERSION, PAUSE_MS, sessionMap, turnsDigest } from '../../src/shared/session-map';
+import { describe, expect, it, vi } from 'vitest';
+import { mergeGrouping, parseGrouping, groupingDigest, GROUPING_VERSION, PAUSE_MS, sessionMap, turnsDigest } from '../../src/shared/session-map';
 import type { TranscriptItem } from '../../src/shared/types';
 import { Workspace } from '../../src/main/workspace';
 
@@ -91,7 +91,7 @@ describe('session map', () => {
 
   it('asks the model once per new turns and keeps its answer', async () => {
     const asked: string[] = [];
-    const ws = new Workspace({ dataDir: mkdtempSync(join(tmpdir(), 'amw-map-')), adapters: {}, backgroundModel: async (_s, prompt) => (asked.push(prompt), '{"tasks":[{"start":0,"title":"Orders v2"},{"start":3,"title":"Refunds"}]}') });
+    const ws = new Workspace({ dataDir: mkdtempSync(join(tmpdir(), 'amw-map-')), adapters: {}, mapRefreshMs:0, backgroundModel: async (_s, prompt) => (asked.push(prompt), '{"tasks":[{"start":0,"title":"Orders v2"},{"start":3,"title":"Refunds"}]}') });
     const store = (ws as unknown as { store: { setTranscript(id: string, items: TranscriptItem[]): void } }).store;
     store.setTranscript('t', session());
     expect((await ws.sessionMapGrouping('t'))?.tasks.map((t) => t.title)).toEqual(['Orders v2', 'Refunds']);
@@ -99,7 +99,7 @@ describe('session map', () => {
     expect(asked.length).toBe(1);
     store.setTranscript('t', [...session(), user('and the refund emails', 20)]);
     await ws.sessionMapGrouping('t');
-    expect(asked.length).toBe(2);
+    await vi.waitFor(()=>expect(asked.length).toBe(2));
   });
 
   it('keeps outcome, status and decisions only where they are grounded in the task’s own turns', () => {
@@ -117,6 +117,32 @@ describe('session map', () => {
     const map = sessionMap(session(), [], g);
     expect(map[0].decisions).toEqual([{ itemId: map[0].turnIds[1], turnId: map[0].turnIds[1], kind: 'decided', label: 'Keep v1 compatibility', about: 'Drop v1' }]);
     expect([map[0].outcome, map[0].status]).toEqual(['Endpoints moved, v1 kept', 'done']);
+  });
+
+  it('deduplicates requests, keeps cached maps visible, and detects a same-count edit', async()=>{
+    let release:(s:string)=>void=()=>{};let asks=0;
+    const ws=new Workspace({dataDir:mkdtempSync(join(tmpdir(),'amw-map-cache-')),adapters:{},mapRefreshMs:0,backgroundModel:async()=>{asks++;return new Promise<string>(r=>{release=r;});}});
+    ws.store.setTranscript('t',session());
+    const first=ws.sessionMapGrouping('t'),duplicate=ws.sessionMapGrouping('t');
+    await vi.waitFor(()=>expect(asks).toBe(1));release('{"tasks":[{"start":0,"title":"Saved index"}]}');
+    expect(await first).toEqual(await duplicate);
+    const edited=session();edited[0]={...edited[0],text:'A changed goal'};ws.store.setTranscript('t',edited);
+    expect((await ws.sessionMapGrouping('t'))?.tasks[0].title).toBe('Saved index');
+    await vi.waitFor(()=>expect(asks).toBe(2));release('{"tasks":[{"start":0,"title":"Changed goal"}]}');
+    await vi.waitFor(()=>expect(ws.store.data.sessionMaps?.t.tasks[0].title).toBe('Changed goal'));
+    await ws.shutdown();
+  });
+  it('times out a stalled label job without blocking other summaries or retrying on every switch',async()=>{
+    let asks=0;
+    const ws=new Workspace({dataDir:mkdtempSync(join(tmpdir(),'amw-map-timeout-')),adapters:{},backgroundTimeoutMs:20,backgroundModel:async()=>{asks++;if(asks===1)return new Promise<string>(()=>{});return '{"tasks":[{"start":0,"title":"Healthy"}]}';}});
+    ws.store.setTranscript('stalled',session());ws.store.setTranscript('healthy',session());
+    expect(await ws.sessionMapGrouping('stalled')).toBeNull();
+    expect((await ws.sessionMapGrouping('healthy'))?.tasks[0].title).toBe('Healthy');
+    await ws.sessionMapGrouping('stalled');expect(asks).toBe(2);await ws.shutdown();
+  });
+  it('bounds the model digest for very long imported sessions',()=>{
+    const items=Array.from({length:1000},(_,i)=>user('a'.repeat(5000),i));
+    const digest=groupingDigest(items);expect(digest.first).toBe(920);expect(digest.text.length).toBeLessThan(48000);expect(digest.text).toContain('[999]');
   });
 
   it('an update keeps the earlier tasks and replaces from the latest one', () => {

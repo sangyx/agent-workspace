@@ -1447,6 +1447,18 @@ describe('dispatch', () => {
 });
 
 describe('worker models', () => {
+  it('lets an embedding host block worker creation and delivery before any dispatch',async()=>{
+    const dataDir=mkdtempSync(join(tmpdir(),'amw-host-gate-'));
+    const guard=vi.fn(async()=>{throw Error('Document approval required');});
+    const ws=new Workspace({dataDir,adapters:{mock:new MockAdapter(join(dataDir,'mock-sessions'),DELAY)},beforePeerAction:guard});opened.push(ws);
+    const p=await ws.addProject(repo(),'Gate');
+    const lead=await ws.createTask({projectId:p.projectId,provider:'mock',name:'Lead',title:'Lead',isolate:false});lead.canDispatch=true;
+    const target=await ws.createTask({projectId:p.projectId,provider:'mock',name:'Worker',title:'Worker',isolate:false});
+    const count=ws.snapshot().tasks.length;
+    await expect(ws.createFromPeer(lead.taskId,{name:'New worker',provider:'mock'})).rejects.toThrow('Document approval required');
+    await expect(ws.sendFromPeer(lead.taskId,target.taskId,'Run it',{})).rejects.toThrow('Document approval required');
+    expect(ws.snapshot().tasks).toHaveLength(count);expect(guard).toHaveBeenCalledTimes(2);
+  });
   it('give a new worker a strong code model at high effort, unless the lead or Settings choose another', async () => {
     const { workerModel, WORKER_MODELS } = await import('../../src/main/workspace');
     expect(workerModel('codex')).toEqual({ model: WORKER_MODELS.codex!.model, effort: 'high' });

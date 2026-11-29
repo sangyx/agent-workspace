@@ -739,6 +739,8 @@ export interface WorkspaceSnapshot {
    * agent is on, for the sidebar row and the agent's header; absent until a map has been made.
    */
   workTitles: Record<string, string>;
+  /** Saved task maps are display data. Opening an agent never waits for a model. */
+  sessionMaps?: Record<string, import("./session-map").MapGrouping>;
   /** Per provider: its account's usage limits as last seen (Claude Code: after a turn; Codex: also at start). */
   /** Usage limits per account, keyed by `accountKey` (a provider on a machine: accounts differ between machines). */
   limits: Record<string, ProviderLimits>;

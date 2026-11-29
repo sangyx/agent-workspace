@@ -75,6 +75,9 @@ export interface GroupedDecision {
 
 /** A model's grouping of the turns: where each task starts (turn index), its title, outcome, status and decisions. */
 export interface MapGrouping {
+  /** Fingerprint of the bounded source digest: edits with the same turn count also invalidate it. */
+  fingerprint?: string;
+  updatedAt?: number;
   /** The prompt's version: an older cache is asked again. */
   version?: number;
   /** How many turns it covers (newer turns join the last task until it is asked again). */
@@ -135,6 +138,11 @@ export function turnsDigest(items: TranscriptItem[], from = 0): string {
     })
     .slice(from)
     .join('\n');
+}
+/** Summarize a bounded recent window. Old task labels stay cached; no whole-history resend. */
+export function groupingDigest(items:TranscriptItem[],from=0) {
+  const first=Math.max(from,turnsOf(items).length-80);
+  return {first,text:turnsDigest(items,first).split('\n').map(line=>line.slice(0,180)).join('\n')};
 }
 
 /** Turn indexes where tasks start, by structure alone (the stand-in until a model groups them). */

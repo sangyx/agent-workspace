@@ -73,6 +73,7 @@ export interface ComposerProps {
   sideChatHint?: string;
   /** Entries for the "/" menu shown while the message starts with "/". */
   commands?: ComposerCommand[];
+  commandsHint?: string;
 }
 export interface AIControlsProps {
   pid?: string;
