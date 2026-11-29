@@ -16,7 +16,8 @@ export function createHostMethods({
   Workspace,
   ClaudeAdapter,
   CodexAdapter,
-  AntigravityAdapter,
+  AcpAdapter,
+  ACP_AGENTS,
   MockAdapter,
   findExecutable,
   readLocal,
@@ -30,7 +31,10 @@ export function createHostMethods({
       claude: new ClaudeAdapter(),
       codex: new CodexAdapter(),
       gemini: new GeminiAdapter(findExecutable),
-      antigravity: new AntigravityAdapter(),
+      // Antigravity runs through the generic ACP provider (local or over SSH), as in the app.
+      antigravity: new AcpAdapter(
+        ACP_AGENTS.find((a) => a.id === "antigravity"),
+      ),
       ...(process.env.AMW_EMBED_TEST === "1"
         ? { mock: new MockAdapter(path.join(dataDir, "mock-sessions")) }
         : {}),
@@ -61,10 +65,6 @@ export function createHostMethods({
     const key = engine + "@" + (host || "local");
     if (checked.has(key) || engine === "mock") return;
     const executable = engine === "antigravity" ? "agy" : engine;
-    if (host && engine === "antigravity")
-      throw Error(
-        "Native Antigravity Chat is available on this Mac. Use the local Antigravity provider.",
-      );
     if (host) {
       const q = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
       const cmds = [

@@ -49,7 +49,6 @@ import {
   OpenAiClient,
 } from "./openai";
 import { ClaudeAdapter } from "./providers/claude";
-import { AntigravityAdapter } from "./providers/antigravity";
 import { CodexAdapter } from "./providers/codex";
 import { MockAdapter } from "./providers/mock";
 import { LocalStt } from "./stt/local";
@@ -154,11 +153,6 @@ export function createElectronWorkspaceHost(
   const localStt = new LocalStt(options.modelsDir, () => notifyModels());
   const openai = key ? new OpenAiClient(key) : undefined;
   const acpAdapters: Record<string, AcpAdapter> = process.env.AMW_ACP_OFF === '1' ? {} : Object.fromEntries(ACP_AGENTS.map(spec => [spec.id, new AcpAdapter(spec)]));
-  const antigravityModels = new AntigravityAdapter();
-  if (acpAdapters.antigravity && !process.env.AMW_ACP_COMMAND_ANTIGRAVITY) {
-    const activeModels = acpAdapters.antigravity.listModels.bind(acpAdapters.antigravity);
-    acpAdapters.antigravity.listModels = host => activeModels(host).catch(() => antigravityModels.listModels(host));
-  }
   const acpOf = (provider: string): AcpAdapter => { const adapter = acpAdapters[provider]; if (!adapter) throw new Error(`${provider} is not a coding agent reached through ACP.`); return adapter; };
   const workspace = new Workspace({
     dataDir,
