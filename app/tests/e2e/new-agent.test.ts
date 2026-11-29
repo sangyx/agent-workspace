@@ -180,6 +180,8 @@ describe('new agent', () => {
     // At the top of the dialog, before the project and provider choices.
     const hintTop = (await page.getByTestId('new-continue-hint').boundingBox())!.y;
     expect(hintTop).toBeLessThan((await page.locator('.modal .field').first().boundingBox())!.y);
+    // The provider choices sit under the folded "Model" row (default model unless opened).
+    await page.getByTestId('new-chat-model').locator('summary').click();
     await dialog.locator('label.radio').filter({ hasText: 'Mock' }).click();
     await page.screenshot({ path: join(shots, 'new-agent-01-dialog.png') });
     expect(await page.getByTestId('create-agent').isEnabled()).toBe(true);

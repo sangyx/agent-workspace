@@ -163,7 +163,7 @@ export function NewTaskDialog({ snapshot, initialProjectId, onClose, onCreated, 
       {/* For people who meant to pick up a conversation they already have: first, before choosing anything. */}
       {onContinue ? (
         <div className="hint new-continue" data-testid="new-continue-hint">
-          {t('Continuing an existing conversation?')}{' '}
+          {t('Continuing an earlier conversation?')}{' '}
           <button className="link" onClick={() => onContinue(projectId)} data-testid="new-continue-session">
             {t('Continue a session…')}
           </button>
