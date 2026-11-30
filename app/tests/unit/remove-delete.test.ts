@@ -88,8 +88,12 @@ describe('remove or delete an agent', () => {
     const a = await ws.createTask({ projectId: p.projectId, provider: 'mock', title: 'A', isolate: false, instruction: 'Do it.' });
     await until(() => snap().tasks.find((x) => x.taskId === a.taskId)?.status === 'done' && !!snap().sessions.find((s) => s.taskId === a.taskId && s.nativeSessionId));
     const id = snap().sessions.find((s) => s.taskId === a.taskId && s.nativeSessionId)!.nativeSessionId;
-    // The same conversation continued by a second agent (imported twice).
-    const b = await ws.importSession({ projectId: p.projectId, provider: 'mock' as never, nativeSessionId: id, cwd: p.rootPath, title: 'B' });
+    // Older stores can have two agents referencing one native conversation. A new
+    // import now reopens A, so seed that historical state directly.
+    const b = await ws.createTask({ projectId: p.projectId, provider: 'mock', title: 'B', isolate: false });
+    const aSession = ws.store.data.sessions.find((s) => s.taskId === a.taskId && s.nativeSessionId === id)!;
+    b.sessionLocalId = 'shared-session-b';
+    ws.store.data.sessions.push({ ...aSession, localId: b.sessionLocalId, taskId: b.taskId });
     // Nothing of A's own to delete: no worktree, and its only conversation is B's too.
     expect((await ws.removeInfo(a.taskId)).canDelete).toBe(false);
     await expect(ws.remove(a.taskId, { purge: true })).rejects.toThrow(/cannot be deleted/);
