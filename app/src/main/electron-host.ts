@@ -451,7 +451,8 @@ export function createElectronWorkspaceHost(
     "task:viewed": (i: { taskId: string }) => workspace.markViewed(i.taskId),
     "task:setPermissionMode": (i: { taskId: string; mode: PermissionMode }) =>
       workspace.setPermissionMode(i.taskId, i.mode),
-    "task:remove": (i: { taskId: string }) => workspace.remove(i.taskId),
+    "task:remove": (i: { taskId: string; purge?: boolean }) => workspace.remove(i.taskId, { purge: i.purge }),
+    "task:removeInfo": (i: { taskId: string }) => workspace.removeInfo(i.taskId),
     "task:deleteConversation": (i: { taskId: string }) => workspace.deleteConversation(i.taskId),
     "task:archive": (i: { taskId: string; on: boolean }) => workspace.archiveConversation(i.taskId, i.on),
     "sessions:discover": (i: { projectId: string; provider: NativeProvider }) =>

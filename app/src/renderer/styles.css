@@ -4703,6 +4703,52 @@ button.subtask-row:hover {
   color: var(--text-2);
   line-height: 1.5;
 }
+.confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-top: 2px;
+}
+.confirm .confirm-message {
+  margin: 0;
+}
+.confirm .modal-foot {
+  margin-top: 4px;
+}
+/* An option that changes what is confirmed: a quiet box, red-edged once it makes the action destructive. */
+.confirm-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  color: var(--text);
+  line-height: 1.45;
+  cursor: pointer;
+}
+.confirm-option:hover {
+  border-color: var(--border-strong);
+}
+.confirm-option.on {
+  border-color: color-mix(in srgb, var(--risk) 45%, transparent);
+  background: color-mix(in srgb, var(--risk) 6%, var(--panel));
+}
+.confirm-option input {
+  margin: 3px 0 0;
+  flex: none;
+  accent-color: var(--risk);
+}
+.confirm-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.confirm-warn {
+  color: var(--risk);
+  font-size: 12.5px;
+}
 .btn-danger {
   background: var(--risk);
   border-color: var(--risk);
@@ -9090,10 +9136,28 @@ code.nowrap {
   background: #fff;
   border-radius: 8px;
 }
-.remote-qr svg {
+.remote-qr svg,
+.remote-qr img {
   display: block;
   width: 100%;
   height: 100%;
+}
+.error-boundary {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  min-height: 100%;
+  text-align: center;
+}
+.error-boundary-compact {
+  min-height: 140px;
+  padding: 16px;
+}
+.error-boundary-title {
+  font-weight: 600;
 }
 /* Where a research is kept: its folders listed under the field, inside the dialog. */
 .research-folder-pop .project-list {
@@ -9152,4 +9216,32 @@ code.nowrap {
 .import-what button .icon {
   color: inherit;
   opacity: 0.85;
+}
+
+/* A research agent set apart: a small round approval mark (like the waiting badge), the meaning on hover. */
+.rg-asks circle {
+  fill: var(--panel);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+.rg-asks path {
+  fill: none;
+  stroke: var(--text-2);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.rg-asks.to-user circle {
+  fill: var(--needs-bg, var(--panel));
+  stroke: var(--needs);
+}
+.rg-asks.to-user path {
+  stroke: var(--needs);
+}
+
+/* The selected node, whatever its kind (their own border colours come later and are as specific): the accent, and a soft halo. */
+.rg-node.sel.sel .box {
+  stroke: var(--accent);
+  stroke-width: 2;
+  filter: drop-shadow(0 0 4px rgba(37, 99, 235, 0.45));
 }

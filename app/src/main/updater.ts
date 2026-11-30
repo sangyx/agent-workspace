@@ -8,7 +8,7 @@
 
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { accessSync, constants, createReadStream, createWriteStream, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { UpdateState } from '../shared/types';
 
@@ -46,10 +46,14 @@ export function isNewer(candidate: string, current: string): boolean {
   return false;
 }
 
+/** Pure filename with no path separators, traversal, or shell/batch metacharacters. */
+const SAFE_ASSET_NAME = /^[A-Za-z0-9._-]+$/;
+const isSafeAssetName = (name: string) => SAFE_ASSET_NAME.test(name) && !name.includes('..');
+
 /** The release's installer for this machine, as the release workflow names them. */
 export function assetFor(release: Release, platform: NodeJS.Platform, arch: string): ReleaseAsset | undefined {
-  if (platform === 'darwin') return release.assets.find((a) => a.name.endsWith(`-${arch}.dmg`));
-  if (platform === 'win32' && arch === 'x64') return release.assets.find((a) => /^Agent-Workspace-Setup-.*\.exe$/.test(a.name));
+  if (platform === 'darwin') return release.assets.find((a) => isSafeAssetName(a.name) && a.name.endsWith(`-${arch}.dmg`));
+  if (platform === 'win32' && arch === 'x64') return release.assets.find((a) => isSafeAssetName(a.name) && /^Agent-Workspace-Setup-.*\.exe$/.test(a.name));
   return undefined;
 }
 
@@ -203,7 +207,11 @@ export class Updater {
       return this.set({ status: 'error', error: `Could not check for updates: ${(error as Error).message}` });
     }
     const latest = release.tag_name.replace(/^v/, '');
-    if (release.draft || release.prerelease || !isNewer(latest, this.deps.version)) return this.set({ status: 'current', latest });
+    if (release.draft || release.prerelease || !isNewer(latest, this.deps.version)) {
+      // Up to date (an update just installed, say): no installer is needed any more.
+      this.prune();
+      return this.set({ status: 'current', latest });
+    }
     const asset = assetFor(release, this.deps.platform, this.deps.arch);
     const target = installTarget(this.deps.platform, this.deps.exe, this.deps.mounts?.());
     const base = { latest, notes: release.body?.trim() || undefined, url: release.html_url };
@@ -214,21 +222,39 @@ export class Updater {
 
   private async download(asset: ReleaseAsset, base: Pick<UpdateState, 'latest' | 'notes' | 'url'>): Promise<void> {
     const expected = /^sha256:([0-9a-f]{64})$/i.exec(asset.digest ?? '')?.[1]?.toLowerCase();
-    if (!expected) return this.set({ ...base, status: 'available', manual: true });
+    if (!expected || !isSafeAssetName(asset.name)) return this.set({ ...base, status: 'available', manual: true });
+    // Production downloads against the default GitHub feed must stay on official GitHub download hosts.
+    if (!this.deps.api && !this.deps.dryRun) {
+      let host = '';
+      let proto = '';
+      try {
+        const u = new URL(asset.browser_download_url);
+        host = u.hostname.toLowerCase();
+        proto = u.protocol;
+      } catch {
+        return this.set({ ...base, status: 'available', manual: true });
+      }
+      if (proto !== 'https:' || !(host === 'github.com' || host.endsWith('.githubusercontent.com')))
+        return this.set({ ...base, status: 'available', manual: true });
+    }
     mkdirSync(this.deps.dir, { recursive: true });
     const file = join(this.deps.dir, asset.name);
     // Downloaded before (an earlier check, or before a restart that did not install it): kept if it checks out.
     if (existsSync(file) && (await sha256File(file)) === expected) {
       this.file = file;
+      this.prune(file);
       return this.set({ ...base, status: 'ready', progress: 1, manual: false });
     }
     this.set({ ...base, status: 'downloading', progress: 0, manual: false });
     const part = `${file}.part`;
+    let out: ReturnType<typeof createWriteStream> | undefined;
     try {
       const r = await this.deps.fetch(asset.browser_download_url, { headers: { 'User-Agent': 'agent-workspace' } });
       if (!r.ok || !r.body) throw new Error(`download answered ${r.status}`);
       const hash = createHash('sha256');
-      const out = createWriteStream(part);
+      out = createWriteStream(part);
+      let streamErr: Error | null = null;
+      out.on('error', (e) => (streamErr = e));
       const total = asset.size || Number(r.headers.get('content-length')) || 0;
       let got = 0;
       let shown = 0;
@@ -236,24 +262,63 @@ export class Updater {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (streamErr) throw streamErr;
         hash.update(value);
         got += value.length;
-        if (!out.write(value)) await new Promise<void>((res) => out.once('drain', () => res()));
+        if (!out.write(value)) {
+          await new Promise<void>((res, rej) => {
+            const onDrain = () => {
+              out!.off('error', onErr);
+              res();
+            };
+            const onErr = (e: Error) => {
+              out!.off('drain', onDrain);
+              rej(e);
+            };
+            out!.once('drain', onDrain);
+            out!.once('error', onErr);
+          });
+        }
         const progress = total ? got / total : 0;
         if (progress - shown >= 0.02) {
           shown = progress;
           this.set({ progress });
         }
       }
-      await new Promise<void>((res, rej) => out.end((e?: Error | null) => (e ? rej(e) : res())));
+      if (streamErr) throw streamErr;
+      await new Promise<void>((res, rej) => out!.end((e?: Error | null) => (e ? rej(e) : res())));
       if (hash.digest('hex') !== expected) throw new Error('the download does not match the release’s checksum');
       rmSync(file, { force: true });
       renameSync(part, file);
       this.file = file;
+      this.prune(file);
       this.set({ status: 'ready', progress: 1 });
     } catch (error) {
+      out?.destroy();
       rmSync(part, { force: true });
       this.set({ status: 'error', error: `Could not download ${base.latest}: ${(error as Error).message}` });
+    }
+  }
+
+  /**
+   * Deletes downloaded installers other than `keep` (older versions, ones already installed, unfinished
+   * downloads), so one at most stays on disk. The install script is left: it may be what is running.
+   */
+  private prune(keep?: string): void {
+    let names: string[] = [];
+    try {
+      names = readdirSync(this.deps.dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const path = join(this.deps.dir, name);
+      if (path === keep || name.startsWith('install-update.')) continue;
+      try {
+        rmSync(path, { force: true, recursive: true });
+      } catch (error) {
+        this.deps.log?.('[update] could not delete', path, error);
+      }
     }
   }
 

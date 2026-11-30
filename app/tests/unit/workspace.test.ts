@@ -605,23 +605,32 @@ describe('moving a research’s agents into its folder', () => {
     writeFileSync(join(base, '-r-projects', 'abc-1.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
     const { moveClaudeSession } = await import('../../src/main/research-move');
     const was = process.env.HOME;
+    const wasProfile = process.env.USERPROFILE;
     process.env.HOME = home;
+    process.env.USERPROFILE = home;
     try {
       expect(await moveClaudeSession(undefined, 'abc-1', '/r/projects', '/r/projects/trace')).toBe('moved');
       expect(await moveClaudeSession(undefined, 'nope', '/r/projects', '/r/projects/trace')).toBe('none');
     } finally {
-      process.env.HOME = was;
+      if (was === undefined) delete process.env.HOME;
+      else process.env.HOME = was;
+      if (wasProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = wasProfile;
     }
     const out = readFileSync(join(base, '-r-projects-trace', 'abc-1.jsonl'), 'utf8');
     // A folder that is a link: the CLI looks under where it points.
     const real = mkdtempSync(join(tmpdir(), 'amw-test-real-'));
     const link = join(home, 'linked');
-    symlinkSync(real, link);
+    symlinkSync(real, link, process.platform === 'win32' ? 'junction' : undefined);
     process.env.HOME = home;
+    process.env.USERPROFILE = home;
     try {
       expect(await moveClaudeSession(undefined, 'abc-1', '/r/projects', link)).toBe('moved');
     } finally {
-      process.env.HOME = was;
+      if (was === undefined) delete process.env.HOME;
+      else process.env.HOME = was;
+      if (wasProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = wasProfile;
     }
     expect(existsSync(join(base, realpathSync(real).replace(/[^a-zA-Z0-9]/g, '-'), 'abc-1.jsonl'))).toBe(true);
     expect(out).not.toContain('小冯');
@@ -799,7 +808,7 @@ describe('a research’s agents work through the research', () => {
 });
 
 describe('what an agent asked the user is not lost', () => {
-  it('a research’s own messages leave it open (only the user answers it); after a restart a question stays, an approval expires', async () => {
+  it('the app’s own notices and other agents’ notes leave it open; after a restart a question stays, an approval expires', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'amw-test-data-'));
     const ws = open(dataDir);
     const p = await ws.addProject(repo(), 'shop');
@@ -814,6 +823,12 @@ describe('what an agent asked the user is not lost', () => {
     await until(() => ws.snapshot().tasks.find((x) => x.taskId === t.taskId)!.status !== 'running');
     await ws.send(t.taskId, 'Run 2 and 3.', 'text');
     expect(state('a-heur')).toBe('resolved');
+    // Another agent's message (not a lead answering a question passed to it) leaves it open too.
+    await until(() => ws.snapshot().tasks.find((x) => x.taskId === t.taskId)!.status !== 'running');
+    const peer = await ws.createTask({ projectId: p.projectId, provider: 'mock', title: 'Peer', isolate: false });
+    ask('a-heur-2');
+    await ws.researchTell(peer.taskId, t.taskId, 'FYI: run 3 is done.');
+    expect(state('a-heur-2')).toBe('open');
     // A native question and a native approval, open when the app quits.
     await until(() => ws.snapshot().tasks.find((x) => x.taskId === t.taskId)!.status !== 'running');
     ask('a-native-q', { providerRequestId: 'r1', sessionLocalId: 's1', questions: [{ id: 'q', question: 'Which next?', options: [{ id: 'o', label: 'A' }] }] });

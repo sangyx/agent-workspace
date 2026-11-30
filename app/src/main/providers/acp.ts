@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { acpCommandEnv, type AcpAgentSpec } from '../../shared/acp-agents';
@@ -12,7 +12,8 @@ import { isSlashCommand, slashCommands } from '../../shared/types';
 import { transientKind } from '../retry';
 import { detachedSpawn, leaveRun, type RemoteRunner, type RunHandle } from '../util/detached';
 import { childEnv, findExecutable, needsShell, run } from '../util/exec';
-import { realpathFrom, shq, sshError, sshRunner } from '../util/ssh';
+import { realpathFrom, shq, sshError, sshRun, sshRunner } from '../util/ssh';
+import { SAFE_ID } from './session-file';
 import type { WorkspaceTool } from '../main-agent';
 import { MCP_TOOLS_NOTE, RESEARCH_TOOLS_NOTE, startMcpBridge, startRemoteBridge, type McpBridge } from './acp-mcp';
 import { AcpLimitsReader, planOf } from './acp-limits';
@@ -45,6 +46,8 @@ const PERMISSION_KINDS: PermissionKind[] = ['allow_once', 'allow_always', 'rejec
 const CHILD_UPDATES = 'opencode/child-session-updates';
 /** OpenCode 2.x: a model request failed and is retried (`{ attempt, nextRetryAt, error }`), or no more (null). */
 const RETRY_META = 'opencode/retry';
+/** A CLI's delete command saying the session is not there (OpenCode: "Session not found: …"). */
+const GONE = /not found/i;
 /** Updates by which the agent speaks or acts (a round of its own when no prompt is under way). */
 const ACTIVE = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
 /** An account limit rather than a passing failure (Antigravity: RESOURCE_EXHAUSTED). */
@@ -304,6 +307,21 @@ function swapRoot(path: string, from: string, to: string): string | undefined {
   const f = from.replace(/\/+$/, '');
   if (f === to.replace(/\/+$/, '') || !f || (path !== f && !path.startsWith(`${f}/`))) return undefined;
   return to.replace(/\/+$/, '') + path.slice(f.length);
+}
+
+/** The option the app adds to an edit outside the agent's folder when the agent offers no "always": the app remembers it. */
+export const ALLOW_FOLDER = 'amw-allow-folder';
+
+/** The files a tool would change (its diffs and locations). */
+function editPaths(tool: AcpTool): string[] {
+  return [...arr(tool.content).map(rec).filter((c) => c.type === 'diff').map((c) => str(c.path)), ...arr(tool.locations).map((l) => str(rec(l).path))].filter(Boolean);
+}
+
+/** The deepest folder holding all of `folders`. */
+function commonFolder(folders: string[]): string {
+  let common = folders[0];
+  while (!folders.every((f) => f === common || f.startsWith(`${common.replace(/\/+$/, '')}/`))) common = dirname(common);
+  return common;
 }
 
 function inside(path: string, cwd: string): boolean {
@@ -609,6 +627,29 @@ export class AcpAdapter implements ProviderAdapter {
     return points;
   }
 
+  async deleteSession(nativeSessionId: string, cwd: string, host?: string): Promise<void> {
+    const how = this.spec.deleteSession;
+    if (!how || !SAFE_ID.test(nativeSessionId)) throw new Error(`${this.spec.label} conversations cannot be deleted from here.`);
+    if ('script' in how) {
+      const r = host
+        ? await sshRun(host, `python3 - ${shq(nativeSessionId)} <<'AMW_PY'\n${how.script}\nAMW_PY`, 60_000)
+        : await run('python3', ['-c', how.script, nativeSessionId], { timeoutMs: 60_000 });
+      if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || `${this.spec.label}: could not delete the conversation`);
+      return;
+    }
+    const args = how.command(nativeSessionId);
+    if (host) {
+      const r = await sshRun(host, `cd ${shq(cwd)} 2>/dev/null; ${shq(this.spec.command)} ${args.map(shq).join(' ')}`, 60_000);
+      if (r.code !== 0 && !GONE.test(r.stdout + r.stderr)) throw new Error(r.stderr.trim() || `${this.spec.label} exited with ${r.code} on ${host}`);
+      return;
+    }
+    const exe = this.executable();
+    if (!exe) throw new Error(`${this.spec.label} is not installed here.`);
+    const r = await run(exe, args, { timeoutMs: 60_000, cwd: existsSync(cwd) ? cwd : undefined });
+    // Already gone is deleted.
+    if (r.code !== 0 && !GONE.test(r.stdout + r.stderr)) throw new Error(r.stderr.trim() || `${this.spec.label} exited with ${r.code}`);
+  }
+
   private forkApi?: Promise<boolean>;
   /** The CLI has the fork-before command (OpenCode 2.x; not 1.x). */
   private forkApiWorks(): Promise<boolean> {
@@ -687,6 +728,8 @@ interface PendingPermission {
   rpcId: string | number;
   options: Array<{ optionId: string; name: string; kind: string }>;
   toolCallId?: string;
+  /** The folder its "allow this folder" option allows for the rest of the session. */
+  folder?: string;
   /** A form (elicitation/create): its fields, answered by name. */
   form?: FormField[];
 }
@@ -761,6 +804,8 @@ class AcpSession implements ProviderSession {
   private tools = new Map<string, AcpTool>();
   private declined = new Set<string>();
   private requests = new Map<string, PendingPermission>();
+  /** Folders outside its own the user let it edit for this session (ALLOW_FOLDER). */
+  private allowedFolders = new Set<string>();
   private model?: { kind: 'config'; configId: string; current: string; list: ModelOption[] } | { kind: 'legacy'; current: string; list: ModelOption[] };
   /** The model the session started on, before any pick: what "the CLI's default" means here. */
   private defaultModel?: string;
@@ -933,6 +978,10 @@ class AcpSession implements ProviderSession {
     this.working = false;
     this.background = false;
     this.stopTimers();
+    this.bridge?.close();
+    this.bridge = undefined;
+    this.toolBridge?.close();
+    this.toolBridge = undefined;
     for (const resolve of this.idleWaiters.splice(0)) resolve();
     if (this.closed || reason === 'stopped') return;
     // The connection to its host (not the agent) went: the workspace reconnects by itself.
@@ -1242,6 +1291,11 @@ class AcpSession implements ProviderSession {
       this.emit({ type: 'requestResolved', requestId, reason: answers ? 'answered' : 'declined' });
       return;
     }
+    // The app's own "allow this folder": allowed once now, and edits under the folder from now on.
+    if (response.decision === ALLOW_FOLDER && r.folder) {
+      this.allowedFolders.add(r.folder);
+      response = { ...response, decision: (r.options.find((o) => o.kind === 'allow_once') ?? r.options.find((o) => o.kind.startsWith('allow')))?.optionId };
+    }
     const chosen = r.options.find((o) => o.optionId === response.decision);
     // Anything but an offered option is a refusal (the agent's own reject option, else "cancelled").
     const reject = r.options.find((o) => o.kind === 'reject_once') ?? r.options.find((o) => o.kind.startsWith('reject'));
@@ -1361,12 +1415,14 @@ class AcpSession implements ProviderSession {
     }
     // Files it may not write (a research's tree and notes, the CLIs' own memory): refused, whatever its mode.
     if (this.args.denyEdit?.length && (tool.kind === 'edit' || tool.kind === 'delete' || tool.kind === 'move')) {
-      const paths = [...arr(tool.content).map(rec).filter((c) => c.type === 'diff').map((c) => str(c.path)), ...arr(tool.locations).map((l) => str(rec(l).path))].filter(Boolean);
+      const paths = editPaths(tool);
       if (paths.some((p) => this.denied(p, this.args.denyEdit!))) {
         const reject = options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind.startsWith('reject'));
         return void this.conn?.reply(rpcId, { outcome: reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' } });
       }
     }
+    // Its research tools are the app's own: never put to the user.
+    const ours = !!this.toolBridge && [tool.name, tool.title].some((n) => !!n && this.toolBridge!.owns(n));
     // An agent that edits nothing (a research's lead): its edits refused, anything else allowed (as Claude Code without its editing tools).
     if (this.args.noEdits) {
       const editing = tool.kind === 'edit' || tool.kind === 'delete' || tool.kind === 'move';
@@ -1374,18 +1430,26 @@ class AcpSession implements ProviderSession {
       const choice = editing ? reject : allow;
       return void this.conn?.reply(rpcId, { outcome: choice ? { outcome: 'selected', optionId: choice.optionId } : { outcome: 'cancelled' } });
     }
-    // Its research tools are the app's own: never put to the user.
-    const ours = !!this.toolBridge && [tool.name, tool.title].some((n) => !!n && this.toolBridge!.owns(n));
-    if (allow && (ours || this.autoAllowed(tool))) return void this.conn?.reply(rpcId, { outcome: { outcome: 'selected', optionId: allow.optionId } });
+    const edits = tool.kind === 'edit' ? editPaths(tool) : [];
+    const inAllowed = edits.length > 0 && edits.every((path) => [...this.allowedFolders].some((f) => inside(path, f)));
+    if (allow && (ours || inAllowed || this.autoAllowed(tool))) return void this.conn?.reply(rpcId, { outcome: { outcome: 'selected', optionId: allow.optionId } });
+    // An edit outside its folder, and the agent offers no "always" (Antigravity): the app offers the folder for this session.
+    const outside = edits.filter((path) => !inside(path, this.workdir));
+    const near = allow && outside.length && !options.some((o) => o.kind === 'allow_always') ? commonFolder(outside.map((path) => dirname(isAbsolute(path) ? path : resolve(this.workdir, path)))) : undefined;
+    // Never a whole disk or home folder at once.
+    const folder = near && near !== '/' && near !== homedir() && !(this.args.host && /^\/(home|Users)\/[^/]+\/?$/.test(near)) ? near : undefined;
     const requestId = `acp-${String(rpcId)}-${toolCallId ?? randomUUID().slice(0, 6)}`;
-    this.requests.set(requestId, { rpcId, options, toolCallId });
+    this.requests.set(requestId, { rpcId, options, toolCallId, ...(folder ? { folder } : {}) });
     const info = acpToolInfo(tool, this.workdir);
     this.emit({
       type: 'approvalRequested',
       requestId,
       headline: acpApprovalHeadline(tool, this.workdir),
-      details: '',
-      options: options.map((o) => ({ id: o.optionId, label: o.name || o.optionId, kind: PERMISSION_KINDS.find((k) => k === o.kind) })),
+      details: folder ?? '',
+      options: [
+        ...options.map((o) => ({ id: o.optionId, label: o.name || o.optionId, kind: PERMISSION_KINDS.find((k) => k === o.kind) })),
+        ...(folder ? [{ id: ALLOW_FOLDER, label: 'Allow this folder for this session', kind: 'allow_always' as const }] : []),
+      ],
       highRisk: tool.kind === 'delete',
       toolCallId,
       preview: info.content.filter((c) => c.type === 'diff' || c.type === 'terminal'),
@@ -1421,7 +1485,7 @@ class AcpSession implements ProviderSession {
     // Decide automatically: commands that only look run (as Codex's and Claude Code's auto modes let them).
     if (tool.kind === 'execute') return mode === 'auto' && readOnlyCommand(commandOf(tool));
     if (tool.kind !== 'edit' || mode === 'ask') return false;
-    const paths = [...arr(tool.content).map(rec).filter((c) => c.type === 'diff').map((c) => str(c.path)), ...arr(tool.locations).map((l) => str(rec(l).path))].filter(Boolean);
+    const paths = editPaths(tool);
     return paths.length > 0 && paths.every((path) => inside(path, this.workdir));
   }
 

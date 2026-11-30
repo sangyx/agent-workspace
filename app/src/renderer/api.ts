@@ -109,6 +109,7 @@ export interface Outputs {
   'task:remove': string;
   'task:deleteConversation': string;
   'task:archive': void;
+  'task:removeInfo': { canDelete: boolean; changes: number; commits: number };
   'sessions:discover': NativeSessionInfo[];
   'sessions:discoverAll': NativeSessionInfo[];
   'session:map': MapGrouping | null;

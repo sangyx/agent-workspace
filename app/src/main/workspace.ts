@@ -39,7 +39,7 @@ import { acpAgent, isAcpProvider } from '../shared/acp-agents';
 import { clipOutput } from '../shared/content';
 import { CARRY_NOTE, conversationCopy, parseCopy, type SaidLine } from '../shared/conversation-copy';
 import { statusGroup, type Group } from '../shared/agent-order';
-import { asksUser, clip, headlineFor, summaryFor } from './attention';
+import { asksUser, clip, headlineFor, summaryFor, userDecides } from './attention';
 import { detectSignIn, signInHost } from './signin';
 import { deltaSize, instructionsFor, memoryDelta, memoryForTask, memoryUpdateText, seenOf } from './memory';
 import { bodyHash, candidatesFrom, importCandidates, LOCAL, markCandidates, MEMORY_SCAN_SCRIPT, parseScanOutput, syncUserMemory, tombstone } from './memory-import';
@@ -72,12 +72,12 @@ import { readResearch, sampleResearch, writeResearch, writeSampleNotes } from '.
 import { ResearchFiles } from './research-files';
 import { aboutPrefix, leadBrief, researchBrief, researchTools, roleInstructions } from './research-tools';
 import { moveClaudeSession } from './research-move';
-import { aspectOf, childrenOf, formatValue, isResearchDir, nextResearchColor, parseResearchId, RESEARCH_COLORS, researchColor, researchId, routeFor, taskIdsOf, updateNode, type ResearchDoc, type ResearchNotes, type ResearchSessionRef, type ResearchSummary } from '../shared/research';
+import { asksTo, aspectOf, childrenOf, formatValue, isResearchDir, nextResearchColor, parseResearchId, RESEARCH_COLORS, researchColor, researchId, routeFor, taskIdsOf, updateNode, type ResearchDoc, type ResearchNotes, type ResearchSessionRef, type ResearchSummary } from '../shared/research';
 import { loadKeychainKeys, openInTerminal, shq, sshConnect, sshError, sshHostEntries, sshHosts, sshProbe, sshRun, sshRunner, unlockKeys, type SshHostEntry } from './util/ssh';
 import { settleStops } from './util/detached';
 
 /** Words that clearly approve (zh / en). */
-const APPROVAL = /(批准|允许|同意|可以|行|好的|确认|执行吧|跑吧|\b(yes|yep|allow|approve|approved|go ahead|ok|okay|sure|do it|confirm)\b)/i;
+const APPROVAL = /(批准|允许|同意|可以|行吧|没问题|好的|确认|执行吧|跑吧|(?:^|[\s，,。！!])行(?:$|[\s，,。！!吧啊的])|\b(yes|yep|allow|approve|approved|go ahead|ok|okay|sure|do it|confirm)\b)/i;
 
 /** "不行 / 别 / don't": never read as approval. */
 const NEGATION = /(不|别|没|勿|\b(no|not|don'?t|never|deny|stop)\b)/i;
@@ -151,8 +151,10 @@ export interface WorkspaceOptions {
   retry?: Partial<RetryPolicy>;
   /** A research's agent with nothing to do is disconnected after this long (it connects again when used). */
   researchIdleMs?: number;
-  /** A permission request left to a research's lead goes to the user if not decided in this long. */
+  /** What a research's lead was passed goes to the user if not dealt with in this long (default 30 min). */
   delegateMs?: number;
+  /** What an aspect's agent was passed goes to the lead if not dealt with in this long (default 20 min). */
+  aspectDelegateMs?: number;
   /** How commands reach an SSH host for runs left there (tests: a local shell). Default: ssh. */
   remoteRunner?: (host: string) => RemoteRunner;
   /** How often a run left on a host is read while the app is back (ms). */
@@ -222,6 +224,8 @@ export class Workspace {
     this.retryPolicy = { ...DEFAULT_RETRY, ...opts.retry };
     this.applyModels();
     this.recoverAfterRestart();
+    // Questions an agent of a research was dealing with when the app quit: its time starts again.
+    for (const a of this.store.data.attention) if (a.state === 'open' && a.kind === 'question' && a.delegatedTo) this.armDelegation(a.id);
     // Agents left working on their hosts when the app last quit: their runs are read again.
     for (const t of this.store.data.tasks) if (t.awayRun) setTimeout(() => void this.watchAway(t.taskId), 0);
     this.migrateLabels();
@@ -416,6 +420,19 @@ export class Workspace {
         t.setAside = true;
         t.archivedAt = undefined;
       }
+    // Questions read from replies under earlier rules: kept only if the reply still asks the user something, in a
+    // turn the user started (one another agent started, marked or saying 【来自 …】/[From …], answered that agent).
+    for (const a of d.attention) {
+      // (Native questions carry a request id; they are left alone here.)
+      if (a.state !== 'open' || a.kind !== 'question' || a.providerRequestId || a.questions?.length) continue;
+      const askedBy = this.store.transcript(a.taskId).findLast((i) => i.role === 'user');
+      const fromAgent = askedBy?.via === 'main' || askedBy?.via === 'agent' || /^(?:【来自 |\[From )/.test(askedBy?.text ?? '');
+      if (fromAgent || !asksUser(a.details || a.headline)) {
+        Object.assign(a, { state: 'resolved', resolvedAt: now(), resolution: fromAgent ? 'A reply to another agent, not a question for you.' : 'Not a question for you.' });
+        const t = d.tasks.find((x) => x.taskId === a.taskId);
+        if (t?.status === 'waiting_for_user' && !d.attention.some((x) => x.taskId === t.taskId && x.state === 'open' && (x.kind === 'question' || x.providerRequestId))) t.status = 'done';
+      }
+    }
     // A question the agent asked (natively) stays open: it is answered in a message now, which the resumed
     // session reads with what it asked; the agent still waits on the user. (Approvals expire below.)
     for (const a of d.attention)
@@ -1189,7 +1206,10 @@ export class Workspace {
     if (!to) throw new Error('That agent is gone.');
     const from = fromTaskId ? this.findTask(fromTaskId)?.alias : undefined;
     const zh = this.language() === 'zh';
-    const r = await this.send(to.taskId, `${from ? (zh ? `【来自 ${from}】` : `[From ${from}] `) : ''}${text}`, 'text', { keepAsks: true });
+    // Its lead replying to a question passed to it: that answers it, in the user's place. Anything else leaves what it
+    // asked open (another agent's note, the app's own notices).
+    const answers = !!fromTaskId && this.store.data.attention.some((a) => a.taskId === to.taskId && a.state === 'open' && a.kind === 'question' && a.delegatedTo === fromTaskId);
+    const r = await this.send(to.taskId, `${from ? (zh ? `【来自 ${from}】` : `[From ${from}] `) : ''}${text}`, from ? 'agent' : 'text', answers ? { answeredBy: from } : { keepAsks: true });
     if (!r.ok) throw new Error(r.error ?? 'Not delivered.');
     return r.queued ? `${to.alias} (its machine cannot be reached right now; the message goes out when it can)` : to.alias;
   }
@@ -2077,7 +2097,7 @@ export class Workspace {
   async deleteConversation(taskId: string): Promise<string> {
     if (this.connecting.has(taskId)) throw new Error('Still connecting; try again in a moment.');
     if (this.task(taskId) === this.store.data.mainAgent) throw new Error('The main agent cannot be deleted.');
-    return this.remove(taskId, { keepFiles: true });
+    return this.remove(taskId);
   }
 
   markViewed(taskId: string): void {
@@ -2148,12 +2168,60 @@ export class Workspace {
     return p;
   }
 
-  async remove(taskId: string, options: { keepFiles?: boolean } = {}): Promise<string> {
+  /**
+   * What deleting an agent (remove with `purge`) would take with it, for its confirmation: whether it can be
+   * deleted at all, and what its worktree holds that is not saved elsewhere.
+   */
+  async removeInfo(taskId: string): Promise<{ canDelete: boolean; changes: number; commits: number }> {
     const t = this.task(taskId);
-    await this.stop(taskId);
-    // Its worktree stays (clean or not): the conversation is still in its CLI, and continuing it needs its folder.
-    const note = t.worktree ? `Task removed; its worktree is kept at ${t.worktree.path}.` : 'Task removed.';
+    const none = { changes: 0, commits: 0 };
+    if (this.store.data.mainAgent?.taskId === taskId || t.researchAgent) return { canDelete: false, ...none };
+    const own = this.ownWorktree(t);
+    const pending = own ? await this.worktrees.pending(own).catch(() => none) : none;
+    return { canDelete: !!own || this.ownSessions(t).length > 0, ...pending };
+  }
+
+  /** The agent's worktree, unless another agent works in it too. */
+  private ownWorktree(t: Task): Task['worktree'] {
+    return t.worktree && !this.store.data.tasks.some((o) => o.taskId !== t.taskId && o.worktree?.path === t.worktree!.path) ? t.worktree : undefined;
+  }
+
+  /** The agent's saved conversations that no other agent continues (an imported session may be in two). */
+  private ownSessions(t: Task): SessionRecord[] {
     const d = this.store.data;
+    // (Records of agents already removed stay behind; only agents still here count.)
+    const live = new Set(d.tasks.map((x) => x.taskId));
+    const others = new Set(d.sessions.filter((s) => s.taskId !== t.taskId && live.has(s.taskId) && s.nativeSessionId).map((s) => `${s.provider}:${s.nativeSessionId}`));
+    const seen = new Set<string>();
+    return d.sessions.filter((s) => {
+      const key = `${s.provider}:${s.nativeSessionId}`;
+      if (s.taskId !== t.taskId || !s.nativeSessionId || others.has(key) || seen.has(key) || !this.opts.adapters[s.provider]?.deleteSession) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  /**
+   * Stops the agent and takes it out of the workspace. Its worktree and its conversation in the CLI stay
+   * (continue it with "Continue a session"), unless `purge`: then both are deleted, changes and all.
+   */
+  async remove(taskId: string, opts: { purge?: boolean } = {}): Promise<string> {
+    const t = this.task(taskId);
+    if (opts.purge && !(await this.removeInfo(taskId)).canDelete) throw new Error(`${t.alias} cannot be deleted, only removed.`);
+    await this.stop(taskId);
+    let note = t.worktree ? `Task removed; its worktree is kept at ${t.worktree.path}.` : 'Task removed.';
+    const d = this.store.data;
+    if (opts.purge) {
+      const failed: string[] = [];
+      for (const s of this.ownSessions(t))
+        await this.opts.adapters[s.provider]!.deleteSession!(s.nativeSessionId, s.cwd, t.host).catch((e) => failed.push(`${providerName(s.provider)} session ${s.nativeSessionId}: ${(e instanceof Error ? e.message : String(e))}`));
+      // The worktree and its branch go too, changes and all (the confirmation said how many).
+      const own = this.ownWorktree(t);
+      if (own) await this.worktrees.removeForce(own).catch((e) => failed.push(`worktree ${own.path}: ${e instanceof Error ? e.message : String(e)}`));
+      d.sessions = d.sessions.filter((s) => s.taskId !== taskId);
+      this.store.dropTranscript(taskId);
+      note = `Task deleted with its saved conversation${own ? ' and its worktree' : ''}${failed.length ? `. Not deleted: ${failed.join('; ')}` : ''}.`;
+    }
     d.tasks = d.tasks.filter((x) => x.taskId !== taskId);
     this.refreshSharedFolders();
     d.attention = d.attention.filter((a) => a.taskId !== taskId);
@@ -3035,8 +3103,11 @@ export class Workspace {
   }
 
   /** Delivers text to exactly this task's native session. Never re-routed. */
-  /** `keepAsks`: not the user's reply (a research's own message between its agents): what the agent asked the user stays open. */
-  async send(taskId: string, text: string, via: TranscriptItem['via'], opts: { interrupt?: boolean; images?: ImageRef[]; openRequest?: string; keepAsks?: boolean } = {}): Promise<DispatchResult> {
+  /**
+   * `keepAsks`: not a reply (a notice the app sends on its own): what the agent asked the user stays open.
+   * `answeredBy`: another agent's message (a research's lead or peer), which answers what it asked in the user's place.
+   */
+  async send(taskId: string, text: string, via: TranscriptItem['via'], opts: { interrupt?: boolean; images?: ImageRef[]; openRequest?: string; keepAsks?: boolean; answeredBy?: string } = {}): Promise<DispatchResult> {
     const task = this.task(taskId);
     const epoch=this.interruptEpoch.get(taskId)||0;
     // Still working on its host from before the app was closed: ⌘↵ stops that and sends now; otherwise the
@@ -3126,7 +3197,7 @@ export class Workspace {
       // and takes the place of retrying a failed turn.
       for (const a of this.store.data.attention)
         if (!opts.keepAsks && a.taskId === taskId && a.state === 'open' && !a.providerRequestId && !a.members && (a.kind !== 'error' || a.retryable) && !a.signIn?.running)
-          this.closeAttention(a, 'resolved', `Replied: ${clip(about, 80)}`);
+          this.closeAttention(a, 'resolved', opts.answeredBy ? `Answered by ${opts.answeredBy}: ${clip(about, 80)}` : `Replied: ${clip(about, 80)}`);
       // Going again: no longer among its group's troubles.
       this.untrouble(taskId);
       live.turnActive = true;
@@ -3658,7 +3729,10 @@ export class Workspace {
         // Supersede this task's older completion notes; other tasks' items are never touched.
         for (const a of this.store.data.attention)
           if (a.taskId === taskId && a.state === 'open' && a.kind === 'completion') this.closeAttention(a, 'resolved', 'Superseded by a newer report.');
-        if (text && asksUser(text)) {
+        // A turn another agent started (the main agent, a research's lead or peer) answers that agent: whatever it
+        // asks is for it, not the user. Only what the user said themselves can leave the user something to answer.
+        const askedBy = this.store.transcript(taskId).findLast((i) => i.role === 'user')?.via;
+        if (text && asksUser(text) && askedBy !== 'main' && askedBy !== 'agent') {
           task.status = 'waiting_for_user';
           task.summary = summaryFor(text);
           this.addAttention({ taskId, kind: 'question', headline: headlineFor(text), details: text });
@@ -4035,67 +4109,135 @@ export class Workspace {
     }
   }
 
-  /** Requests a lead is deciding, given back to the user if it has not in time. */
+  /** Requests an agent of a research is dealing with for another, passed up if not dealt with in time. */
   private delegated = new Map<string, NodeJS.Timeout>();
 
   /**
-   * A research agent's permission request, when its research leaves them to its lead: sent to the lead to decide
-   * (research_approve) instead of being put to the user. Not the lead's own, nor a high-risk one; one the lead has
-   * not decided in a while goes to the user.
+   * Who in a research deals first with what an agent asks or wants to do, up its tree: an experiment's agent asks
+   * its aspect's agent, an aspect's agent asks the lead, the lead asks the user. A hop with no agent, or whose
+   * agent failed, is skipped. Undefined: the user (the lead's own, or the research or this agent set to the user).
    */
-  private delegateToLead(a: AttentionItem): boolean {
-    const task = this.findTask(a.taskId);
-    if (!task || a.highRisk || !a.providerRequestId) return false;
+  private aboveIn(task: Task, from?: Task): Task | undefined {
     const place = this.researchPlace(task);
-    if (!place || place.role === 'lead') return false;
+    if (!place) return undefined;
     const doc = this.researchGet(place.id);
-    const lead = doc?.leadTaskId ? this.findTask(doc.leadTaskId) : undefined;
-    if (doc?.policy?.approvals !== 'lead' || !lead || lead === task) return false;
-    a.delegatedTo = lead.taskId;
-    const zh = this.language() === 'zh';
-    const what = [a.headline, ...(a.preview ?? []).flatMap((c) => (c.type === 'terminal' ? [`$ ${(c as { command?: string }).command ?? ''}`] : c.type === 'diff' ? [`(${(c as { diff?: { path?: string } }).diff?.path ?? 'file'})`] : []))].filter(Boolean).join('\n');
-    const text = zh
-      ? `【权限请求 ${a.id}】${task.alias}（${this.researchGet(place.id)?.nodes.find((n) => n.taskId === task.taskId)?.title ?? ''}）想要：\n${clip(what, 1500)}\n\n用 research_approve（request "${a.id}"）决定：allow 批准、deny 拒绝（说明理由，它会收到），拿不准就 ask_user 交给用户。`
-      : `[Permission request ${a.id}] ${task.alias} (${this.researchGet(place.id)?.nodes.find((n) => n.taskId === task.taskId)?.title ?? ''}) wants to:\n${clip(what, 1500)}\n\nDecide with research_approve (request "${a.id}"): allow, deny (say why; it is told), or ask_user when unsure.`;
-    void this.send(lead.taskId, text, 'text', { keepAsks: true }).then((r) => {
-      if (!r.ok) this.undelegate(a.id, `The lead could not be told: ${r.error ?? ''}`);
-    });
-    const timer = setTimeout(() => this.undelegate(a.id, 'The lead did not decide in time.'), this.opts.delegateMs ?? 10 * 60_000);
-    timer.unref?.();
-    this.delegated.set(a.id, timer);
+    const way = doc ? asksTo(doc, doc.nodes.find((n) => n.taskId === task.taskId)) : 'user';
+    if (!doc || way === 'user') return undefined;
+    const usable = (t?: Task) => (t && t !== task && t.status !== 'failed' ? t : undefined);
+    const lead = usable(doc.leadTaskId ? this.findTask(doc.leadTaskId) : undefined);
+    const holder = from ?? task;
+    const holderPlace = holder === task ? place : this.researchPlace(holder);
+    if (!holderPlace || holderPlace.role === 'lead') return undefined;
+    if (holderPlace.role === 'aspect' || way === 'lead') return lead;
+    const node = doc.nodes.find((n) => n.taskId === task.taskId);
+    const aspect = node ? aspectOf(doc, node) : undefined;
+    return usable(aspect?.taskId ? this.findTask(aspect.taskId) : undefined) ?? lead;
+  }
+
+  /** How long a hop has before what it was passed goes further up: an aspect's agent, then the lead. */
+  private hopMs(holder: Task): number {
+    const role = this.researchPlace(holder)?.role;
+    return role === 'aspect' ? (this.opts.aspectDelegateMs ?? 20 * 60_000) : (this.opts.delegateMs ?? 30 * 60_000);
+  }
+
+  /**
+   * A research agent's question (what it asks at the end of a turn) or permission request: passed up its research
+   * (aboveIn) instead of being put to the user, unless it is high-risk. What only the user can decide (money,
+   * accounts, access, other people's work) skips the aspect's agent and reaches the lead marked as such.
+   */
+  private passUp(a: AttentionItem): boolean {
+    const task = this.findTask(a.taskId);
+    if (!task || a.highRisk) return false;
+    if (a.kind === 'approval' && !a.providerRequestId) return false;
+    if (a.kind === 'question' && a.providerRequestId) return false;
+    let to = this.aboveIn(task);
+    if (!to) return false;
+    const forUser = userDecides(`${a.headline}\n${a.details ?? ''}`);
+    if (forUser && this.researchPlace(to)?.role === 'aspect') to = this.aboveIn(task, to) ?? to;
+    this.delegateTo(a, task, to, forUser);
     return true;
   }
 
-  /** A delegated request goes to the user after all (the lead asked, could not be reached, or took too long). */
-  private undelegate(attentionId: string, why: string): void {
+  /** Puts a request to an agent of the research (with how to deal with it) and starts its time. */
+  private delegateTo(a: AttentionItem, asker: Task, to: Task, forUser: boolean): void {
+    a.delegatedTo = to.taskId;
+    const zh = this.language() === 'zh';
+    const place = this.researchPlace(asker);
+    const title = (place && this.researchGet(place.id)?.nodes.find((n) => n.taskId === asker.taskId)?.title) ?? '';
+    const lead = this.researchPlace(to)?.role === 'lead';
+    const up = lead ? (zh ? '交给用户' : 'pass it to the user') : zh ? '交给负责人' : 'pass it to the lead';
+    const flag = forUser ? (zh ? '（看起来要用户来定：除非在用户已经允许的范围内，否则往上交）' : ' (this looks like the user’s to decide: pass it up unless it is within what the user already allowed)') : '';
+    const what = a.kind === 'approval' ? [a.headline, ...(a.preview ?? []).flatMap((c) => (c.type === 'terminal' ? [`$ ${(c as { command?: string }).command ?? ''}`] : c.type === 'diff' ? [`(${(c as { diff?: { path?: string } }).diff?.path ?? 'file'})`] : []))].filter(Boolean).join('\n') : a.details || a.headline;
+    const text =
+      a.kind === 'approval'
+        ? zh
+          ? `【权限请求 ${a.id}】${asker.alias}${title ? `（${title}）` : ''}想要：\n${clip(what, 1500)}${flag}\n\n用 research_approve（request "${a.id}"）决定：allow 批准、deny 拒绝（说明理由，它会收到），不是你能定的就 ask_user ${up}。`
+          : `[Permission request ${a.id}] ${asker.alias}${title ? ` (${title})` : ''} wants to:\n${clip(what, 1500)}${flag}\n\nDecide with research_approve (request "${a.id}"): allow, deny (say why; it is told), or ask_user to ${up} when it is not yours to decide.`
+        : zh
+          ? `【提问 ${a.id}】${asker.alias}${title ? `（${title}）` : ''}在问：\n${clip(what, 1500)}${flag}\n\n能答就用 research_tell 回复 ${asker.alias}（算替用户答复了）；不是你能定的，用 research_approve（request "${a.id}"，decision ask_user）${up}；其实不是提问的，用 decision not_a_question 关掉。`
+          : `[Question ${a.id}] ${asker.alias}${title ? ` (${title})` : ''} asks:\n${clip(what, 1500)}${flag}\n\nAnswer it with research_tell to ${asker.alias} (that answers it in the user's place); if it is not yours to decide, research_approve (request "${a.id}", decision ask_user) to ${up}; if it is not really a question, decision not_a_question closes it.`;
+    void this.send(to.taskId, text, 'agent', { keepAsks: true }).then((r) => {
+      if (!r.ok) this.passFurther(a.id, `${to.alias} could not be told: ${r.error ?? ''}`);
+    });
+    this.armDelegation(a.id);
+    this.changed();
+  }
+
+  /** What an agent was passed goes further up when its time is out. */
+  private armDelegation(attentionId: string): void {
+    clearTimeout(this.delegated.get(attentionId));
+    const a = this.store.data.attention.find((x) => x.id === attentionId);
+    const holder = a?.delegatedTo ? this.findTask(a.delegatedTo) : undefined;
+    if (!a || !holder) return;
+    const timer = setTimeout(() => this.passFurther(attentionId, `${holder.alias} did not deal with it in time.`), this.hopMs(holder));
+    timer.unref?.();
+    this.delegated.set(attentionId, timer);
+  }
+
+  /** A request goes one hop further up (the agent holding it passed it on, could not be reached, or took too long); past the lead, to the user. */
+  private passFurther(attentionId: string, why: string): void {
     clearTimeout(this.delegated.get(attentionId));
     this.delegated.delete(attentionId);
     const a = this.store.data.attention.find((x) => x.id === attentionId);
     if (!a || a.state !== 'open' || !a.delegatedTo) return;
+    const asker = this.findTask(a.taskId);
+    const holder = this.findTask(a.delegatedTo);
+    const next = asker && holder ? this.aboveIn(asker, holder) : undefined;
+    if (asker && next && next !== holder) return this.delegateTo(a, asker, next, userDecides(`${a.headline}\n${a.details ?? ''}`));
     a.delegatedTo = undefined;
-    this.appendSystem(a.taskId, `${this.language() === 'zh' ? '权限请求交给你决定' : 'Permission request passed to you'}: ${why}`);
+    const zh = this.language() === 'zh';
+    this.appendSystem(a.taskId, `${a.kind === 'question' ? (zh ? '提问交给你回答' : 'Question passed to you') : zh ? '权限请求交给你决定' : 'Permission request passed to you'}: ${why}`);
     this.changed();
   }
 
-  /** The lead's decision on a request delegated to it (research_approve). */
-  async researchApprove(leadTaskId: string, attentionId: string, decision: 'allow' | 'deny' | 'ask_user', note?: string): Promise<string> {
+  /** The decision of the research agent holding a request (research_approve). */
+  async researchApprove(holderTaskId: string, attentionId: string, decision: 'allow' | 'deny' | 'ask_user' | 'not_a_question', note?: string): Promise<string> {
     const a = this.store.data.attention.find((x) => x.id === attentionId);
-    if (!a || a.delegatedTo !== leadTaskId) throw new Error(`No request ${attentionId} waiting on you.`);
+    if (!a || a.delegatedTo !== holderTaskId) throw new Error(`No request ${attentionId} waiting on you.`);
     if (a.state !== 'open') throw new Error(`Request ${attentionId} is already ${a.state}.`);
-    const lead = this.findTask(leadTaskId);
+    const holder = this.findTask(holderTaskId);
     const zh = this.language() === 'zh';
     if (decision === 'ask_user') {
-      this.undelegate(attentionId, zh ? `负责人 ${lead?.alias ?? ''} 交给你${note ? `：${note}` : ''}` : `the lead ${lead?.alias ?? ''} passed it on${note ? `: ${note}` : ''}`);
-      return 'Passed to the user.';
+      this.passFurther(attentionId, zh ? `${holder?.alias ?? ''} 往上交${note ? `：${note}` : ''}` : `${holder?.alias ?? ''} passed it on${note ? `: ${note}` : ''}`);
+      return a.delegatedTo ? `Passed to ${this.findTask(a.delegatedTo)?.alias ?? 'the next agent up'}.` : 'Passed to the user.';
     }
+    if (decision === 'not_a_question') {
+      if (a.kind !== 'question') throw new Error(`Request ${attentionId} is a permission request: allow, deny or ask_user.`);
+      clearTimeout(this.delegated.get(attentionId));
+      this.delegated.delete(attentionId);
+      this.closeAttention(a, 'resolved', `Not a question (${holder?.alias ?? 'its research'})${note ? `: ${clip(note, 120)}` : ''}`);
+      this.changed();
+      return 'Closed: not a question.';
+    }
+    if (a.kind === 'question') throw new Error(`Request ${attentionId} is a question: answer it with research_tell to ${this.findTask(a.taskId)?.alias ?? 'the agent'}, pass it on with ask_user, or close it with not_a_question.`);
     const opt = decision === 'allow' ? (a.options?.find((o) => o.kind === 'allow_once') ?? a.options?.find((o) => !declinedOption(o))) : (a.options?.find((o) => o.kind === 'reject_once') ?? a.options?.find((o) => declinedOption(o)));
     if (!opt) throw new Error(`Request ${attentionId} has no ${decision} option; use ask_user.`);
     clearTimeout(this.delegated.get(attentionId));
     this.delegated.delete(attentionId);
     await this.respondAttention(attentionId, opt.id);
-    this.appendSystem(a.taskId, zh ? `负责人 ${lead?.alias ?? ''}${decision === 'allow' ? '批准' : '拒绝'}了：${clip(a.headline, 200)}${note ? `（${note}）` : ''}` : `The lead ${lead?.alias ?? ''} ${decision === 'allow' ? 'allowed' : 'denied'}: ${clip(a.headline, 200)}${note ? ` (${note})` : ''}`);
+    this.appendSystem(a.taskId, zh ? `${holder?.alias ?? ''}${decision === 'allow' ? '批准' : '拒绝'}了：${clip(a.headline, 200)}${note ? `（${note}）` : ''}` : `${holder?.alias ?? ''} ${decision === 'allow' ? 'allowed' : 'denied'}: ${clip(a.headline, 200)}${note ? ` (${note})` : ''}`);
     // A refusal's reason reaches the agent, so it can do otherwise.
-    if (decision === 'deny' && note) await this.send(a.taskId, zh ? `【来自 ${lead?.alias ?? '负责人'}】没有批准「${clip(a.headline, 120)}」：${note}` : `[From ${lead?.alias ?? 'the lead'}] Not allowed (${clip(a.headline, 120)}): ${note}`, 'text', { keepAsks: true }).catch(() => {});
+    if (decision === 'deny' && note) await this.send(a.taskId, zh ? `【来自 ${holder?.alias ?? '负责人'}】没有批准「${clip(a.headline, 120)}」：${note}` : `[From ${holder?.alias ?? 'the lead'}] Not allowed (${clip(a.headline, 120)}): ${note}`, 'agent', { keepAsks: true }).catch(() => {});
     return decision === 'allow' ? 'Allowed.' : 'Denied.';
   }
 
@@ -4104,7 +4246,7 @@ export class Workspace {
     if (a.kind === 'error') for (const o of this.store.data.attention) if (o.taskId === a.taskId && o.state === 'open' && o.kind === 'error') this.closeAttention(o, 'resolved', 'Superseded by a newer error.');
     const item: AttentionItem = { ...a, id: `a-${randomUUID().slice(0, 8)}`, state: 'open', createdAt: now() };
     this.store.data.attention.push(item);
-    if (item.kind === 'approval' && this.delegateToLead(item)) return item;
+    if ((item.kind === 'approval' || item.kind === 'question') && this.passUp(item)) return item;
     // Anything but a finished report needs the user: an agent they archived comes back.
     const target = this.findTask(a.taskId);
     if (target && a.kind !== 'completion') target.setAside = undefined;
@@ -4907,7 +5049,7 @@ export class Workspace {
             .join('\n');
           return `[tool${i.toolStatus ? ` ${i.toolStatus}` : ''}] ${i.tool?.title ?? i.toolLabel ?? ''}${out ? `\n${out}` : ''}`;
         }
-        const who = i.role === 'user' ? (i.via === 'main' ? 'main agent' : 'user') : i.role;
+        const who = i.role === 'user' ? (i.via === 'main' ? 'main agent' : i.via === 'agent' ? 'another agent' : 'user') : i.role;
         return `[${who}] ${clip(i.text, 1500)}`;
       })
       .join('\n\n');
@@ -5064,11 +5206,18 @@ export class Workspace {
       .map((a) => ({ item: a, agent: d.tasks.find((t) => t.taskId === a.taskId)!.alias }));
   }
 
+  /** Main-agent user message ids already consumed to approve a permission request (never replayed). */
+  private consumedApprovals = new Set<string>();
+
   /** The user's latest message to the main agent: the only source of a permission decision it may pass on. */
-  lastUserWordsToMain(): string {
+  private lastUserMessageToMain(): TranscriptItem | undefined {
     const main = this.store.data.mainAgent;
-    if (!main) return '';
-    return [...this.store.transcript(main.taskId)].reverse().find((i) => i.role === 'user' && i.via !== 'main')?.text ?? '';
+    if (!main) return undefined;
+    return [...this.store.transcript(main.taskId)].reverse().find((i) => i.role === 'user' && i.via !== 'main');
+  }
+
+  lastUserWordsToMain(): string {
+    return this.lastUserMessageToMain()?.text ?? '';
   }
 
   async answerFromMain(attentionId: string, args: { choice?: string; answer?: string; userWords?: string }): Promise<string> {
@@ -5092,15 +5241,28 @@ export class Workspace {
     const opt = (a.options ?? []).find((o) => o.id === args.choice || o.label.toLowerCase() === String(args.choice ?? '').toLowerCase());
     if (!opt) return `Choose one of: ${(a.options ?? []).map((o) => `${o.id} (${o.label})`).join(', ')}.`;
     const refusing = (opt.kind ?? '').startsWith('reject') || /deny|decline|cancel|keep planning/i.test(`${opt.id} ${opt.label}`);
+    let approvedByMsgId: string | undefined;
     if (!refusing) {
-      const said = this.lastUserWordsToMain();
+      if (opt.kind === 'allow_always')
+        return 'Not allowed: permanent "allow always" rules must be approved directly on the agent’s card.';
+      const msg = this.lastUserMessageToMain();
+      const said = msg?.text ?? '';
       const words = (args.userWords ?? '').trim();
       const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ');
-      if (!words || !norm(said).includes(norm(words)))
+      if (!msg || !words || !norm(said).includes(norm(words)))
         return 'Not allowed: quote, in user_words, the user’s own words from their latest message that approve this. If they have not said so, ask them.';
-      if (!APPROVAL.test(words) || NEGATION.test(words)) return 'Those words do not clearly approve the request. Ask the user to confirm, or have them approve it on the agent’s card.';
+      const msgAt = Date.parse(msg.createdAt);
+      const reqAt = Date.parse(a.createdAt);
+      if (!Number.isNaN(msgAt) && !Number.isNaN(reqAt) && msgAt < reqAt)
+        return 'Not allowed: that user message arrived before this permission request existed. Ask the user to approve this request.';
+      if (this.consumedApprovals.has(msg.id))
+        return 'Not allowed: that user message was already used to approve an earlier request. Ask the user to confirm this one.';
+      if (!APPROVAL.test(words) || NEGATION.test(words) || NEGATION.test(said))
+        return 'Those words do not clearly approve the request. Ask the user to confirm, or have them approve it on the agent’s card.';
+      approvedByMsgId = msg.id;
     }
     await this.respondAttention(attentionId, opt.id);
+    if (approvedByMsgId) this.consumedApprovals.add(approvedByMsgId);
     return `${opt.label} — sent to ${task.alias}.`;
   }
 

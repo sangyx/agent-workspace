@@ -13,6 +13,7 @@ import { call, errorText } from '../api';
 import { AttentionView } from './AttentionView';
 import { foldsTurn, OPEN_TURNS, groupTranscript, PlanChecklist, PreviewContext, splitTurns, ToolCallRow, ToolGroup, turnSummary } from './Content';
 import { FilePreviewPanel } from './FilePreview';
+import { ErrorBoundary } from './ErrorBoundary';
 import { AgentName, Alias, attentionHeadline, displayName, Icon, isMainAgent, Kbd, PROVIDER_LABEL, ProviderTag, StatusDot, systemText, warningText } from './bits';
 import { Markdown } from './Markdown';
 import { ModelPicker } from './ModelPicker';
@@ -99,6 +100,8 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   const aboutItem = aboutId ? snapshot.attention.find((a) => a.id === aboutId && a.state === 'open') : undefined;
   const aboutTask = aboutItem ? snapshot.tasks.find((x) => x.taskId === aboutItem.taskId) : undefined;
   const about = aboutItem && aboutTask ? { id: aboutItem.id, alias: aboutTask.alias, headline: aboutItem.headline } : undefined;
+  const taskIdRef = useRef(task.taskId);
+  taskIdRef.current = task.taskId;
   useEffect(() => {
     let live = true;
     setBtw([]);
@@ -120,7 +123,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     void call('btw:ask', { taskId, question })
       .catch(() => undefined)
       .then(() => call('btw:list', { taskId }))
-      .then((list) => taskId === task.taskId && setBtw(list))
+      .then((list) => taskId === taskIdRef.current && setBtw(list))
       .catch(() => {});
   };
   // The session map: its turns as tasks (a model's grouping, cached; structure until then), beside the
@@ -210,7 +213,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     // The task jumped to is the one being read, whether or not the conversation can scroll to it.
     jumpedAt.current = Date.now();
     setCurrentTask(mapTasks.find((x) => x.turnIds.includes(turnId))?.startItemId ?? null);
-    const el = threadRef.current?.querySelector<HTMLElement>(`.msg.user[data-item-id="${turnId}"]`);
+    const el = threadRef.current?.querySelector<HTMLElement>(`.msg.user[data-item-id="${CSS.escape(turnId)}"]`);
     window.dispatchEvent(new Event('amw:transcript-leave-end'));
     el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
   };
@@ -303,6 +306,20 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   };
   // "Open in default app" only for files on this computer.
   const openExternal = task.host ? undefined : (path: string) => run(() => call('file:open', { taskId: task.taskId, path }));
+  // Keep PreviewContext referentially stable so memo(Transcript) is not defeated on every tick/render.
+  const previewFns = useRef({ preview: setPreview, openExternal, agentFor, agentNamed, openAgent });
+  previewFns.current = { preview: setPreview, openExternal, agentFor, agentNamed, openAgent };
+  const hasOpenExternal = !task.host;
+  const previewCtx = useMemo(
+    () => ({
+      preview: (p: string, opts?: { line?: number }) => previewFns.current.preview(p, opts),
+      ...(hasOpenExternal ? { openExternal: (p: string) => previewFns.current.openExternal?.(p) } : {}),
+      agentFor: (p: string) => previewFns.current.agentFor(p),
+      agentNamed: (r: string) => previewFns.current.agentNamed(r),
+      openAgent: (r: string) => previewFns.current.openAgent(r),
+    }),
+    [hasOpenExternal],
+  );
 
   // A file previewed while it has changes in the latest turn can show them (File / Changes).
   const previewDiffs = preview ? changes.files.find((f) => f.path === preview.path || resolvePosix(task.cwd, f.path) === resolvePosix(task.cwd, preview.path))?.diffs : undefined;
@@ -336,7 +353,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
                 }}
               />
   ) : null;
-  const sidePanel =
+  const sidePanelContent =
     sideKind === 'preview' ? (
       previewPanel
     ) : sideKind === 'map' ? (
@@ -378,6 +395,11 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
       </section>
     );
   }
+  const sidePanel = sidePanelContent ? (
+    <ErrorBoundary compact resetKey={`${task.taskId}:${sideKind}:${preview?.path ?? ''}:${preview?.nonce ?? 0}`}>
+      {sidePanelContent}
+    </ErrorBoundary>
+  ) : null;
   return (
     <div className="focus">
       <section className="focus-main">
@@ -538,8 +560,10 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
                 <SessionMiniMap tasks={mapTasks} current={currentTask} onOpen={() => { setShowMap(true); setPreview(null); setShowBtw(false); }} />
               )
             ) : null}
-            <PreviewContext.Provider value={{ preview: setPreview, openExternal, agentFor, agentNamed, openAgent }}>
-              <Transcript items={transcript} main={isMainAgent(task)} task={task} snapshot={snapshot} onOpen={onOpen} onForkFrom={forkable ? forkFrom : undefined} />
+            <PreviewContext.Provider value={previewCtx}>
+              <ErrorBoundary compact resetKey={task.taskId}>
+                <Transcript items={transcript} main={isMainAgent(task)} task={task} snapshot={snapshot} onOpen={onOpen} onForkFrom={forkable ? forkFrom : undefined} />
+              </ErrorBoundary>
             </PreviewContext.Provider>
             {/* Requests wait at the end of the conversation, where the agent asked, above the reply box. */}
             {items.length || task.retry ? (
@@ -926,7 +950,7 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     if (el) el.scrollTop = el.scrollHeight;
   }, [task.taskId]);
   // A message the user just sent: back to the end, following what the agent does with it.
-  const lastSent = [...items].reverse().find((i) => i.role === 'user' && i.via !== 'main')?.id;
+  const lastSent = [...items].reverse().find((i) => i.role === 'user' && i.via !== 'main' && i.via !== 'agent')?.id;
   const seenSent = useRef(lastSent);
   useLayoutEffect(() => {
     const el = ref.current;
@@ -1010,7 +1034,7 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
                         menuAt(
                           e,
                           [
-                            item.role === 'user' && item.via !== 'main' && { id: 'remember', label: t('Keep as memory…'), icon: 'remember' as const, onSelect: () => setRemember(item.id) },
+                            item.role === 'user' && item.via !== 'main' && item.via !== 'agent' && { id: 'remember', label: t('Keep as memory…'), icon: 'remember' as const, onSelect: () => setRemember(item.id) },
                             !!text.trim() && { id: 'copy', label: picked ? t('Copy selection') : t('Copy'), icon: 'copy' as const, onSelect: () => void navigator.clipboard.writeText(text).catch(() => {}) },
                             item.role === 'user' && item.id !== firstPrompt && !!onForkFrom && !!item.text.trim() && { id: 'fork-from', label: t('Fork from here…'), icon: 'branch' as const, onSelect: () => onForkFrom(item.text) },
                           ],
@@ -1022,12 +1046,12 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
               }
             >
               {item.role === 'user' ? <div className="msg-via">
-                  {item.via === 'main' ? t('Main agent') : t('You')}
+                  {item.via === 'main' ? t('Main agent') : item.via === 'agent' ? t('Another agent') : t('You')}
                   {item.via === 'voice' ? ` · ${t('voice')}` : item.via === 'card' ? ` · ${t('from tile')}` : item.via === 'main' ? ` · ${t('on your behalf')}` : ''}
                   {item.delivery === 'steer' ? <span className="delivery-tag">{t('added mid-turn')}</span> : null}
                   {item.delivery === 'interrupt' ? <span className="delivery-tag interrupt">{t('stopped the turn')}</span> : null}
                   {/* What the user said themselves can become memory (not what the main agent relayed). */}
-                  {item.via !== 'main' ? <RememberButton onClick={() => setRemember(item.id)} /> : null}
+                  {item.via !== 'main' && item.via !== 'agent' ? <RememberButton onClick={() => setRemember(item.id)} /> : null}
                 </div> : null}
               {item.role === 'user' && item.contextNotes?.length ? <ContextNotes notes={item.contextNotes}/> : null}
               {item.role === 'user' && item.images?.length ? <MessageImages images={item.images} /> : null}

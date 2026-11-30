@@ -32,27 +32,33 @@ const dataDir =
   );
 mkdirSync(dataDir, { recursive: true });
 app.setPath("userData", join(dataDir, "electron"));
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  process.exit(0);
+}
+const allowTestEnv = !app.isPackaged || !!builtDataDir;
+const updateApi = allowTestEnv ? process.env.AMW_UPDATE_API : undefined;
 // Updating from inside the app: packaged builds (and tests, against a local release feed and a stated version).
 const updater =
-  app.isPackaged || process.env.AMW_UPDATE_API
+  app.isPackaged || updateApi
     ? new Updater({
-        version: process.env.AMW_UPDATE_VERSION ?? app.getVersion(),
+        version: (allowTestEnv ? process.env.AMW_UPDATE_VERSION : undefined) ?? app.getVersion(),
         platform: process.platform,
         arch: process.arch,
-        exe: process.env.AMW_UPDATE_EXE ?? app.getPath("exe"),
+        exe: (allowTestEnv ? process.env.AMW_UPDATE_EXE : undefined) ?? app.getPath("exe"),
         mounts: () => (process.platform === "darwin" ? execFileSync("/sbin/mount", { encoding: "utf8" }) : ""),
         pid: process.pid,
         dir: join(dataDir, "updates"),
         fetch: (url, init) => net.fetch(String(url), init),
-        api: process.env.AMW_UPDATE_API,
+        api: updateApi,
         onChange: (state) => host?.workspace.setUpdate(state),
         quit: () => app.quit(),
         log: (...args: unknown[]) => { if (process.env.AMW_DEBUG) console.log("[amw]", ...args); },
         env: {
-          ...Object.fromEntries(["AMW_UPDATE_API", "AMW_NO_OPENAI", "AMW_NO_AUTOLISTEN", "AMW_MAIN_AGENT"].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []))),
+          ...(allowTestEnv ? Object.fromEntries(["AMW_UPDATE_API", "AMW_NO_OPENAI", "AMW_NO_AUTOLISTEN", "AMW_MAIN_AGENT"].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []))) : {}),
           ...(process.env.AMW_DATA_DIR || builtDataDir ? { AMW_DATA_DIR: dataDir } : {}),
         },
-        dryRun: process.env.AMW_UPDATE_DRY_RUN === "1",
+        dryRun: allowTestEnv && process.env.AMW_UPDATE_DRY_RUN === "1",
       })
     : undefined;
 app.setName("Agent Workspace");
@@ -62,7 +68,15 @@ function renderInterface(style: 'claude' | 'chatgpt' = 'claude') {
   rendererStyle = style;
   void win.loadFile(join(appRoot, style === 'chatgpt' ? 'out/renderer-chatgpt/index.html' : 'out/renderer/index.html'));
 }
+const devUrl = !app.isPackaged && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(process.env.VITE_DEV_SERVER_URL ?? "")
+  ? process.env.VITE_DEV_SERVER_URL
+  : undefined;
 let win: BrowserWindow | null = null;
+app.on("second-instance", () => {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.focus();
+});
 let host: ReturnType<typeof createElectronWorkspaceHost> | undefined;
 /**
  * Automated tests run the app in the background (AMW_BACKGROUND=1): no window on screen, no Dock icon,
@@ -109,7 +123,7 @@ function createWindow(): void {
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (e) => e.preventDefault());
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  win.webContents.on("will-attach-webview", (e) => e.preventDefault());
   if (devUrl) void win.loadURL(devUrl);
 
   win.on("closed", () => (win = null));
@@ -120,18 +134,22 @@ app.whenReady().then(() => {
     app.dock?.setIcon(join(appRoot, "build", "icon.png"));
   session.defaultSession.setPermissionRequestHandler(
     (wc, permission, callback, details) => {
-      const media = details as { mediaTypes?: string[] };
+      const media = details as { mediaTypes?: string[]; requestingUrl?: string };
+      const types = media.mediaTypes ?? [];
+      const audioOnly = permission === "media" && types.length > 0 && types.every((type) => type === "audio");
       callback(
-        ((permission === "media" &&
-          (media.mediaTypes ?? []).every((t) => t === "audio")) ||
-          permission === "clipboard-sanitized-write") &&
-          wc === win?.webContents,
+        wc === win?.webContents &&
+          !(media.requestingUrl ?? wc.getURL()).startsWith("amw-preview:") &&
+          (audioOnly || permission === "clipboard-sanitized-write"),
       );
     },
   );
   session.defaultSession.setPermissionCheckHandler(
-    (_wc, permission) =>
-      permission === "media" || permission === "clipboard-sanitized-write",
+    (wc, permission, origin, details) => {
+      if (wc !== win?.webContents || origin?.startsWith("amw-preview:")) return false;
+      if (permission === "clipboard-sanitized-write") return true;
+      return permission === "media" && (!details?.mediaType || details.mediaType === "audio");
+    },
   );
   createWindow();
   host = createElectronWorkspaceHost({
@@ -146,21 +164,21 @@ app.whenReady().then(() => {
     updater,
     memorySync: !demoMode || process.env.AMW_MEMORY_SYNC === "1",
     afterInvoke: (channel, input, _result, workspace) => {
-      if (channel === 'settings:update' && (input as {chatAppearance?: unknown}).chatAppearance && !process.env.VITE_DEV_SERVER_URL)
+      if (channel === 'settings:update' && (input as {chatAppearance?: unknown}).chatAppearance && !devUrl)
         setTimeout(() => renderInterface(workspace.snapshot().settings.chatAppearance?.interfaceStyle), 0);
     },
   });
   if (updater) {
     host.workspace.setUpdate(updater.snapshot);
-    if (!demoMode) updater.start(process.env.AMW_UPDATE_API ? 500 : 15_000);
+    if (!demoMode) updater.start(updateApi ? 500 : 15_000);
   }
-  if (!process.env.VITE_DEV_SERVER_URL) renderInterface(host.workspace.snapshot().settings.chatAppearance?.interfaceStyle);
+  if (!devUrl) renderInterface(host.workspace.snapshot().settings.chatAppearance?.interfaceStyle);
 });
 let quitting = false;
 app.on("before-quit", (e) => {
   if (quitting) return;
   e.preventDefault();
   quitting = true;
-  void host?.shutdown().finally(() => app.quit());
+  void Promise.race([host?.shutdown(), new Promise<void>((resolve) => setTimeout(resolve, 5000))]).finally(() => app.quit());
 });
 app.on("window-all-closed", () => app.quit());

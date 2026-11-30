@@ -46,6 +46,7 @@ const researchNode = z.object({
   resultAt: z.string().max(40).optional(),
   findings: z.array(z.object({ id, text: text, by: z.string().max(200).optional(), at: z.string().max(40) })).max(200).optional(),
   provider: agentProvider.optional(),
+  asks: z.enum(['tree', 'lead', 'user']).optional(),
   session: z.object({ provider: agentProvider, id: short, host: short.optional(), cwd: z.string().max(4096), name: short.optional(), title: short.optional() }).optional(),
   provenance: z
     .object({ commit: short.optional(), branch: short.optional(), dirty: z.boolean().optional(), cwd: z.string().max(2000).optional(), host: short.optional(), command: z.string().max(2000).optional(), log: z.string().max(2000).optional(), at: z.string().max(40) })
@@ -59,7 +60,7 @@ const researchDoc = z.object({
   leadTaskId: id.optional(),
   leadSession: z.object({ provider: agentProvider, id: short, host: short.optional(), cwd: z.string().max(4096), name: short.optional(), title: short.optional() }).optional(),
   color: z.number().int().min(0).max(31).optional(),
-  policy: z.object({ mode: z.enum(['auto', 'direction', 'review', 'collaborative']).optional(), autoNotes: z.boolean().optional(), summaryEvery: z.number().min(0).max(100_000).optional(), provider: agentProvider.optional(), approvals: z.enum(['user', 'lead']).optional(), extraDirs: z.array(z.string().max(500)).max(10).optional() }).optional(),
+  policy: z.object({ mode: z.enum(['auto', 'direction', 'review', 'collaborative']).optional(), autoNotes: z.boolean().optional(), summaryEvery: z.number().min(0).max(100_000).optional(), provider: agentProvider.optional(), approvals: z.enum(['tree', 'lead', 'user']).optional(), extraDirs: z.array(z.string().max(500)).max(10).optional() }).optional(),
   endMetric: researchMetric.optional(),
   nodes: z.array(researchNode).max(5000),
   evidence: z.array(z.object({ id, kind: z.enum(['e2e', 'ablation']), title: z.string().max(300), value: z.number(), delta: z.number(), aspect: id.optional(), at: z.string().max(40) })).max(1000),
@@ -154,7 +155,8 @@ export const ipcSchemas = {
   'task:renameAgent': z.object({ taskId: id, alias: z.string().min(1).max(100) }),
   'task:viewed': z.object({ taskId: id }),
   'task:setPermissionMode': z.object({ taskId: id, mode: z.enum(['auto', 'edits', 'ask']) }),
-  'task:remove': z.object({ taskId: id }),
+  'task:remove': z.object({ taskId: id, purge: z.boolean().optional() }),
+  'task:removeInfo': z.object({ taskId: id }),
   'task:deleteConversation': z.object({ taskId: id }),
   'task:archive': z.object({ taskId: id, on: z.boolean() }),
   'sessions:discover': z.object({ projectId: id, provider: nativeProvider }),

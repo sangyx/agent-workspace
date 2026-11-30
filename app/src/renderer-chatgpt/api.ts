@@ -90,6 +90,7 @@ export interface Outputs {
   'task:viewed': void;
   'task:setPermissionMode': void;
   'task:remove': string;
+  'task:removeInfo': { canDelete: boolean; changes: number; commits: number };
   'task:deleteConversation': string;
   'task:archive': void;
   'sessions:discover': NativeSessionInfo[];
