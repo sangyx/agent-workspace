@@ -39,6 +39,26 @@ it("recognizes multiple flattened memory entries, removed notes and CRLF while p
   expect(shown.text).toBe("  My request\n- [task note] This is user text.\n");
   expect(originalChatText(shown)).toBe(prefix + shown.text);
 });
+it("folds the original saved workspace context format in native transcripts", () => {
+  const legacy =
+    "<agent-workspace-context>\n" +
+    "## Workspace memory (provided by Agent Workspace)\n" +
+    "The user saved these notes for this scope. Follow them unless the user says otherwise.\n" +
+    '- [project convention] Catalog: {"nodes":[{"kind":"analysis"}]}\n' +
+    "</agent-workspace-context>";
+  for (const prefix of [legacy, memory + legacy]) {
+    const raw = prefix + "请检查方案。";
+    const shown = presentChatMessage(message(raw));
+    expect(shown.text).toBe("请检查方案。");
+    expect(originalChatText(shown)).toBe(raw);
+  }
+  const joined = memory + "First. " + legacy + "Second.";
+  const shownJoined = presentChatMessage(message(joined));
+  expect(shownJoined.text).toBe("First. Second.");
+  expect(originalChatText(shownJoined)).toBe(joined);
+  const quoted = message("Please explain this example:\n" + legacy);
+  expect(presentChatMessage(quoted)).toBe(quoted);
+});
 it("folds legacy continuation history around the final Current request boundary", () => {
   const prefix =
     "Continue this conversation from a different saved session. The original is unchanged. Earlier conversation (may be abbreviated):\nEarlier transcript\n\nCurrent request:\nold prompt\n\nCurrent request:\n";
