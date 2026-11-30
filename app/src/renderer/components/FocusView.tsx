@@ -1,3 +1,4 @@
+import { useHostPresentation } from '../embedding';
 import { QuestionReplyMessage } from '../../renderer/QuestionReplyMessage';
 import { useHistoryRefresh } from '../../renderer/state';
 import {presentTranscriptItem} from '../../shared/presentation';
@@ -124,13 +125,15 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   };
   // The session map: its turns as tasks (a model's grouping, cached; structure until then), beside the
   // conversation when the window leaves room, else in the side column.
+  const presentation = useHostPresentation();
+  const conversationOnly = presentation === 'conversation';
   const threadRef = useRef<HTMLDivElement>(null);
   const turnCount = useMemo(() => transcript.filter((i) => i.role === 'user').length, [transcript]);
   const [grouping, setGrouping] = useState<MapGrouping | null>(()=>snapshot.sessionMaps?.[task.taskId] ?? null);
   const settled = task.status !== 'running' && task.status !== 'starting';
   useEffect(() => setGrouping(snapshot.sessionMaps?.[task.taskId] ?? null), [task.taskId, snapshot.sessionMaps?.[task.taskId]?.fingerprint, snapshot.sessionMaps?.[task.taskId]?.updatedAt]);
   useEffect(() => {
-    if (turnCount < 2 || !settled) return;
+    if (conversationOnly || turnCount < 2 || !settled) return;
     let live = true;
     void call('session:map', { taskId: task.taskId })
       .then((g) => live && setGrouping(g))
@@ -138,7 +141,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     return () => {
       live = false;
     };
-  }, [task.taskId, turnCount, settled]);
+  }, [task.taskId, turnCount, settled, conversationOnly]);
   const forks = useMemo(() => snapshot.tasks.filter((x) => x.forkedFrom?.taskId === task.taskId), [snapshot.tasks, task.taskId]);
   const mapTasks = useMemo(() => (turnCount >= 2 ? sessionMap(transcript, forks, grouping) : []), [transcript, forks, grouping, turnCount]);
   // The header's line: what the agent is on, the last task of its map (as drawn here, else as cached for
@@ -218,11 +221,11 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   const MAP_ROOM = 250;
   // Opened in the side column by the user, it stays there (dragging the column narrower does not move it
   // beside the conversation under the pointer); closed, it comes back beside when there is room.
-  const mapBeside = hasMap && !showMap && threadW - MAP_ROOM - 32 >= 720;
+  const mapBeside = !conversationOnly && hasMap && !showMap && threadW - MAP_ROOM - 32 >= 720;
   // No room for it: its outline (no words) in a strip the column gives up on its right, unless even that
   // would leave too narrow a column; then nothing (nothing floats over the messages).
   const MINI_ROOM = 48;
-  const miniFits = !mapBeside && hasMap && threadW - MINI_ROOM - 32 >= 520;
+  const miniFits = !conversationOnly && !mapBeside && hasMap && threadW - MINI_ROOM - 32 >= 520;
   // A file preview takes the Memory column while open; closing it brings Memory back if it was on.
   // Kept per agent: back on this agent, its file is shown again. `nonce` marks each request, so
   // asking for the file already shown jumps to the line and flashes instead of reloading it.
@@ -277,7 +280,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   // Too narrow for both (the conversation keeps 400px, a side panel 300px): the panel covers it.
   const narrow = bodyW > 0 && bodyW < PREVIEW_MIN + CONVERSATION_MIN;
   // Which panel the side column shows: one at a time, the preview first.
-  const sideKind: 'preview' | 'map' | 'btw' | 'memory' | null = preview ? 'preview' : showMap && hasMap ? 'map' : showBtw && btw.length ? 'btw' : showMemory ? 'memory' : null;
+  const sideKind: 'preview' | 'map' | 'btw' | 'memory' | null = preview ? 'preview' : showMap && hasMap && !conversationOnly ? 'map' : showBtw && btw.length ? 'btw' : showMemory ? 'memory' : null;
   useEffect(() => {
     setPreviewMax(false);
   }, [sideKind]);
@@ -359,6 +362,22 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     ) : sideKind === 'memory' ? (
       <AgentMemoryPanel snapshot={snapshot} task={task} frame={frame(() => setShowMemory(false))} />
     ) : null;
+  if (presentation === 'task-index') {
+    const pick = (id: string) => {
+      setCurrentTask(mapTasks.find((item) => item.turnIds.includes(id))?.startItemId ?? null);
+      const at = transcript.find((item) => item.id === id)?.createdAt;
+      if (at) window.amwHost?.notify({ page: 'chat', taskId: task.taskId, turnAt: at });
+    };
+    return (
+      <section className="host-task-index" aria-label={t('Task index')} data-testid="embedded-task-index">
+        {!hasMap ? <p className="muted pad-x">{t('Tasks will appear here as the chat progresses.')}</p> : lanes ? (
+          <MainLanes earlier={earlier} tasks={snapshot.tasks} projects={snapshot.projects} lanes={lanes.lanes} rows={lanes.rows} outcomes={outcomes} onJump={pick} onOpenAgent={(id) => onOpen?.(id)} />
+        ) : (
+          <SessionMap tasks={mapTasks} current={currentTask} onJump={pick} onOpenAgent={(id) => onOpen?.(id)} origin={mapOrigin} />
+        )}
+      </section>
+    );
+  }
   return (
     <div className="focus">
       <section className="focus-main">

@@ -1,3 +1,4 @@
+import { useHostPresentation } from '../../renderer/embedding';
 import { QuestionReplyMessage } from '../../renderer/QuestionReplyMessage';
 import { useHistoryRefresh } from '../../renderer/state';
 import {presentTranscriptItem} from '../../shared/presentation';
@@ -107,13 +108,15 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
   };
   // The session map: its turns as tasks (a model's grouping, cached; structure until then), beside the
   // conversation when the window leaves room, else in the side column.
+  const presentation = useHostPresentation();
+  const conversationOnly = presentation === 'conversation';
   const threadRef = useRef<HTMLDivElement>(null);
   const turnCount = useMemo(() => transcript.filter((i) => i.role === 'user').length, [transcript]);
-  const [grouping, setGrouping] = useState<MapGrouping | null>(null);
+  const [grouping, setGrouping] = useState<MapGrouping | null>(() => snapshot.sessionMaps?.[task.taskId] ?? null);
   const settled = task.status !== 'running' && task.status !== 'starting';
-  useEffect(() => setGrouping(null), [task.taskId]);
+  useEffect(() => setGrouping(snapshot.sessionMaps?.[task.taskId] ?? null), [task.taskId, snapshot.sessionMaps?.[task.taskId]?.fingerprint, snapshot.sessionMaps?.[task.taskId]?.updatedAt]);
   useEffect(() => {
-    if (turnCount < 2 || !settled) return;
+    if (conversationOnly || turnCount < 2 || !settled) return;
     let live = true;
     void call('session:map', { taskId: task.taskId })
       .then((g) => live && setGrouping(g))
@@ -121,7 +124,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
     return () => {
       live = false;
     };
-  }, [task.taskId, turnCount, settled]);
+  }, [task.taskId, turnCount, settled, conversationOnly]);
   const forks = useMemo(() => snapshot.tasks.filter((x) => x.forkedFrom?.taskId === task.taskId), [snapshot.tasks, task.taskId]);
   const mapTasks = useMemo(() => (turnCount >= 2 ? sessionMap(transcript, forks, grouping) : []), [transcript, forks, grouping, turnCount]);
   // The header's line: what the agent is on, the last task of its map (as drawn here, else as cached for
@@ -245,7 +248,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
   // Too narrow for both (the conversation keeps 400px, a side panel 300px): the panel covers it.
   const narrow = bodyW > 0 && bodyW < PREVIEW_MIN + CONVERSATION_MIN;
   // Which panel the side column shows: one at a time, the preview first.
-  const sideKind: 'preview' | 'map' | 'btw' | 'memory' | null = preview ? 'preview' : showMap ? 'map' : showBtw ? 'btw' : showMemory ? 'memory' : null;
+  const sideKind: 'preview' | 'map' | 'btw' | 'memory' | null = preview ? 'preview' : showMap && !conversationOnly ? 'map' : showBtw ? 'btw' : showMemory ? 'memory' : null;
   useEffect(() => {
     setPreviewMax(false);
   }, [sideKind]);
@@ -326,6 +329,22 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
     ) : sideKind === 'memory' ? (
       <AgentMemoryPanel snapshot={snapshot} task={task} frame={frame(() => setShowMemory(false))} />
     ) : null;
+  if (presentation === 'task-index') {
+    const pick = (id: string) => {
+      setCurrentTask(mapTasks.find((item) => item.turnIds.includes(id))?.startItemId ?? null);
+      const at = transcript.find((item) => item.id === id)?.createdAt;
+      if (at) window.amwHost?.notify({ page: 'chat', taskId: task.taskId, turnAt: at });
+    };
+    return (
+      <section className="host-task-index" aria-label={t('Task index')} data-testid="embedded-task-index">
+        {!hasMap ? <p className="muted pad-x">{t('Tasks will appear here as the chat progresses.')}</p> : lanes ? (
+          <MainLanes earlier={earlier} tasks={snapshot.tasks} projects={snapshot.projects} lanes={lanes.lanes} rows={lanes.rows} outcomes={outcomes} onJump={pick} onOpenAgent={(id) => onOpen?.(id)} />
+        ) : (
+          <SessionMap tasks={mapTasks} current={currentTask} onJump={pick} onOpenAgent={(id) => onOpen?.(id)} origin={mapOrigin} />
+        )}
+      </section>
+    );
+  }
   return (
     <div className="focus workspace-chat">
       <section className="focus-main">

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 export interface WorkspaceHostCommand {
   page?: "chat" | "settings" | "overview";
   taskId?: string;
@@ -15,10 +15,22 @@ declare global {
       notify: (event: {
         page: "chat" | "settings" | "overview";
         taskId?: string;
+        turnAt?: string;
       }) => void;
     };
   }
 }
+const readPresentation = () => document.documentElement.dataset.hostPresentation;
+function subscribePresentation(listener: () => void) {
+  const observer = new MutationObserver(listener);
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-host-presentation"],
+  });
+  return () => observer.disconnect();
+}
+export const useHostPresentation = () =>
+  useSyncExternalStore(subscribePresentation, readPresentation);
 /** A small chrome boundary. The native renderer and its IPC API remain the same. */
 export function useWorkspaceEmbedding({
   focusId,
