@@ -1,3 +1,4 @@
+import { useTranscriptScroll } from '../../renderer/useTranscriptScroll';
 import { useHostPresentation } from '../../renderer/embedding';
 import { QuestionReplyMessage } from '../../renderer/QuestionReplyMessage';
 import { useHistoryRefresh } from '../../renderer/state';
@@ -194,7 +195,10 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
     jumpedAt.current = Date.now();
     setCurrentTask(mapTasks.find((x) => x.turnIds.includes(turnId))?.startItemId ?? null);
     const el = threadRef.current?.querySelector<HTMLElement>(`.msg.user[data-item-id="${turnId}"]`);
-    el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    if (el) {
+      window.dispatchEvent(new Event('amw:transcript-leave-end'));
+      el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }
   };
   // A file preview takes the Memory column while open; closing it brings Memory back if it was on.
   // Kept per agent: back on this agent, its file is shown again. `nonce` marks each request, so
@@ -894,12 +898,11 @@ function TaskName({ task, tasks, onFork, onControls }: { task: Task; tasks: Task
 const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void }) {
   // A fork starts before one of the user's prompts after the first (the first is a new agent).
   const firstPrompt = items.find((x) => x.role === 'user')?.id;
-  const ref = useRef<HTMLDivElement>(null);
+  const { pause, ...scroll } = useTranscriptScroll(task.taskId, items);
   // "Keep as memory" on one of the user's messages: the dialog, and the right-click menu that opens it.
   const [remember, setRemember] = useState<string | null>(null);
   // Right-click on a message: Copy, and on what the user said themselves, Keep as memory.
   const menu = useContextMenu();
-  const stick = useRef(true);
   // ⌘F: find in this conversation (folded turns included).
   const inner = useRef<HTMLDivElement>(null);
   const [finding, setFinding] = useState(false);
@@ -912,28 +915,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
-  // Another agent opened in this same view: it starts at its end (where the reader was in the last one,
-  // scrolled up or not, says nothing about this one).
-  useLayoutEffect(() => {
-    stick.current = true;
-    const el = ref.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [task.taskId]);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [items]);
-  // Also when the size changes (the preview opens or is resized, the window, images loading):
-  // a conversation that was at its end stays at its end.
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const keep = () => stick.current && (el.scrollTop = el.scrollHeight);
-    const ro = new ResizeObserver(keep);
-    ro.observe(el);
-    if (el.firstElementChild) ro.observe(el.firstElementChild);
-    return () => ro.disconnect();
   }, []);
   const { order, turns } = useMemo(() => {
     const shown = items.filter((i) => i.tool?.name !== 'ToolSearch').map(presentTranscriptItem);
@@ -1035,15 +1016,11 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
           };
   return (
     <>
-    {finding ? <FindBar scope={inner} version={items} onClose={() => setFinding(false)} onJump={() => (stick.current = false)} /> : null}
+    {finding ? <FindBar scope={inner} version={items} onClose={() => setFinding(false)} onJump={pause} /> : null}
     <div
       className="transcript"
-      ref={ref}
+      {...scroll}
       data-testid="transcript"
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-      }}
     >
       <div className="transcript-inner" ref={inner}>
         {items.length === 0 ? <div className="muted pad">{t('No messages yet.')}</div> : null}
@@ -1288,6 +1265,7 @@ function Composer({
       // A command can run for a while (its row shows it running): the box is free at once, and
       // gets the command back if it could not run.
       if (shell) setDraft('');
+      else if (task) window.dispatchEvent(new CustomEvent('amw:transcript-follow-end', { detail: task.taskId }));
       const r = shell
         ? await call('task:shell', { taskId: task.taskId, command })
         : await call('task:send', { taskId: task.taskId, text, via: 'text', interrupt, ...(images.length ? { images } : {}), ...(about ? { about: about.id } : {}) });
