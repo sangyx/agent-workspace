@@ -4,6 +4,7 @@ import { useHistoryRefresh } from '../../renderer/state';
 import {presentTranscriptItem} from '../../shared/presentation';
 import {ContextNotes} from '../../renderer/ContextNotes';
 import { useCallback, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { TranscriptFold } from './TranscriptFold';
 import { createPortal } from 'react-dom';
 import { SideSlot } from '../side-slot';
 import { accountKey } from '../../shared/types';
@@ -982,9 +983,10 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => ro.disconnect();
   }, []);
-  const shown = items.filter((i) => i.tool?.name !== 'ToolSearch').map(presentTranscriptItem);
-  const order = new Map(shown.map((x, n) => [x.id, n]));
-  const turns = splitTurns(shown);
+  const { order, turns } = useMemo(() => {
+    const shown = items.filter((i) => i.tool?.name !== 'ToolSearch').map(presentTranscriptItem);
+    return { order: new Map(shown.map((x, n) => [x.id, n])), turns: splitTurns(shown) };
+  }, [items]);
   const renderEntry = (entry: TranscriptItem | TranscriptItem[] | { notices: TranscriptItem[] }) => {
           if (Array.isArray(entry)) return <ToolGroup key={entry[0].id} items={entry} main={main} />;
           if ('notices' in entry) return <NoticeGroup key={entry.notices[0].id} notices={entry.notices} />;
@@ -1104,14 +1106,13 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
           return (
             <Fragment key={turn.user?.id ?? `t${i}`}>
               {turn.user ? renderEntry(turn.user) : null}
-              <details className="turn-fold" data-testid="turn-fold">
+              <TranscriptFold searching={finding} render={() => entries(turn.steps)} summary={
                 <summary>
                   <Icon name="chevron" size={11} />
                   <span>{turnSummary(turn)}</span>
                   {turn.steps.some((x) => x.toolStatus === 'failed') ? <span className="turn-fold-failed" aria-hidden /> : null}
                 </summary>
-                <div className="turn-steps">{entries(turn.steps)}</div>
-              </details>
+              } />
               {turn.final ? renderEntry(turn.final) : null}
             </Fragment>
           );

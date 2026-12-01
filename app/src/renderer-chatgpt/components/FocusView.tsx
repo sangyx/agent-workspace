@@ -23,6 +23,7 @@ import { agentMenuItems, canFork, EditableAgentName, type AgentField } from './A
 import { RetryNotice } from './Retry';
 import { UsageChips } from './SessionUsage';
 import { FindBar } from './FindBar';
+import { TranscriptFold } from '../../renderer/components/TranscriptFold';
 import { ConfirmDialog, ForkDialog, Modal } from './Dialogs';
 import { RemoteControlButton } from './RemoteControl';
 import { BtwPanel } from './Btw';
@@ -934,9 +935,10 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => ro.disconnect();
   }, []);
-  const shown = items.filter((i) => i.tool?.name !== 'ToolSearch').map(presentTranscriptItem);
-  const order = new Map(shown.map((x, n) => [x.id, n]));
-  const turns = splitTurns(shown);
+  const { order, turns } = useMemo(() => {
+    const shown = items.filter((i) => i.tool?.name !== 'ToolSearch').map(presentTranscriptItem);
+    return { order: new Map(shown.map((x, n) => [x.id, n])), turns: splitTurns(shown) };
+  }, [items]);
   const renderEntry = (entry: TranscriptItem | TranscriptItem[] | { notices: TranscriptItem[] }) => {
           if (Array.isArray(entry)) return <ToolGroup key={entry[0].id} items={entry} main={main} />;
           if ('notices' in entry) return <NoticeGroup key={entry.notices[0].id} notices={entry.notices} />;
@@ -1065,7 +1067,7 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
             }
             return <Fragment key={turn.user?.id ?? `t${i}`}>{groups.map(({ quiet, items }) => (
               quiet
-                ? <WorkActivity key={items[0].id} label={t('Work details')} detail={turnSummary({ steps: items, live: false })}>{entries(items)}</WorkActivity>
+                ? <WorkActivity key={items[0].id} label={t('Work details')} detail={turnSummary({ steps: items, live: false })} searching={finding} render={() => entries(items)} />
                 : <Fragment key={items[0].id}>{entries(items)}</Fragment>
             ))}</Fragment>;
           }
@@ -1075,7 +1077,7 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
           return (
             <Fragment key={turn.user?.id ?? `t${i}`}>
               {turn.user ? renderEntry(turn.user) : null}
-              <WorkActivity label={seconds >= 1 ? t('Worked for {duration}', { duration }) : t('Work details')} detail={turnSummary(turn)}>{entries(turn.steps)}</WorkActivity>
+              <WorkActivity label={seconds >= 1 ? t('Worked for {duration}', { duration }) : t('Work details')} detail={turnSummary(turn)} searching={finding} render={() => entries(turn.steps)} />
               {turn.final ? renderEntry(turn.final) : null}
             </Fragment>
           );
@@ -1088,12 +1090,11 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
   );
 });
 
-function WorkActivity({ label, detail, children }: { label: string; detail: string; children: ReactNode }) {
+function WorkActivity({ label, detail, searching, render }: { label: string; detail: string; searching: boolean; render: () => ReactNode }) {
   return (
-    <details className="turn-fold" data-testid="turn-fold">
+    <TranscriptFold searching={searching} render={render} summary={
       <summary title={detail}><span>{label}</span><Icon name="chevron" size={11} /></summary>
-      <div className="turn-steps">{children}</div>
-    </details>
+    } />
   );
 }
 
