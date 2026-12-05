@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type UIEvent, type WheelEvent } from 'react';
 import type { TranscriptItem } from '../shared/types';
 
-const atEnd = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight <= 1;
+// scrollTop can be fractional at a non-integer zoom, while the heights are rounded.
+const atEnd = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 2;
 
 /** Follow new content while at the end. An upward gesture takes precedence over layout updates. */
 export function useTranscriptScroll(taskId: string, items: TranscriptItem[]) {
@@ -59,8 +60,11 @@ export function useTranscriptScroll(taskId: string, items: TranscriptItem[]) {
   };
   const onScroll = ({ currentTarget: el }: UIEvent<HTMLDivElement>) => {
     const s = state.current;
-    if (el.scrollTop < s.top && !atEnd(el)) s.following = false;
-    else if (el.scrollTop > s.top && performance.now() <= s.gestureUntil && atEnd(el)) s.following = true;
+    if (atEnd(el)) {
+      if (performance.now() <= s.gestureUntil) s.following = true;
+    } else if (el.scrollTop < s.top) {
+      s.following = false;
+    }
     s.top = el.scrollTop;
   };
   return { ref, pause, onWheel, onKeyDown, onScroll, onPointerDown: gesture, onTouchMove: gesture };

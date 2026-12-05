@@ -110,11 +110,12 @@ export interface ElectronWorkspaceHostOptions {
   demo?: boolean;
   memorySync?: boolean;
   refresh?: boolean;
+  /** Return false to skip a request that has become irrelevant before it runs. */
   beforeInvoke?: (
     channel: string,
     input: unknown,
     workspace: Workspace,
-  ) => void | Promise<void>;
+  ) => boolean | void | Promise<boolean | void>;
   afterInvoke?: (channel:string,input:unknown,result:unknown,workspace:Workspace)=>boolean|void|Promise<boolean|void>;
   workspaceOptions?: Partial<ConstructorParameters<typeof Workspace>[0]>;
   /** Updating the app from inside it: only the standalone app has one (an embedding host updates itself). */
@@ -848,7 +849,8 @@ export function createElectronWorkspaceHost(
             `Invalid input for ${channel}: ${parsed.error.issues[0]?.message ?? ""}`,
           );
         try {
-          await options.beforeInvoke?.(channel, parsed.data, workspace);
+          if ((await options.beforeInvoke?.(channel, parsed.data, workspace)) === false)
+            return;
           const result=await (handlers[channel] as (i: unknown) => unknown)(parsed.data);
           if(await options.afterInvoke?.(channel,parsed.data,result,workspace)) {
             workspace.store.save(); options.sender()?.send(EVENT_WORKSPACE,workspace.snapshot());
@@ -944,7 +946,8 @@ export function createElectronWorkspaceHost(
         throw new Error(
           `Invalid input for ${channel}: ${parsed.error.issues[0]?.message ?? ""}`,
         );
-      await options.beforeInvoke?.(channel, parsed.data, workspace);
+      if ((await options.beforeInvoke?.(channel, parsed.data, workspace)) === false)
+        return;
       const result=await (handlers[key] as (input: unknown) => unknown)(parsed.data);
       if(await options.afterInvoke?.(channel,parsed.data,result,workspace)) {
             workspace.store.save(); options.sender()?.send(EVENT_WORKSPACE,workspace.snapshot());
