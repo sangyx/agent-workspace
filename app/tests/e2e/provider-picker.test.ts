@@ -75,7 +75,6 @@ async function checkPicker(page: Page, name: string, count: number, expected: { 
     });
     return {
       opts,
-      options: el.querySelectorAll('option').length,
       overflow: el.scrollWidth - el.clientWidth,
       modalOverflow: (body ?? modal).scrollWidth - (body ?? modal).clientWidth,
       right: el.getBoundingClientRect().right,
@@ -99,7 +98,11 @@ async function checkPicker(page: Page, name: string, count: number, expected: { 
     // Equal widths in a row.
     expect(new Set(m.opts.map((o) => o.w)).size, name).toBe(1);
   } else {
-    expect(m.options, name).toBe(count);
+    // The app's dropdown: its list opens in the page, one option per agent.
+    await picker.locator('.app-select').click();
+    expect(await page.locator('.select-menu [role="option"]').count(), name).toBe(count);
+    await page.keyboard.press('Escape');
+    await page.locator('.select-menu').waitFor({ state: 'detached' });
   }
   await page.screenshot({ path: join(shots, `provider-picker-${name}.png`) });
   await page.keyboard.press('Escape');
@@ -160,10 +163,11 @@ describe('provider picker', () => {
     await invoke(page, 'project:add', { rootPath: repo, name: 'shop' });
     await eachLook(page, 4, { control: 'grid', columns: 2 }, { control: 'grid', columns: 2 });
 
-    // Settings › Coding agents: a row each; the main agent offers Claude Code, Codex or Off only.
+    // Settings › Agents: a row each; the main agent offers Claude Code, Codex or Off only.
     await page.keyboard.press('Meta+,');
+    if (!(await page.getByTestId('settings-page').count())) await page.getByRole('button', { name: 'Settings' }).first().click();
+    await page.getByTestId('settings-tab-agents').click();
     const row = page.getByTestId('provider-antigravity');
-    if (!(await row.count())) await page.getByRole('button', { name: 'Settings' }).first().click();
     await row.waitFor({ timeout: 10_000 });
     for (const language of ['en', 'zh'] as const) {
       await invoke(page, 'settings:update', { language });
@@ -176,7 +180,7 @@ describe('provider picker', () => {
         await page.getByTestId('provider-claude').scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(shots, `provider-picker-settings-${language}-${width}.png`) });
         // The main agent's choice (a dropdown beyond four choices, else a segmented control): inside its section.
-        const seg = page.locator(`[data-testid="main-agent-select"], .segmented[aria-label="${language === 'zh' ? '主 Agent' : 'Main agent'}"]`);
+        const seg = page.locator(`[data-testid="main-agent-select"], .segmented[aria-label="${language === 'zh' ? '全局调度' : 'Coordinator'}"]`);
         expect(await seg.count()).toBe(1);
         {
           const box = await seg.evaluate((el) => ({ right: el.getBoundingClientRect().right, parent: (el.closest('.settings-section') as HTMLElement).getBoundingClientRect().right }));
@@ -216,8 +220,9 @@ describe('provider picker', () => {
     // Picking from it works, and the choice is used.
     await page.getByTestId('new-task').first().click();
   await page.getByTestId('new-chat-model').locator('summary').click();
-    const select = page.getByRole('dialog').getByTestId('provider-picker').locator('select');
-    await select.selectOption('opencode');
+    const select = page.getByRole('dialog').getByTestId('provider-picker').locator('.app-select');
+    await select.click();
+    await page.locator('.select-menu [data-value="opencode"]').click();
     await page.getByRole('dialog').getByTestId('create-agent').click();
     await expect.poll(async () => (await snapshot(page)).tasks.find((t) => t.provider === 'opencode')?.provider, { timeout: 30_000 }).toBe('opencode');
   }, 120_000);

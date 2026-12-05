@@ -1,5 +1,6 @@
 import { WORKSPACE_ICONS, WORKSPACE_ICON_STROKE } from '../../../../packages/embedded-chat/src/icons';
 import { useState, type ReactNode } from 'react';
+import { useTick } from '../state';
 import { createPortal } from 'react-dom';
 import type { AgentProvider, AgentStatus, AttentionItem, AttentionKind, SubtaskInfo } from '../../shared/types';
 import { digestSubtasks, orderSubtasks, type SubtaskDigest } from '../../shared/subtasks';
@@ -43,8 +44,8 @@ export function shortVersion(v: string): string {
   return /\d+\.\d+[\w.-]*/.exec(v)?.[0] ?? v;
 }
 
-export function ProviderTag({ provider }: { provider: AgentProvider }) {
-  return <span className={`tag provider-${provider}`}>{PROVIDER_LABEL[provider]}</span>;
+export function ProviderTag({ provider, slot }: { provider: AgentProvider; slot?: string }) {
+  return <span className={`tag provider-${provider}`} data-skin-slot={slot}>{PROVIDER_LABEL[provider]}</span>;
 }
 
 /** The providers' own marks, from Simple Icons (CC0 data; the marks are their owners' trademarks). */
@@ -105,10 +106,10 @@ export function attentionHeadline(a: AttentionItem): string {
   return t('Sign in at {host}', { host });
 }
 
-export function Alias({ alias, size = 'md' }: { alias: string; size?: 'xs' | 'sm' | 'md' | 'lg' }) {
+export function Alias({ alias, size = 'md', slot }: { alias: string; size?: 'xs' | 'sm' | 'md' | 'lg'; slot?: string }) {
   const hue = ([...alias].reduce((n, c) => n + c.charCodeAt(0), 0) * 67) % 360;
   return (
-    <span className={`alias alias-${size}`} style={{ ['--hue' as string]: hue }} title={alias}>
+    <span className={`alias alias-${size}`} style={{ ['--hue' as string]: hue }} title={alias} data-skin-slot={slot}>
       {initial(alias)}
     </span>
   );
@@ -137,7 +138,7 @@ type Named = { name: string; alias: string; taskId?: string; title?: string; nam
 
 /** What the agent is working on ("订单接口迁移"), or its alias while it has no label yet. */
 export function labelOf(t: Named): string {
-  if (isMainAgent(t)) return tr('Main agent');
+  if (isMainAgent(t)) return tr('Coordinator');
   const name = t.name.trim() && t.name !== t.alias ? t.name : t.alias;
   // A stopgap label is the first message cut short ("读一下 README.md 和 …") until a model names the work:
   // the whole first line then, so a wider column shows more of it (it is cut by the width, not the text).
@@ -174,6 +175,7 @@ const ICONS = {
   mic: 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z M5 11a7 7 0 0 0 14 0 M12 18v3',
   stop: 'M7 7h10v10H7z',
   remember: 'M7 3.5h10a1 1 0 0 1 1 1V21l-6-4-6 4V4.5a1 1 0 0 1 1-1Z M12 7.5v6 M9 10.5h6',
+  pin: 'M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1h1V4H7v2h1a1 1 0 0 1 1 1z',
   send: 'M12 19V5 M6 11l6-6 6 6',
   plus: 'M12 5v14 M5 12h14',
   expand: 'M15 4h5v5 M9 20H4v-5 M20 4l-6 6 M4 20l6-6',
@@ -184,6 +186,7 @@ const ICONS = {
   play: 'M7 5l12 7-12 7z',
   power: 'M12 3v8 M6.3 6.3a8 8 0 1 0 11.4 0',
   branch: 'M6 3v12 M18 9a3 3 0 1 0 0-.01 M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M18 9a9 9 0 0 1-9 9',
+  team: 'M12 8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z M6 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z M18 21a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z M12 8v3.5 M6 16v-2.5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2V16',
   subtasks: 'M6 4v14a2 2 0 0 0 2 2h10 M6 11h12 M14 7l4 4-4 4',
   check: 'M5 12l5 5 9-10',
   x: 'M6 6l12 12 M18 6L6 18',
@@ -192,7 +195,11 @@ const ICONS = {
   reply: 'M9 14L4 9l5-5 M4 9h10a6 6 0 0 1 6 6v5',
   alert: 'M12 4l9 16H3z M12 10v4 M12 17.5v.01',
   chevron: 'M9 6l6 6-6 6',
+  back: 'M15 18l-6-6 6-6',
+  sliders: 'M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6',
+  zap: 'M13 2 4 14h7l-1 8 9-12h-7z',
   file: 'M6 3h8l4 4v14H6z M14 3v4h4',
+  attach: 'M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48',
   terminal: 'M4 17l6-5-6-5 M12 19h8',
   search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z M21 21l-4.3-4.3',
   globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z M3 12h18 M12 3a14 14 0 0 1 0 18 M12 3a14 14 0 0 0 0 18',
@@ -203,7 +210,7 @@ const ICONS = {
   list: 'M9 6h11 M9 12h11 M9 18h11 M4 6h.01 M4 12h.01 M4 18h.01',
   external: 'M14 4h6v6 M20 4l-9 9 M18 14v6H4V6h6',
   refresh: 'M20 12a8 8 0 1 1-2.3-5.7 M20 4v5h-5',
-  tool: 'M14 6a4 4 0 0 0 5 5l-9 9a2 2 0 0 1-3-3l9-9a4 4 0 0 0-2-2Z',
+  tool: 'M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.1-3.1c.32-.32.86-.22.98.22a6 6 0 0 1-8.26 7.06l-7.91 7.91a2.12 2.12 0 0 1-3-3l7.91-7.91a6 6 0 0 1 7.06-8.26c.44.12.54.66.22.98z',
   phone: 'M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z M11 18h2',
   copy: 'M9 9h11v11H9z M5 15H4V4h11v1',
   diff: 'M6 3h9l4 4v14H6z M9 10h6 M12 7v6 M9 17h6',
@@ -213,6 +220,12 @@ const ICONS = {
   btw: 'M4 5h16v11H9l-5 4z M8 9h8 M8 12h5',
   agent: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z M4 20a8 8 0 0 1 16 0',
   image: 'M4 5h16v14H4z M4 16l5-5 4 4 3-3 4 4 M15 9h.01',
+  sidebar: 'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5z M9 3v18',
+  // The coordinator: a hub joined to the agents around it.
+  hub: 'M12 14.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z M5 7a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z M19 7a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z M5 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z M19 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z M10.2 10.2 6.4 6.4 M13.8 10.2l3.8-3.8 M10.2 13.8l-3.8 3.8 M13.8 13.8l3.8 3.8',
+  // A monitor: a pulse line.
+  pulse: 'M3 12h4l3-7 4 14 3-7h4',
+  // A conversation: two speech bubbles, one answering the other.
   wave: 'M3 10v4 M7 7v10 M12 3v18 M17 7v10 M21 10v4',
   ...WORKSPACE_ICONS,
   gear: WORKSPACE_ICONS.settings,
@@ -242,6 +255,16 @@ export function clock(fromIso: string, to: number): string {
 /** m:ss since a sub-agent started (or until it ended). */
 export function elapsed(s: SubtaskInfo, now: number): string {
   return clock(s.startedAt, s.endedAt ? Date.parse(s.endedAt) : now);
+}
+
+/**
+ * A sub-agent's running time, ticking every second by itself while it works: only this re-renders each second,
+ * not the window around it (a whole-window tick kept it repainting, and stalled resizes and zooms).
+ */
+export function Elapsed({ s, format }: { s: SubtaskInfo; format?: (time: string) => string }) {
+  const now = useTick(s.status === 'running' && !s.endedAt ? 1000 : 60_000);
+  const time = elapsed(s, now);
+  return <>{format ? format(time) : time}</>;
 }
 
 /**
@@ -362,7 +385,7 @@ export function SubtaskThread({
             {s.description}
             {steps && s.status === 'running' && s.step ? <span className="subtask-step"> · {s.step}</span> : null}
           </span>
-          <span className="subtask-time">{s.status === 'done' ? <StatusIcon status="completed" /> : s.status === 'failed' ? <StatusIcon status="failed" /> : elapsed(s, now)}</span>
+          <span className="subtask-time">{s.status === 'done' ? <StatusIcon status="completed" /> : s.status === 'failed' ? <StatusIcon status="failed" /> : <Elapsed s={s} />}</span>
         </button>
       ))}
       {digest.hidden.total ? (

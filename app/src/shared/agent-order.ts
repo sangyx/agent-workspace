@@ -29,13 +29,18 @@ export function activeAt(t: Task): number {
   return Math.max(userActiveAt(t), ms(t.updatedAt));
 }
 
+/** Project IDs explicitly archived by the user. */
+export function archivedProjectIds(projects: Array<Pick<Project, 'projectId' | 'archived' | 'chatArchived'>>): Set<string> {
+  return new Set(projects.filter((p) => p.archived || p.chatArchived).map((p) => p.projectId));
+}
+
 /**
- * Archived by the user (the `setAside` flag). Whatever was already waiting when they did (a closing
- * question, a report) stays hidden with it; anything new that needs them clears the flag in the main
- * process (a new request or error, a message from the user), which brings the agent back.
+ * Archived by the user (the `setAside` flag on the task, or `archived` on its project). Whatever was
+ * already waiting when they did (a closing question, a report) stays hidden with it; anything new
+ * that needs them clears the flag in the main process, which brings the agent (and project) back.
  */
-export function isSetAside(t: Task, _open?: AttentionItem[]): boolean {
-  return !!t.setAside;
+export function isSetAside(t: Task, _open?: AttentionItem[], archivedProjects?: ReadonlySet<string>): boolean {
+  return !!t.setAside || !!archivedProjects?.has(t.projectId);
 }
 
 export function tierOf(t: Task, open: AttentionItem[]): Tier {
@@ -81,10 +86,12 @@ function enteredAt(t: Task, group: Group, open: AttentionItem[]): number {
 }
 
 /**
- * Waiting on you first, then working, then the rest; within a group, whoever entered it first stays
- * on top, so an agent that just started (or just finished) joins the end of its group and nothing
- * above it moves.
+ * Waiting on you first, then working, then the rest. Waiting and working keep whoever entered first on
+ * top (the oldest question, the longest run), so a newcomer joins the end and nothing above it moves.
+ * The rest show the latest first: an agent that just finished comes to the top of them, where its report
+ * is, and stays there once read.
  */
+const newestFirst = (g: Group) => g === 2;
 export function rank(tasks: Task[], open: AttentionItem[]): Task[] {
   const key = new Map(
     tasks.map((t) => {
@@ -95,17 +102,17 @@ export function rank(tasks: Task[], open: AttentionItem[]): Task[] {
   return [...tasks].sort((a, b) => {
     const ka = key.get(a.taskId)!;
     const kb = key.get(b.taskId)!;
-    return ka.g - kb.g || ka.at - kb.at || ms(a.createdAt) - ms(b.createdAt) || a.taskId.localeCompare(b.taskId);
+    return ka.g - kb.g || (newestFirst(ka.g) ? kb.at - ka.at : ka.at - kb.at) || ms(a.createdAt) - ms(b.createdAt) || a.taskId.localeCompare(b.taskId);
   });
 }
 
 /** Agents waiting on the user, across every team: the sidebar's "Needs you" strip. */
-export function needsYou(tasks: Task[], open: AttentionItem[]): Task[] {
-  return rank(tasks, open).filter((t) => tierOf(t, open) === 0 && !isSetAside(t));
+export function needsYou(tasks: Task[], open: AttentionItem[], archivedProjects?: ReadonlySet<string>): Task[] {
+  return rank(tasks, open).filter((t) => tierOf(t, open) === 0 && !isSetAside(t, open, archivedProjects));
 }
 
 export interface Team {
-  project: Pick<Project, 'projectId' | 'name' | 'kind' | 'chatArchived' | 'section'>;
+  project: Pick<Project, 'projectId' | 'name' | 'kind' | 'chatArchived' | 'section' | 'archived'>;
   /** Members to show: working, waiting, or touched within IDLE_AFTER_MS; most urgent first. */
   members: Task[];
   /** Members folded into "N idle". */
@@ -136,6 +143,18 @@ export function teams(tasks: Task[], projects: Array<Team['project']>, open: Att
       open,
     );
     if (!all.length) continue;
+    if (project.archived) {
+      out.push({
+        project,
+        members: [],
+        idle: [],
+        archived: all,
+        counts: { waiting: 0, running: 0, failed: 0 },
+        active: false,
+        lead: leadKey(all[0], open),
+      });
+      continue;
+    }
     const kept = all.filter((t) => !isSetAside(t, open));
     const busy = (t: Task) => tierOf(t, open) <= 2 || now - activeAt(t) < idleAfterMs;
     const members = kept.filter(busy);
@@ -154,7 +173,7 @@ export function teams(tasks: Task[], projects: Array<Team['project']>, open: Att
     });
   }
   return out
-    .sort((a, b) => a.lead.g - b.lead.g || Number(b.active) - Number(a.active) || a.lead.at - b.lead.at || a.project.name.localeCompare(b.project.name))
+    .sort((a, b) => a.lead.g - b.lead.g || Number(b.active) - Number(a.active) || (newestFirst(a.lead.g) ? b.lead.at - a.lead.at : a.lead.at - b.lead.at) || a.project.name.localeCompare(b.project.name))
     .map(({ lead: _lead, ...team }) => team);
 }
 
@@ -170,7 +189,8 @@ export function projectSection(p: Pick<Project, 'kind' | 'section'>): 'research'
 export function sidebarProjects(list: Team[], projects: Array<Team['project']>): { live: Team[]; archived: Team[] } {
   const listed = new Set(list.map((team) => team.project.projectId));
   const all = [...list, ...projects.filter((p) => !listed.has(p.projectId)).map((project): Team => ({ project, members: [], idle: [], archived: [], counts: { waiting: 0, running: 0, failed: 0 }, active: true }))];
-  return { live: all.filter((team) => !team.project.chatArchived), archived: all.filter((team) => team.project.chatArchived) };
+  const archived = archivedProjectIds(projects);
+  return { live: all.filter((team) => !archived.has(team.project.projectId)), archived: all.filter((team) => archived.has(team.project.projectId)) };
 }
 
 /** Agents in sidebar order as shown (expanded teams' members): what ⌘1–9 point at. */
@@ -179,8 +199,8 @@ export function visibleOrder(list: Team[], expanded: (team: Team) => boolean): T
 }
 
 /** Agents the Overview may show: waiting, working, unread or failed, or active within RECENT_MS; most urgent first. */
-export function overviewCandidates(tasks: Task[], open: AttentionItem[], now: number): Task[] {
-  return rank(tasks, open).filter((t) => !isSetAside(t, open) && (tierOf(t, open) <= 2 || now - activeAt(t) < RECENT_MS));
+export function overviewCandidates(tasks: Task[], open: AttentionItem[], now: number, archivedProjects?: ReadonlySet<string>): Task[] {
+  return rank(tasks, open).filter((t) => !isSetAside(t, open, archivedProjects) && (tierOf(t, open) <= 2 || now - activeAt(t) < RECENT_MS));
 }
 
 /**

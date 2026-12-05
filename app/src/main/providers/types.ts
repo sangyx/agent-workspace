@@ -1,8 +1,10 @@
 import type { RunHandle } from '../util/detached';
 import type {
   CodexRemoteControl,
+  CommandOutput,
   ForkPoint,
   PlanEntry,
+  SlashCommand,
   ToolCallInfo,
   ToolContent,
   ToolStatus,
@@ -19,7 +21,6 @@ import type {
   TransientKind,
   UsageTokens,
   LimitWindow,
-  SlashCommand,
 } from '../../shared/types';
 import type { WorkspaceTool } from '../main-agent';
 
@@ -55,12 +56,15 @@ export type ProviderEvent =
       historyUpdatedAt?: string;
       /** Images in a user message read back from history: base64 bytes, or a file on the agent's machine. */
       images?: HistoryImage[];
+      /** Structured output or status from a slash command. */
+      commandOutput?: CommandOutput;
     }
   /** Streaming text. For tool items it extends the terminal output. */
   | { type: 'outputDelta'; itemId: string; role: 'assistant' | 'tool' | 'thought'; delta: string }
   /** Full snapshot of the agent's checklist. */
   | { type: 'planUpdated'; entries: PlanEntry[]; explanation?: string }
   | { type: 'turnStarted' }
+  | { type: 'steerConsumed'; steerId: string }
   /** A sub-agent started, moved on to another step, or finished (fields given are updated). */
   | { type: 'subtask'; id: string; description?: string; status?: 'running' | 'done' | 'failed'; step?: string; result?: string }
   | {
@@ -104,6 +108,8 @@ export type ProviderEvent =
   | { type: 'commands'; commands: SlashCommand[] }
   /** Tokens used since the last usage event (to add), and/or the context now; history replay never sends it. */
   | { type: 'usage'; add?: Partial<UsageTokens> & { costUsd?: number }; context?: number; contextWindow?: number }
+  /** Context compaction occurred in the CLI session (triggers pinned-context re-anchor on next message). */
+  | { type: 'compacted'; preTokens?: number; postTokens?: number }
   /** The account's usage limits (rate-limit windows), as just reported. */
   | { type: 'limits'; windows: LimitWindow[]; plan?: string }
   /** Codex Remote Control changed (paired, connection status, devices); undefined: off. */
@@ -113,6 +119,8 @@ export type ProviderEvent =
 
 export interface StartArgs {
   cwd: string;
+  /** The workspace's id of the agent (the research runtime on its host answers its tool calls while the app is away). */
+  taskId?: string;
   /** SSH alias to run the CLI on; unset = this computer. */
   host?: string;
   /** Resume this provider-native session instead of creating one. */
@@ -125,6 +133,8 @@ export interface StartArgs {
   mockScript?: string;
   /** The model to run on; unset = the CLI's default. */
   model?: string;
+  /** Thinking/reasoning effort level; unset = the CLI/model default. */
+  effort?: string;
   reasoningEffort?: ReasoningEffort | null;
   /** Claude Code: drive the user's Chrome through the Claude in Chrome extension (--chrome). */
   chrome?: boolean;
@@ -139,6 +149,11 @@ export interface StartArgs {
   peerTools?: WorkspaceTool[];
   /** Any agent: tools added to its own (the research tools of its project), pre-approved; nothing else changes. */
   extraTools?: WorkspaceTool[];
+  /**
+   * An agent on an SSH host: its research tools (`extraTools`, by name) as a native MCP server there (the bridge
+   * to the research runtime on that machine), instead of served from this process.
+   */
+  researchMcp?: { command: string; args: string[]; env: Record<string, string> };
   /** Built-in tools this agent goes without (a research's lead and aspect agents hand work out through the research, not to hidden sub-agents). */
   disallowedTools?: string[];
   /** Folders (glob paths) it may read but not write: changed through tools instead (.research/). */
@@ -172,7 +187,19 @@ export interface ProviderSession {
    * (read at the next safe point, no restart), or with `interrupt` stops the turn
    * and starts a new one with this message. Resolves with what actually happened.
    */
-  send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[] }): Promise<Delivery>;
+  send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[]; steerId?: string }): Promise<Delivery>;
+  /**
+   * Withdraws a pending steered/queued message before the model consumes it.
+   * Returns true only when genuinely cancelled; false if already consumed or unknown.
+   */
+  cancelSteer?(steerId: string): Promise<boolean>;
+  /** Flushes a buffered pending steer immediately instead of waiting for its grace window. */
+  flushSteer?(steerId: string): Promise<boolean>;
+  /**
+   * Steers an already-running turn at the next safe tool boundary without starting a new turn if idle.
+   * Returns true if delivered into the active turn, false if idle or unsupported.
+   */
+  steer?(text: string): Promise<boolean>;
   /** Answers a native approval / question by its provider request id. */
   respond(requestId: string, response: ApprovalResponse): Promise<void>;
   interrupt(): Promise<void>;
@@ -184,6 +211,8 @@ export interface ProviderSession {
   shell?(command: string, timeoutMs?: number): Promise<void>;
   /** Runs the following turns on `model` (unset: the CLI's default). */
   setModel?(model: string | undefined): Promise<void>;
+  /** Sets the thinking/reasoning effort for subsequent turns (unset: CLI/model default). */
+  setEffort?(effort: string | undefined): Promise<void>;
   setReasoningEffort?(effort: ReasoningEffort | null): Promise<void>;
   /** The skill library changed (same paths, new contents): pick it up without a restart. */
   reloadSkills?(): Promise<void>;
@@ -207,6 +236,8 @@ export interface ProviderSession {
    * The app quits while this session's CLI works on an SSH host: lets go of it without stopping it, and
    * says which run it is (picked up when the app is back). Undefined when it cannot be left running.
    */
+  /** Its run on an SSH host (detached), while connected: for the research runtime there to look after. */
+  run?(): RunHandle | undefined;
   leave?(): RunHandle | undefined;
 }
 

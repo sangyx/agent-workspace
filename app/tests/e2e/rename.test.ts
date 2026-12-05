@@ -57,10 +57,12 @@ describe('right-click menu and renaming', () => {
     await row(a.alias).waitFor();
     await expect.poll(() => row(a.alias).getByTestId('row-dot').getAttribute('data-dot'), { timeout: 30_000 }).toBe('done');
 
-    // Sidebar row: the agent's items, in the shared menu; the keyboard moves the highlight, Esc closes.
+    // Sidebar row: the agent's items, in the shared menu; the keyboard moves the highlight, Esc closes. (Fork is
+    // offered once the CLIs are detected, a moment after launch: opened after that.)
+    await expect.poll(async () => (await invoke<{ capabilities: unknown[] }>(page, 'workspace:snapshot', {})).capabilities.length, { timeout: 30_000 }).toBeGreaterThan(0);
     await row(a.alias).click({ button: 'right' });
     await menu.waitFor();
-    expect(await items()).toEqual(['menu-rename-agent', 'menu-rename-title', 'menu-open', 'menu-archive', 'menu-remove', 'menu-merge']);
+    expect(await items()).toEqual(['menu-rename-agent', 'menu-rename-title', 'menu-fork', 'menu-open', 'menu-archive', 'menu-remove', 'menu-merge']);
     // From the pointer nothing is highlighted until a key or the pointer moves.
     expect(await menu.locator('button.active').count()).toBe(0);
     await page.keyboard.press('ArrowDown');
@@ -160,26 +162,26 @@ describe('right-click menu and renaming', () => {
     await expect.poll(() => title.innerText()).toMatch(/Refunds\s*Rosalind/);
     await row('Rosalind').waitFor();
 
-    // Messages: the same menu, with Keep as memory on the user's own and Copy on both.
+    // Messages: the same menu, with pinning to context, Keep as memory on the user's own, and Copy on both.
     const user = page.locator('.msg.user').first();
     await user.click({ button: 'right' });
     const msgMenu = page.getByTestId('message-menu');
     await msgMenu.waitFor();
-    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-remember', 'menu-copy']);
+    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-pin', 'menu-pin-multi', 'menu-remember', 'menu-copy']);
     expect(await msgMenu.evaluate((e) => e.className)).toBe('context-menu');
     await page.screenshot({ path: join(shots, 'rename-04-message-menu.png') });
     await page.getByTestId('menu-copy').click();
     await expect.poll(() => app!.evaluate(({ clipboard }) => clipboard.readText())).toBe('Do orders.');
     const reply = page.locator('.msg.assistant').last();
     await reply.click({ button: 'right' });
-    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-copy']);
+    expect(await msgMenu.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')))).toEqual(['menu-pin', 'menu-pin-multi', 'menu-copy']);
     await page.keyboard.press('Escape');
     await user.click({ button: 'right' });
     await page.getByTestId('menu-remember').click();
     await expect.poll(() => page.locator('.modal').count()).toBe(1);
     await page.keyboard.press('Escape');
 
-    // Project: right-click its head, rename in place.
+    // Project: right-click its head (rename, archive), rename in place.
     await page.getByTestId('team-head').first().click({ button: 'right' });
     expect(await items()).toEqual(['menu-new-chat', 'menu-import-conversation', 'menu-rename-project', 'menu-archive-project']);
     await page.getByTestId('menu-rename-project').click();

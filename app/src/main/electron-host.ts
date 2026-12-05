@@ -2,6 +2,9 @@ import { ACP_AGENTS } from '../shared/acp-agents';
 import { AcpAdapter } from './providers/acp';
 import { AcpLogins } from './providers/acp-login';
 import { LiveVoiceService } from './live-voice';
+import { ThemeService } from './themes';
+import { buildVibeSkinPrompt } from './vibe-skin';
+import type { BuiltinThemeId, ThemePayload, ThemeShellId } from '../shared/themes';
 import {presentTranscriptItem} from '../shared/presentation';
 import { execFileSync } from "node:child_process";
 import {
@@ -20,6 +23,7 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  Notification,
   powerMonitor,
   powerSaveBlocker,
   protocol,
@@ -30,6 +34,7 @@ import {
 } from "electron";
 import {
   EVENT_TRANSCRIPT,
+  EVENT_THEME,
   EVENT_WORKSPACE,
   ipcSchemas,
   type IpcChannel,
@@ -89,9 +94,11 @@ const DOCUMENT_CSP =
 
 // Images in messages load from amw-image://img/<id>: only stored images, by their content name.
 const IMAGE_SCHEME = "amw-image";
+const SKIN_SCHEME = "amw-skin";
 protocol.registerSchemesAsPrivileged([
   { scheme: PREVIEW_SCHEME, privileges: { standard: true, secure: true } },
   { scheme: IMAGE_SCHEME, privileges: { standard: true, secure: true } },
+  { scheme: SKIN_SCHEME, privileges: { standard: true, secure: true } },
 ]);
 
 export interface ElectronWorkspaceHostOptions {
@@ -112,6 +119,7 @@ export interface ElectronWorkspaceHostOptions {
   workspaceOptions?: Partial<ConstructorParameters<typeof Workspace>[0]>;
   /** Updating the app from inside it: only the standalone app has one (an embedding host updates itself). */
   updater?: { check(): unknown; install(): unknown; readonly snapshot: import("../shared/types").UpdateState; start(delayMs: number): void };
+  onTheme?: (payload: ThemePayload) => void;
 }
 export function createElectronWorkspaceHost(
   options: ElectronWorkspaceHostOptions,
@@ -169,6 +177,23 @@ export function createElectronWorkspaceHost(
     },
     openai,
     localStt,
+    onMonitorAlert: (monitor, alert, reading) => {
+      if (!Notification.isSupported()) return;
+      const text: Record<typeof alert, [string, string]> = {
+        done: ['finished', '已完成'],
+        stalled: [`no change for ${monitor.stallMin} min`, `${monitor.stallMin} 分钟没有变化`],
+        failing: ['keeps failing', '连续运行失败'],
+        warn: ['warning', '警告'],
+        error: ['error', '出错'],
+      };
+      const notification = new Notification({
+        title: `${monitor.title} · ${text[alert][workspace.snapshot().settings.language === 'zh' ? 1 : 0]}`,
+        body: reading.error ?? reading.view?.text?.split('\n').pop() ?? '',
+        silent: alert === 'warn',
+      });
+      notification.on('click', () => win()?.show());
+      notification.show();
+    },
     ...options.workspaceOptions,
     log,
     demo: demoMode,
@@ -213,6 +238,24 @@ export function createElectronWorkspaceHost(
 
   const win = () =>
     typeof options.owner === "function" ? options.owner() : options.owner;
+  const themeService = new ThemeService(
+    dataDir,
+    () => workspace.snapshot().settings.appearance,
+    (appearance) => workspace.updateSettings({ appearance }),
+    (payload) => {
+      options.onTheme?.(payload);
+      options.sender()?.send(EVENT_THEME, payload);
+    },
+  );
+  const stallLog = join(dataDir, 'logs', 'stalls.jsonl');
+  const noteStall = (entry: Record<string, unknown>) => {
+    try {
+      mkdirSync(join(dataDir, 'logs'), { recursive: true });
+      if (existsSync(stallLog) && statSync(stallLog).size > 1_000_000)
+        writeFileSync(stallLog, readFileSync(stallLog, 'utf8').slice(-500_000).replace(/^[^\n]*\n/, ''));
+      appendFileSync(stallLog, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n');
+    } catch { /* The workspace can keep running without diagnostics. */ }
+  };
 
   function ensureDemoRepo(): string {
     const dir = join(dataDir, "demo-repo");
@@ -246,6 +289,14 @@ export function createElectronWorkspaceHost(
   }
 
   function servePreviews(): void {
+    protocol.handle(SKIN_SCHEME, (request) => {
+      const match = new URL(request.url).pathname.match(/^\/([^/]+)\/(\d+)\.js$/);
+      const active = themeService.current();
+      if (!match || !active.customCss?.enabled || !active.packId || !active.script ||
+          decodeURIComponent(match[1]) !== active.packId) return new Response('Forbidden', { status: 403 });
+      const body = `window.__amwRegisterSkin && window.__amwRegisterSkin(${JSON.stringify(active.packId)}, ${Number(match[2])}, function(React, require, exports, module) {\n'use strict';\n${active.script}\n});`;
+      return new Response(body, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' } });
+    });
     protocol.handle(PREVIEW_SCHEME, (req) => {
       const doc = previewDocs.get(new URL(req.url).pathname.slice(1));
       if (doc === undefined)
@@ -296,6 +347,90 @@ export function createElectronWorkspaceHost(
   type Handler = (input: never) => unknown;
   const liveVoice = new LiveVoiceService(workspace);
   const handlers: { [C in IpcChannel]: Handler } = {
+    'diag:stall': (i: Record<string, unknown>) => noteStall({ where: 'window', ...i }),
+    'project:archive': (i: { projectId: string; on: boolean }) => workspace.archiveProject(i.projectId, i.on),
+    'task:cancelSteer': (i: { taskId: string; itemId: string }) => workspace.cancelSteer(i.taskId, i.itemId),
+    'task:flushSteer': (i: { taskId: string; itemId: string }) => workspace.flushSteer(i.taskId, i.itemId),
+    'task:setEffort': (i: { taskId: string; effort: string | null }) => workspace.setEffort(i.taskId, i.effort ?? undefined),
+    'pin:add': (i: { taskId: string; body: string; title?: string; sourceItemId?: string }) => workspace.addPin(i.taskId, i.body, i.title, i.sourceItemId),
+    'pin:update': (i: { taskId: string; pinId: string; title?: string; body?: string }) => workspace.updatePin(i.taskId, i.pinId, { title: i.title, body: i.body }),
+    'pin:remove': (i: { taskId: string; pinId: string }) => workspace.removePin(i.taskId, i.pinId),
+    'files:upload': (i: { taskId: string; name: string; path?: string; bytes?: Uint8Array }) => workspace.uploadFile(i.taskId, i),
+    'files:removeUpload': (i: { taskId: string; path: string }) => workspace.removeUpload(i.taskId, i.path),
+    'git:changes': (i: { taskId: string }) => workspace.gitChanges(i.taskId),
+    'monitor:create': (i: Parameters<Workspace['monitorCreate']>[0]) => workspace.monitorCreate({ ...i, by: 'user' }),
+    'monitor:delete': (i: { id: string }) => workspace.monitorDelete(i.id),
+    'monitor:ask': (i: { taskId: string; text: string }) => workspace.monitorAsk(i),
+    'monitor:reorder': (i: { ids: string[] }) => workspace.monitorReorder(i.ids),
+    'monitor:run': (i: { id: string }) => workspace.monitorRunNow(i.id),
+    'monitor:try': (i: { command: string; host?: string; cwd?: string; taskId?: string }) => workspace.monitorTry(i),
+    'files:list': (i: { taskId: string; dir?: string }) => workspace.listDir(i.taskId, i.dir),
+    'git:diff': (i: { taskId: string; path: string }) => workspace.gitDiff(i.taskId, i.path),
+    'monitor:update': (i: { id: string; patch: Record<string, unknown> }) => {
+        // null clears a field (host, folder).
+        const patch = Object.fromEntries(Object.entries(i.patch).map(([k, v]) => [k, v === null ? undefined : v]));
+        return workspace.monitorUpdate(i.id, patch as Parameters<Workspace['monitorUpdate']>[1], 'user');
+      },
+    'theme:get': () => themeService.current(),
+      'theme:set': (i: { theme: BuiltinThemeId }) => themeService.setTheme(i.theme),
+      'theme:setShell': (i: { shell: ThemeShellId }) => themeService.setShell(i.shell),
+      'theme:import': (i: { name: string; css: string }) => themeService.importCustom(i.name, i.css),
+      'theme:selectCustom': (i: { file: string }) => themeService.selectCustom(i.file),
+      'theme:trustPack': (i: { packId: string; trusted: boolean; activate?: boolean }) => themeService.trustPack(i.packId, i.trusted, i.activate),
+      'theme:createStarter': () => themeService.createStarter(),
+      'theme:createStarterPack': (i: { packId?: string }) => themeService.createStarterPack(i?.packId),
+      'theme:vibeStart': async (i: {
+        provider: AgentProvider;
+        prompt: string;
+        name?: string;
+        kind: 'css' | 'pack';
+        existingFile?: string;
+        images?: ImageRef[];
+      }) => {
+        const lang = workspace.snapshot().settings.language ?? 'en';
+        const scaffold = themeService.scaffoldVibeSkin({
+          name: i.name,
+          kind: i.kind,
+          existingFile: i.existingFile,
+        });
+        const project = await workspace.addProject(scaffold.dir, lang === 'zh' ? '皮肤工坊' : 'Skin Studio');
+        const instruction = buildVibeSkinPrompt({
+          kind: scaffold.kind,
+          label: scaffold.label,
+          file: scaffold.file,
+          targetPaths: scaffold.targetPaths,
+          themesDir: scaffold.dir,
+          userPrompt: i.prompt,
+          editing: scaffold.editing,
+          hasImages: !!i.images?.length,
+          language: lang,
+        });
+        const task = await workspace.createTask({
+          projectId: project.projectId,
+          provider: i.provider,
+          name: `✦ ${scaffold.label}`,
+          title: lang === 'zh' ? `Vibe 皮肤：${scaffold.label}` : `Vibe Skin: ${scaffold.label}`,
+          isolate: false,
+          permissionMode: 'edits',
+          instruction,
+          images: i.images,
+        });
+        return { task, theme: scaffold.payload };
+      },
+      'theme:setCustomEnabled': (i: { enabled: boolean }) => themeService.setCustomEnabled(i.enabled),
+      'theme:removeCustom': (i: { file?: string }) => themeService.removeCustom(i?.file),
+      'theme:openFile': async (i: { file?: string; target?: 'auto' | 'css' | 'script' }) => {
+        const file = themeService.customFilePath(i?.file, i?.target ?? 'auto');
+        if (!existsSync(file)) throw new Error('No custom CSS file yet.');
+        const problem = await shell.openPath(file);
+        if (problem) throw new Error(problem);
+      },
+      'theme:openDir': async () => {
+        const dir = themeService.ensureThemesDir();
+        const problem = await shell.openPath(dir);
+        if (problem) throw new Error(problem);
+      },
+      'theme:reset': () => themeService.reset(),
     "workspace:snapshot": () => workspace.snapshot(),
     "transcript:get": (i: { taskId: string }) => workspace.transcript(i.taskId),
     "project:pickDirectory": async () => {
@@ -521,8 +656,10 @@ export function createElectronWorkspaceHost(
       taskId: string;
       path: string;
       allowOutside?: boolean;
+      allowSensitive?: boolean;
+      maxBytes?: number;
     }) => {
-      const p = await workspace.previewFile(i.taskId, i.path, i.allowOutside);
+      const p = await workspace.previewFile(i.taskId, i.path, i);
       if (p.kind === "html")
         return { ...p, frameUrl: addPreviewDoc(p.text ?? "") };
       const { data, ...rest } = p;
@@ -546,21 +683,12 @@ export function createElectronWorkspaceHost(
         };
       return rest;
     },
-    // A cheap look for the preview's live refresh: changed since it was read? (This computer only.)
     "file:stat": (i: {
       taskId: string;
       path: string;
       allowOutside?: boolean;
-    }) => {
-      try {
-        const s = statSync(
-          workspace.previewLocalPath(i.taskId, i.path, i.allowOutside),
-        );
-        return { mtimeMs: s.mtimeMs, size: s.size };
-      } catch {
-        return null;
-      }
-    },
+      allowSensitive?: boolean;
+    }) => workspace.statPreview(i.taskId, i.path, i.allowOutside, i.allowSensitive),
     // "Open with…": installed apps from a fixed catalog, with their icons (cached).
     "apps:installed": async () => {
       const apps = installedApps();
@@ -788,6 +916,7 @@ export function createElectronWorkspaceHost(
     void workspace.seedDemo(ensureDemoRepo());
   return {
     workspace,
+    theme: () => themeService.current(),
     async invoke(channel: string, raw: unknown = {}) {
       if (!Object.hasOwn(ipcSchemas, channel))
         throw new Error("Unknown workspace channel.");
@@ -807,6 +936,7 @@ export function createElectronWorkspaceHost(
     async shutdown() {
       ++keyRevision;
       liveVoice.shutdown();
+      themeService.close();
       await workspace.shutdown();
       for (const channel of Object.keys(ipcSchemas))
         ipcMain.removeHandler(channel);

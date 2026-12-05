@@ -1,3 +1,4 @@
+import { Select } from './Select';
 import {sessionTitle,isApprovalReviewTitle,filterImportCandidates} from '../../shared/presentation';
 import {sessionKey} from '../../shared/session-identity';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -103,7 +104,7 @@ export function NewTaskDialog({ snapshot, initialProjectId, onClose, onCreated, 
   const firstAvailable = NATIVE_PROVIDERS.find(p => snapshot.capabilities.find(c => c.provider === p)?.available) ?? NATIVE_PROVIDERS[0];
   // A project menu supplies its target; global creation still offers the most recently used project.
   const [projectId, setProjectId] = useState(() => snapshot.projects.some(p => p.projectId === initialProjectId) ? initialProjectId! : defaultProject(snapshot));
-  const [provider, setProvider] = useState<AgentProvider>(firstAvailable);
+  const [provider, setProvider] = useState<AgentProvider>(snapshot.preferredProvider ?? firstAvailable);
   const [model, setModel] = useState<ModelOption | null>(null);
   const [modelOpen, setModelOpen] = useState(false);
   const [catalog, setCatalog] = useState<{ projectId: string; provider: AgentProvider; models?: ModelOption[]; error?: string } | null>(null);
@@ -213,7 +214,7 @@ export function NewTaskDialog({ snapshot, initialProjectId, onClose, onCreated, 
         </div>
       ) : null}
       <label className="check">
-        <input type="checkbox" checked={isolate && !project?.host} disabled={!project?.isGitRepo || !!project?.host} onChange={(e) => setIsolate(e.target.checked)} />
+        <input type="checkbox" role="switch" className="switch switch-sm" checked={isolate && !project?.host} disabled={!project?.isGitRepo || !!project?.host} onChange={(e) => setIsolate(e.target.checked)} />
         {t('Run in its own git worktree')}{' '}
         {project?.host
           ? t('(not on SSH hosts yet — will share the folder)')
@@ -308,14 +309,14 @@ export function ImportDialog({ snapshot, initialProjectId, onClose, onImported, 
         {t('Session')}
       </button>
       <button role="tab" aria-selected={what === 'research'} className={what === 'research' ? 'on' : ''} onClick={() => setWhat('research')} data-testid="import-what-research">
-        <Icon name="flask" size={14} />
-        {t('Research')}
+        <Icon name="team" size={14} />
+        {t('Team')}
       </button>
     </div>
   ) : null;
   if (what === 'research' && onImportedResearch)
     return (
-      <Modal title={t('Continue a research')} onClose={onClose}>
+      <Modal title={t('Continue a team')} onClose={onClose}>
         {tabs}
         <ImportResearchPanel snapshot={snapshot} onClose={onClose} onImported={onImportedResearch} />
       </Modal>
@@ -334,15 +335,7 @@ export function ImportDialog({ snapshot, initialProjectId, onClose, onImported, 
       <p className="muted small">{project ? t('The session joins this project and keeps its original working folder and machine.') : t('The session keeps its original working folder and machine. An imported session opens in its existing project.')}</p>
       <div className="row">
         {hosts.length ? (
-          <select className="input select" value={source} onChange={(e) => setSource(e.target.value)} title={t('Where the sessions are')} data-testid="session-host">
-            <option value="all">{t('All machines')}</option>
-            <option value={LOCAL}>{t('Local')}</option>
-            {hosts.map((h) => (
-              <option key={h} value={h}>
-                {h}
-              </option>
-            ))}
-          </select>
+          <Select value={source} onChange={setSource} title={t('Where the sessions are')} testId="session-host" options={[{ value: 'all', label: t('All machines') }, { value: LOCAL, label: t('Local') }, ...hosts.map((h) => ({ value: h, label: h }))]} />
         ) : null}
         <input className="input grow" autoFocus placeholder={t('Search title, folder, provider or date')} value={query} onChange={(e) => setQuery(e.target.value)} data-testid="session-search" />
         {choiceControl(offered.length + 1) === 'grid' ? (
@@ -354,20 +347,15 @@ export function ImportDialog({ snapshot, initialProjectId, onClose, onImported, 
             ))}
           </div>
         ) : (
-          <select className="input select" value={provider} onChange={(e) => setProvider(e.target.value as 'all' | CodingProvider)} title={t('Coding agent')} data-testid="session-provider">
-            <option value="all">{t('All agents')}</option>
-            {offered.map((p) => (
-              <option key={p} value={p}>
-                {PROVIDER_LABEL[p]}
-              </option>
-            ))}
-          </select>
+          <Select value={provider} onChange={(p) => setProvider(p as 'all' | CodingProvider)} title={t('Coding agent')} testId="session-provider" options={[{ value: 'all', label: t('All agents') }, ...offered.map((p) => ({ value: p, label: PROVIDER_LABEL[p] }))]} />
         )}
       </div>
       {automatedCount || showAutomated ? (
         <label className="check small muted" title={t('Started by an agent for itself: claude -p, codex exec, Codex sub-agents.')}>
           <input
             type="checkbox"
+            role="switch"
+            className="switch switch-sm"
             checked={showAutomated}
             onChange={(e) => {
               setShowAutomated(e.target.checked);
@@ -531,8 +519,8 @@ export function ForkDialog({ snapshot, task, onClose, onForked, fromPrompt }: { 
         <div className="muted small">{t('Only the conversation goes back; files stay as they are now.')}</div>
       </div>
       <label className="check">
-        <input type="checkbox" checked={isolate} onChange={(e) => setIsolate(e.target.checked)} data-testid="fork-isolate" />
-        {t('Run in its own git worktree')} {t('(with {name}’s files as they are now, uncommitted changes included)', { name: labelOf(task) })}
+        <input type="checkbox" role="switch" className="switch switch-sm" checked={isolate} onChange={(e) => setIsolate(e.target.checked)} data-testid="fork-isolate" />
+        {t('Run in its own git worktree')} {t('(with {name}’s files as they are now, uncommitted changes included)', { name: task.alias })}
       </label>
       {error ? <div className="error-text">{error}</div> : null}
       <div className="modal-foot">

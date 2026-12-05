@@ -6,11 +6,12 @@ import { timeAgo } from '../state';
 import { diffStat } from '../../shared/content';
 import { AttentionView } from './AttentionView';
 import { DiffStat, KIND_ICON, PlanChecklist, touchedPaths } from './Content';
+import { CardMonitors } from './Monitors';
 import { Alias, Icon, labelOf, liveSubtasks, ProviderTag, StatusDot, SubtaskDots, SubtaskThread, warningText } from './bits';
 import { RetryNotice } from './Retry';
 import { t } from '../i18n';
-import { AttachmentStrip, useAttachments } from './Attachments';
-import { agentMention, dropMentions } from './Mentions';
+import { AttachmentStrip, removeFileCard, useAttachments, withFiles } from './Attachments';
+import { agentMention, fileCards } from './Mentions';
 import { useDraft } from '../drafts';
 import { menuAt, useContextMenu } from './ContextMenu';
 import { agentMenuItems, EditableAgentName, type AgentField, RemoveAgentDialog } from './AgentMenu';
@@ -48,7 +49,7 @@ export function AgentCard({
   onOpenSubtask: (taskId: string, subtaskId: string) => void;
   now: number;
   /** For the remove confirmation (whether its CLI's conversations can be continued here). */
-  snapshot: Pick<WorkspaceSnapshot, 'capabilities'>;
+  snapshot: Pick<WorkspaceSnapshot, 'capabilities' | 'monitors' | 'monitorReadings'>;
 }) {
   const directoryWarning = warningText(task.sharedCwdWarning || '');
   // The same unsent message as on the agent's page: started here, finished there, or the other way round.
@@ -68,15 +69,13 @@ export function AgentCard({
   const highRisk = items.some((i) => i.highRisk);
 
   // Images pasted or dropped on the tile's box go with the message, as on the agent's page.
-  const attach = useAttachments(async (files) => {
-    const text = await dropMentions(task.taskId, files);
-    if (text) setDraft((d) => (d && !/\s$/.test(d) ? `${d} ` : d) + text);
-  }, task.taskId, async (other) => {
+  // Other files, as cards (copied to the agent's host first when it runs on one).
+  const attach = useAttachments((files, add) => fileCards(task.taskId, task.host, files, add), task.taskId, async (other) => {
     const text = await agentMention(task.taskId, other);
     setDraft((d) => (d && !/\s$/.test(d) ? `${d} ` : d) + text);
   });
   const send = async (interrupt = false) => {
-    const text = draft.trim();
+    const text = withFiles(draft.trim(), attach.files);
     const images = attach.refs;
     if ((!text && !images.length) || sending || attach.busy) return;
     setError('');
@@ -162,6 +161,7 @@ export function AgentCard({
         </section>
 
         {task.plan ? <PlanChecklist plan={task.plan} compact /> : null}
+        <CardMonitors task={task} snapshot={snapshot} onOpen={onOpen} />
 
         {activity.length ? (
           <section>
@@ -206,8 +206,8 @@ export function AgentCard({
         ) : null}
       </div>
 
-      <footer className={`tile-composer${attach.dragging ? ' dropping' : ''}${attach.items.length || attach.busy ? ' has-images' : ''}`} {...attach.dropProps}>
-        <AttachmentStrip items={attach.items} busy={attach.busy} onRemove={attach.remove} />
+      <footer className={`tile-composer${attach.dragging ? ' dropping' : ''}${attach.items.length || attach.files.length || attach.busy ? ' has-images' : ''}`} {...attach.dropProps}>
+        <AttachmentStrip items={attach.items} files={attach.files} busy={attach.busy} onRemove={attach.remove} onRemoveFile={(path) => removeFileCard(task.taskId, attach.removeFile(path))} />
         <textarea
           ref={input}
           className="composer-input"
@@ -225,7 +225,7 @@ export function AgentCard({
             if (e.key === 'Escape') e.currentTarget.blur();
           }}
         />
-        <button className="send-btn" aria-label={t('Send to {alias}', { alias: task.alias })} disabled={(!draft.trim() && !attach.items.length) || sending || attach.busy} onClick={() => void send()}>
+        <button className="send-btn" aria-label={t('Send to {alias}', { alias: task.alias })} disabled={(!draft.trim() && !attach.items.length && !attach.files.length) || sending || attach.busy} onClick={() => void send()}>
           <Icon name="send" />
         </button>
       </footer>
@@ -248,7 +248,7 @@ function stepText(a: TranscriptItem): string {
   if (a.role === 'plan') return `${t('Proposed a plan')}: ${first}`;
   if (a.role === 'user') {
     const images = a.images?.length ? (a.images.length === 1 ? t('[image]') : t('[{n} images]', { n: a.images.length })) : '';
-    return `${a.via === 'main' ? t('Main agent') : a.via === 'agent' ? t('Another agent') : t('You')}${a.via === 'voice' ? ` (${t('voice')})` : ''}: ${[images, first].filter(Boolean).join(' ')}`;
+    return `${a.via === 'main' ? t('Coordinator') : a.via === 'agent' ? t('Another agent') : t('You')}${a.via === 'voice' ? ` (${t('voice')})` : ''}: ${[images, first].filter(Boolean).join(' ')}`;
   }
   return first;
 }

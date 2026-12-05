@@ -1,20 +1,23 @@
 import { CodexUsage, codexLimits } from './usage';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
-import type { CodexRemoteControl, ForkPoint, ModelOption, AttentionQuestion, NativeSessionInfo, PermissionMode, ProviderCapabilities, TransientKind, ReasoningEffort } from '../../shared/types';
+import type { CodexRemoteControl, ForkPoint, ModelOption, AttentionQuestion, NativeSessionInfo, PermissionMode, ProviderCapabilities, SlashCommand, TransientKind } from '../../shared/types';
+import { slashCommandName, slashCommands } from '../../shared/types';
 import { transientKind } from '../retry';
 import { childEnv, findExecutable, needsShell, run } from '../util/exec';
-import { shq, sshError, sshRun, sshRunner } from '../util/ssh';
-import { detachedSpawn, leaveRun, type RunHandle } from '../util/detached';
+import { sshError, sshRun, sshSpawn } from '../util/ssh';
+import { leaveRun, type RunHandle, runOf } from '../util/detached';
 import { z } from 'zod';
 import { privateFolders } from '../private-folders';
-import { codexFileDiffs, codexItem, codexPlan } from './codex-content';
+import { CODEX_BUILTIN_COMMANDS, codexFileDiffs, codexItem, codexPlan, parseCodexReviewTarget } from './codex-content';
 import { CodexSubtasks } from './subtasks';
 import { findSessionFile, removePaths } from './session-file';
+import { wsPipe } from '../util/ws-pipe';
 import type { ApprovalResponse, Delivery, ForkSessionOpts, ImageInput, ProviderAdapter, ProviderEvent, ProviderSession, StartArgs } from './types';
 import { cleanUserText } from './user-text';
 
@@ -41,6 +44,8 @@ class AppServer {
   onExit: (reason: string) => void = () => {};
   /** Lets go of a CLI running on a host without stopping it (detached runs only). */
   leave: () => RunHandle | undefined;
+  /** Its run on a host (detached), while connected. */
+  run: () => RunHandle | undefined;
 
   private stderrTail = '';
 
@@ -53,6 +58,7 @@ class AppServer {
       if (run) this.closed = true;
       return run;
     };
+    this.run = () => (this.closed ? undefined : runOf(proc));
     const lines = createInterface({ input: proc.stdout });
     lines.on('line', (line) => {
       if (!line.trim()) return;
@@ -76,8 +82,11 @@ class AppServer {
   }
 
   static spawn(cwd: string, host?: string): AppServer {
-    // Detached from the connection: the app-server (and the turn it runs) outlives the laptop sleeping.
-    if (host) return new AppServer(detachedSpawn(sshRunner(host), `cd ${cwd === '~' ? '' : shq(cwd)} 2>/dev/null; exec codex app-server`, { onLink: (s) => console.warn(`[ssh] ${host}: connection ${s}`) }), host);
+    // On a host: Codex's own app-server daemon there (started if it is not running), reached through
+    // `codex app-server proxy`. Its threads go on whatever happens to the connection (the laptop sleeping, the app
+    // closed); connecting again and resuming a thread brings its live events back, and asks again what waits on an
+    // answer. (`cwd` is each thread's own, given when it starts.)
+    if (host) return new AppServer(wsPipe(sshSpawn(host, 'codex app-server daemon start >/dev/null 2>&1; exec codex app-server proxy')), host);
     const exe = findExecutable('codex');
     if (!exe) throw new Error('Codex CLI not found on PATH.');
     const proc = spawn(needsShell(exe) ? `"${exe}"` : exe, ['app-server'], { cwd, env: childEnv(), stdio: 'pipe', detached: process.platform !== 'win32', shell: needsShell(exe) });
@@ -203,7 +212,7 @@ class AppServer {
 function itemEvents(value: unknown, history: boolean, completed: boolean, cwd: string): ProviderEvent[] {
   const v = codexItem(value, { history, completed, cwd });
   if (!v) return [];
-  return [{ type: 'transcriptItem', itemId: v.id, role: v.role, text: v.text, toolStatus: v.status, tool: v.tool, history, ...(v.images ? { images: v.images } : {}) }];
+  return [{ type: 'transcriptItem', itemId: v.id, role: v.role, text: v.text, toolStatus: v.status, tool: v.tool, history, ...(v.images ? { images: v.images } : {}), ...(v.commandOutput ? { commandOutput: v.commandOutput } : {}) }];
 }
 
 /** Remote Control needs a ChatGPT login (Codex refuses API keys: "remote control requires ChatGPT authentication"). */
@@ -276,7 +285,7 @@ function isSubAgentThread(thread: Rec): boolean {
 }
 
 /** auto: Codex's auto_review approves or denies escalations; otherwise they come to the user. */
-function codexPolicy(mode: PermissionMode): { approvalPolicy: string; approvalsReviewer: string } {
+export function codexPolicy(mode: PermissionMode): { approvalPolicy: string; approvalsReviewer: string } {
   if (mode === 'ask') return { approvalPolicy: 'untrusted', approvalsReviewer: 'user' };
   return { approvalPolicy: 'on-request', approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user' };
 }
@@ -344,7 +353,7 @@ const MAIN_AGENT_CONFIG = {
  * permissions profile on top of `:workspace` that also keeps the private folders unreadable
  * (an explicit `sandbox` would override the profile).
  */
-function workspaceSandbox(cwd: string, host?: string, extra: string[] = []): Record<string, unknown> {
+export function workspaceSandbox(cwd: string, host?: string, extra: string[] = []): Record<string, unknown> {
   const deny = host ? [] : privateFolders(cwd);
   // Folders it also works in (a research's scratch space) are writable too.
   const roots = extra.length ? { sandbox_workspace_write: { writable_roots: extra } } : {};
@@ -497,14 +506,31 @@ export class CodexAdapter implements ProviderAdapter {
         .map(rec)
         .filter((m) => !m.hidden && str(m.id))
         .map((m) => {
-          const levels = Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts.map((e) => str(rec(e).reasoningEffort) || str(e)) : [];
+          const rawEfforts = Array.isArray(m.supportedReasoningEfforts) ? (m.supportedReasoningEfforts as unknown[]) : [];
+          const efforts: string[] = [];
+          const effortLabels: Record<string, string> = {};
+          for (const e of rawEfforts) {
+            const obj = rec(e);
+            const id = str(obj.reasoningEffort) || str(e);
+            if (!id) continue;
+            efforts.push(id);
+            const name = str(obj.displayName) || str(obj.label);
+            if (name && name !== id) effortLabels[id] = name;
+          }
+          const defaultEffort = str(m.defaultReasoningEffort) || undefined;
           return {
             id: str(m.id),
             resolves: str(m.model) || undefined,
             label: str(m.displayName) || str(m.id),
             description: str(m.description) || undefined,
             isDefault: m.isDefault === true,
-            reasoningEfforts: [...new Set(levels.filter((level) => level && level.length <= 80))],
+            ...(efforts.length
+              ? {
+                  efforts,
+                  ...(Object.keys(effortLabels).length ? { effortLabels } : {}),
+                  ...(defaultEffort ? { defaultEffort } : {}),
+                }
+              : {}),
           };
         });
     } finally {
@@ -624,8 +650,8 @@ class CodexSession implements ProviderSession {
   private interruptRequested = false;
   private modeChanged = false;
   private modelChanged = false;
+  private effortChanged = false;
   private activeModel?: string;
-  private defaultEfforts = new Map<string | undefined, ReasoningEffort | undefined>();
   private idleWaiters: Array<() => void> = [];
   private lastAgentText = '';
   /** Our string request id -> the server's original JSON-RPC id and request kind. */
@@ -638,6 +664,8 @@ class CodexSession implements ProviderSession {
   private usage = new CodexUsage();
   /** A turn was started in this session (token updates before one, as on resume, are history). */
   private turned = false;
+  /** Available Codex skills discovered via `skills/list` (name → SKILL.md path). */
+  private skillPaths = new Map<string, string>();
 
   constructor(
     private args: StartArgs,
@@ -672,8 +700,15 @@ class CodexSession implements ProviderSession {
         : {
             ...codexPolicy(this.args.permissionMode ?? 'auto'),
             ...(this.args.noEdits ? { sandbox: 'read-only' } : workspaceSandbox(this.args.cwd, this.args.host, this.args.additionalDirectories)),
-            // Research and peer tools are answered through item/tool/call.
-            ...(this.args.extraTools?.length || this.args.peerTools?.length ? { dynamicTools: [...(this.args.extraTools ?? []), ...(this.args.peerTools ?? [])].map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) } : {}),
+            // A worker in a project with a research: those tools too (answered via item/tool/call); on a host, an MCP
+            // server there (the research runtime's bridge), as Codex runs any.
+            ...(this.args.researchMcp
+              ? // Its tools are the app's own: run without asking (Codex otherwise asks before each MCP tool call).
+                { config: { mcp_servers: { research: { command: this.args.researchMcp.command, args: this.args.researchMcp.args, env: this.args.researchMcp.env, default_tools_approval_mode: 'approve' } } } }
+              : this.args.extraTools?.length
+                ? { dynamicTools: this.args.extraTools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) }
+                : {}),
+            ...(this.args.peerTools?.length ? { dynamicTools: [...(this.args.researchMcp ? [] : this.args.extraTools ?? []), ...(this.args.peerTools ?? [])].map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) } : {}),
           };
       const instructions = this.args.developerInstructions
         ? { developerInstructions: this.args.developerInstructions }
@@ -699,6 +734,14 @@ class CodexSession implements ProviderSession {
         for (const item of Array.isArray(rec(turn).items) ? (rec(turn).items as unknown[]) : [])
           for (const e of itemEvents(item, true, true, this.args.cwd)) this.emit(e);
       this.emit({ type: 'sessionStarted', nativeSessionId: this.threadId, resumed });
+      // A thread still at work (on a host's daemon, while nobody was connected): its turn goes on here.
+      const last = (Array.isArray(thread.turns) ? thread.turns : []).map(rec).at(-1);
+      if (resumed && last && str(last.status) === 'inProgress') {
+        this.working = true;
+        this.turned = true;
+        this.turnId = str(last.id) || undefined;
+        this.emit({ type: 'turnStarted' });
+      }
     } catch (error) {
       server.kill();
       if (this.server === server) this.server = undefined;
@@ -709,6 +752,8 @@ class CodexSession implements ProviderSession {
       .rpc('account/rateLimits/read', {})
       .then((r) => this.emitLimits(rec(r).rateLimits))
       .catch(() => undefined);
+    // Expose Codex's native RPC commands (/compact, /review) + skills discovered via skills/list.
+    if (!this.args.tools?.length) void this.refreshCommands();
   }
 
   private emitLimits(snapshot: unknown): void {
@@ -716,19 +761,96 @@ class CodexSession implements ProviderSession {
     if (limits) this.emit({ type: 'limits', ...limits });
   }
 
-  async send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[] }): Promise<Delivery> {
-    if (!this.server || this.server.closed || !this.threadId) throw new Error('Codex session is not connected.');
-    const input = await codexInput(text, opts?.images ?? [], !!this.args.host);
-    if (this.working && this.turnId && !opts?.interrupt) {
-      // turn/steer adds the message to the running turn; Codex reads it right away.
-      try {
-        await this.server.rpc('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input });
-        return 'steer';
-      } catch (error) {
-        // The turn ended or cannot be steered (e.g. a review turn): start a new one instead.
-        if (process.env.AMW_DEBUG_CODEX) console.error('[codex] steer failed', (error as Error).message);
-        if (this.working) await this.waitForIdle(() => this.interrupt());
+  private pendingSteers = new Map<string, { timer: NodeJS.Timeout; flush: () => Promise<void> }>();
+
+  /** Publishes built-in RPC commands plus installed Codex & workspace skills via `skills/list`. */
+  private async refreshCommands(): Promise<void> {
+    const server = this.server;
+    if (!server || server.closed) return;
+    const discovered: SlashCommand[] = [];
+    const nextPaths = new Map<string, string>();
+    try {
+      const params: Rec = { cwds: [this.args.cwd] };
+      if (this.args.skills) params.perCwdExtraUserRoots = [{ cwd: this.args.cwd, extraUserRoots: [this.args.skills.root] }];
+      const res = rec(await server.rpc('skills/list', params, 10_000));
+      const groups = Array.isArray(res.data) ? res.data : Array.isArray(res.skills) ? [{ skills: res.skills }] : [];
+      for (const g of groups) {
+        const list = Array.isArray(rec(g).skills) ? (rec(g).skills as unknown[]) : [g];
+        for (const raw of list) {
+          const s = rec(raw);
+          if (s.enabled === false) continue;
+          const name = str(s.name).trim().replace(/^\//, '');
+          const path = str(s.path).trim();
+          if (!name || !path) continue;
+          nextPaths.set(name, path);
+          discovered.push({
+            name,
+            description: str(s.shortDescription).trim() || str(s.description).trim() || undefined,
+            kind: 'skill',
+          });
+        }
       }
+    } catch {
+      // Older Codex CLIs without skills/list still support /compact and /review.
+    }
+    this.skillPaths = nextPaths;
+    const all = slashCommands([...CODEX_BUILTIN_COMMANDS, ...discovered]);
+    if (all.length) this.emit({ type: 'commands', commands: all });
+  }
+
+  async send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[]; steerId?: string }): Promise<Delivery> {
+    if (!this.server || this.server.closed || !this.threadId) throw new Error('Codex session is not connected.');
+    const cmd = !opts?.images?.length ? slashCommandName(text) : undefined;
+    if (cmd === 'compact') {
+      if (this.working) await this.waitForIdle(opts?.interrupt ? () => this.interrupt() : undefined);
+      await this.startCompact();
+      return 'turn';
+    }
+    if (cmd === 'review') {
+      if (this.working) await this.waitForIdle(opts?.interrupt ? () => this.interrupt() : undefined);
+      const args = text.trim().slice('/review'.length).trim();
+      await this.startReview(args);
+      return 'turn';
+    }
+    let input: unknown[];
+    if (cmd && this.skillPaths.has(cmd)) {
+      const rest = text.trim().slice(cmd.length + 1).trim();
+      const base = await codexInput(`$${cmd}${rest ? ` ${rest}` : ''}`, opts?.images ?? [], !!this.args.host);
+      input = [{ type: 'skill', name: cmd, path: this.skillPaths.get(cmd)! }, ...base];
+    } else {
+      input = await codexInput(text, opts?.images ?? [], !!this.args.host);
+    }
+    if (this.working && this.turnId && !opts?.interrupt) {
+      const graceMs = Math.max(0, Number(process.env.AMW_STEER_GRACE_MS ?? 3500));
+      const steerId = opts?.steerId ?? randomUUID();
+      const deliver = async () => {
+        if (!this.server || this.server.closed || !this.threadId) return;
+        this.emit({ type: 'steerConsumed', steerId });
+        if (this.working && this.turnId) {
+          // turn/steer adds the message to the running turn; Codex reads it right away.
+          try {
+            await this.server.rpc('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input });
+            return;
+          } catch (error) {
+            // The turn ended or cannot be steered (e.g. a review turn): start a new one instead.
+            if (process.env.AMW_DEBUG_CODEX) console.error('[codex] steer failed', (error as Error).message);
+            if (this.working) await this.waitForIdle(() => this.interrupt());
+          }
+        }
+        await this.startTurn(input);
+      };
+      if (graceMs > 0) {
+        const timer = setTimeout(() => {
+          this.pendingSteers.delete(steerId);
+          void deliver().catch((e: Error) => {
+            if (process.env.AMW_DEBUG_CODEX) console.error('[codex] delayed steer failed', e.message);
+          });
+        }, graceMs);
+        this.pendingSteers.set(steerId, { timer, flush: deliver });
+        return 'steer';
+      }
+      await deliver();
+      return 'steer';
     } else if (this.working) {
       await this.waitForIdle(() => this.interrupt());
       await this.startTurn(input);
@@ -736,6 +858,75 @@ class CodexSession implements ProviderSession {
     }
     await this.startTurn(input);
     return 'turn';
+  }
+
+  async cancelSteer(steerId: string): Promise<boolean> {
+    const entry = this.pendingSteers.get(steerId);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    this.pendingSteers.delete(steerId);
+    return true;
+  }
+
+  async flushSteer(steerId: string): Promise<boolean> {
+    const entry = this.pendingSteers.get(steerId);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    this.pendingSteers.delete(steerId);
+    await entry.flush();
+    return true;
+  }
+
+  async steer(text: string): Promise<boolean> {
+    if (!this.server || this.server.closed || !this.threadId || !this.working || !this.turnId) return false;
+    try {
+      const input = await codexInput(text, [], !!this.args.host);
+      await this.server.rpc('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async startCompact(): Promise<void> {
+    if (!this.server || !this.threadId) throw new Error('Codex session is not connected.');
+    this.working = true;
+    this.turned = true;
+    this.turnId = undefined;
+    this.interruptRequested = false;
+    this.lastAgentText = '';
+    this.emit({ type: 'turnStarted' });
+    this.emit({ type: 'progress', text: 'Compacting context…' });
+    try {
+      await this.server.rpc('thread/compact/start', { threadId: this.threadId });
+    } catch (error) {
+      this.working = false;
+      throw error;
+    }
+  }
+
+  private async startReview(args: string): Promise<void> {
+    if (!this.server || !this.threadId) throw new Error('Codex session is not connected.');
+    this.working = true;
+    this.turned = true;
+    this.turnId = undefined;
+    this.interruptRequested = false;
+    this.lastAgentText = '';
+    this.emit({ type: 'turnStarted' });
+    this.emit({ type: 'progress', text: 'Starting code review…' });
+    try {
+      const result = rec(
+        await this.server.rpc('review/start', {
+          threadId: this.threadId,
+          delivery: 'inline',
+          target: parseCodexReviewTarget(args),
+        }),
+      );
+      this.turnId = str(rec(result.turn).id) || this.turnId;
+    } catch (error) {
+      this.working = false;
+      throw error;
+    }
   }
 
   /** Resolves once the current turn has completed (after `stop`, if given). */
@@ -755,7 +946,7 @@ class CodexSession implements ProviderSession {
     this.emit({ type: 'turnStarted' });
     const model = this.modelChanged ? this.args.model : undefined;
     try {
-      const effort = this.args.reasoningEffort === null ? await this.defaultEffort(this.server, model ?? this.activeModel) : this.args.reasoningEffort;
+      const effort = this.args.effort ?? this.args.reasoningEffort;
       const result = rec(
         await this.server.rpc('turn/start', {
           threadId: this.threadId,
@@ -764,7 +955,8 @@ class CodexSession implements ProviderSession {
           ...(this.modeChanged && !this.args.tools?.length ? codexPolicy(this.args.permissionMode ?? 'auto') : {}),
           // A model switch, likewise from this turn on.
           ...(model ? { model } : {}),
-          ...(effort !== undefined ? { effort } : {}),
+          // Reasoning effort override (applied on every turn while set; null clears back to default).
+          ...(effort || this.effortChanged ? { effort: effort || null } : {}),
         }),
       );
       this.turnId = str(rec(result.turn).id) || this.turnId;
@@ -774,25 +966,12 @@ class CodexSession implements ProviderSession {
         if (this.args.model === model) this.modelChanged = false;
         this.emit({ type: 'model', model });
       }
+
+      this.effortChanged = false;
     } catch (error) {
       this.working = false;
       throw error;
     }
-  }
-
-  private async defaultEffort(server: AppServer, id: string | undefined): Promise<ReasoningEffort | undefined> {
-    // An omitted turn override keeps the current effort. Look up the selected model's default for a reset.
-    if (!this.defaultEfforts.has(id)) {
-      const listed = rec(await server.rpc('model/list', {})).data;
-      const models = Array.isArray(listed) ? listed.map(rec) : [];
-      const model = id ? models.find((m) => m.id === id || m.model === id) : models.find((m) => m.isDefault);
-      this.defaultEfforts.set(id, str(model?.defaultReasoningEffort) || undefined);
-    }
-    return this.defaultEfforts.get(id);
-  }
-
-  async setReasoningEffort(effort: ReasoningEffort | null): Promise<void> {
-    this.args.reasoningEffort = effort;
   }
 
   async setPermissionMode(mode: PermissionMode): Promise<void> {
@@ -809,6 +988,13 @@ class CodexSession implements ProviderSession {
     }
     this.args.model = id;
     this.modelChanged = !!id;
+  }
+
+  /** From the next turn on; unset resets to the model's default reasoning effort. */
+  async setEffort(effort: string | undefined): Promise<void> {
+    this.args.effort = effort;
+    this.args.reasoningEffort = undefined;
+    this.effortChanged = true;
   }
 
   async respond(requestId: string, response: ApprovalResponse): Promise<void> {
@@ -842,6 +1028,7 @@ class CodexSession implements ProviderSession {
   async reloadSkills(): Promise<void> {
     if (!this.server || !this.args.skills) return;
     await this.server.rpc('skills/extraRoots/set', { extraRoots: [this.args.skills.root] }).catch((e: Error) => console.warn('[codex] skills', e.message));
+    if (this.threadId && !this.args.tools?.length) void this.refreshCommands();
   }
 
   async shell(command: string, timeoutMs = SHELL_TIMEOUT_MS): Promise<void> {
@@ -979,6 +1166,10 @@ class CodexSession implements ProviderSession {
     this.emit({ type: 'remoteControl', state: this.remote ? { ...this.remote.state } : undefined });
   }
 
+  run(): RunHandle | undefined {
+    return this.server?.run();
+  }
+
   leave(): RunHandle | undefined {
     const run = this.server?.leave();
     if (run) this.stopRemotePoll();
@@ -986,6 +1177,8 @@ class CodexSession implements ProviderSession {
   }
 
   async close(): Promise<void> {
+    for (const entry of this.pendingSteers.values()) clearTimeout(entry.timer);
+    this.pendingSteers.clear();
     this.stopRemotePoll();
     this.server?.kill();
   }
@@ -1062,6 +1255,8 @@ class CodexSession implements ProviderSession {
       return;
     }
     if (method === 'mcpServer/elicitation/request') {
+      // The research tools (their MCP server on the agent's machine) are the app's own: allowed without asking.
+      if (str(p.serverName) === 'research') return void this.server?.reply(rpcId, { action: 'accept', content: {}, _meta: null });
       const approval = elicitationApproval(p);
       if (approval) {
         // A yes/no question from an MCP server: most often whether a tool may run (Codex's browser and
@@ -1155,6 +1350,7 @@ class CodexSession implements ProviderSession {
         const item = rec(p.item);
         if (item.type === 'agentMessage' && str(item.text)) this.lastAgentText = str(item.text);
         if (item.type === 'fileChange') this.fileChanges.set(str(item.id), item.changes);
+        if (method === 'item/completed' && item.type === 'contextCompaction') this.emit({ type: 'compacted' });
         for (const e of this.subtasks.item(item)) this.emit(e);
         for (const e of itemEvents(item, false, method === 'item/completed', this.args.cwd)) {
           this.emit(e);

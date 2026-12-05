@@ -189,9 +189,9 @@ describe('sidebar order', () => {
     expect(order()).toEqual([A.alias, B.alias, C.alias]);
     expect(teamOrder()).toEqual(['shop', 'legal']);
 
-    // A finishes: it joins the end of the rest; B (and its team) now leads.
+    // A finishes: it goes to the top of the rest (the latest first); B (and its team) now leads.
     await until(() => task(A.taskId).status === 'done', 5000);
-    expect(order()).toEqual([B.alias, C.alias, A.alias]);
+    expect(order()).toEqual([B.alias, A.alias, C.alias]);
     expect(teamOrder()).toEqual(['legal', 'shop']);
 
     // Restart: B was cut off mid-turn (now disconnected); every stamp is kept, so is the order.
@@ -201,7 +201,8 @@ describe('sidebar order', () => {
     const s2 = ws2.snapshot();
     expect(s2.tasks.find((t) => t.taskId === B.taskId)!.status).toBe('disconnected');
     expect(Object.fromEntries(s2.tasks.map((t) => [t.taskId, t.statusSince]))).toEqual(before);
-    expect(rank(s2.tasks, s2.attention.filter((a) => a.state === 'open')).map((t) => t.alias)).toEqual([B.alias, C.alias, A.alias]);
+    // (B, cut off, is with the rest now; it last changed group longest ago.)
+    expect(rank(s2.tasks, s2.attention.filter((a) => a.state === 'open')).map((t) => t.alias)).toEqual([A.alias, C.alias, B.alias]);
   }, 15_000);
 });
 
@@ -589,7 +590,7 @@ describe('moving a research’s agents into its folder', () => {
     expect(t.cwd).toBe(join(p.rootPath, 'trace'));
     expect(ws.snapshot().research.find((r) => r.id === rid)!.atRoot).toBeUndefined();
     expect(ws.transcript(a.taskId).some((i) => i.role === 'user' && i.text === 'go')).toBe(true);
-    expect(ws.transcript(a.taskId).at(-1)!.text).toMatch(/research's folder/);
+    expect(ws.transcript(a.taskId).at(-1)!.text).toMatch(/team's folder/);
   });
 
   it('a Claude session is copied to the new folder without the root memory it was given', async () => {
@@ -725,7 +726,7 @@ describe('a research’s agents work through the research', () => {
     // The lead and the aspect's agent: the research tools, no built-in sub-agents, .research/ read-only.
     const lead = await ws.researchMessage(p.projectId, [], 'Lay it out.');
     const aspect = await ws.researchMessage(p.projectId, [node('Data').id], 'What would you try?');
-    for (const title of ['Tuning (research lead)', 'Data (research)']) {
+    for (const title of ['Tuning (team lead)', 'Data (team)']) {
       const s0 = started.find((x) => x.title === title)!;
       expect(s0.tools).toEqual(expect.arrayContaining(['research_overview', 'research_try', 'research_record', 'research_tell']));
       expect(s0.disallowed).toEqual(['Agent', 'Task']);
@@ -733,7 +734,7 @@ describe('a research’s agents work through the research', () => {
       expect(s0.denyEdit).toEqual(['**/.research/**', '~/.claude/projects/**/memory/**', '~/.claude/**/CLAUDE.md', '~/.codex/**', '~/.gemini/**', '~/.config/opencode/**']);
     }
     // How it works here: with its instructions (every connect), not in its first message.
-    expect(started.filter((x) => x.title === 'Data (research)').at(-1)!.instructions).toMatch(/research_try[\s\S]*no built-in sub-agent tool[\s\S]*research_tell/);
+    expect(started.filter((x) => x.title === 'Data (team)').at(-1)!.instructions).toMatch(/research_try[\s\S]*no built-in sub-agent tool[\s\S]*research_tell/);
     await idle(lead.taskId);
     await idle(aspect.taskId);
 
@@ -1098,7 +1099,7 @@ describe('scoped memory', () => {
     await until(() => replies().length === 1 && idle());
     ws.addMemory({ scope: 'project', scopeId: p.projectId, body: 'Always run integration tests', approvedForReuse: true, source: 'test' });
 
-    expect((await ws.send(t.taskId, '/compact keep the API notes', 'text')).ok).toBe(true);
+    expect((await ws.send(t.taskId, '/review focus on auth', 'text')).ok).toBe(true);
     await until(() => replies().length === 2 && idle());
     expect(replies()[1]).not.toMatch(/Memory update received/);
     expect(ws.transcript(t.taskId).some((i) => i.role === 'system' && /Memory sent/.test(i.text))).toBe(false);
@@ -1106,6 +1107,49 @@ describe('scoped memory', () => {
     expect((await ws.send(t.taskId, 'now continue', 'text')).ok).toBe(true);
     await until(() => replies().length === 3 && idle());
     expect(replies()[2]).toMatch(/Memory update received: .*Always run integration tests/);
+  });
+
+  it('a message starting with "/" that names no command (e.g. a file path) is an ordinary message', async () => {
+    const ws = open();
+    const p = await ws.addProject(repo(), 'shop');
+    const t = await ws.createTask({ projectId: p.projectId, provider: 'mock', title: 'api', isolate: false, instruction: 'go' });
+    const replies = () => ws.transcript(t.taskId).filter((i) => i.role === 'assistant').map((i) => i.text);
+    const idle = () => ws.snapshot().tasks.find((x) => x.taskId === t.taskId)!.status !== 'running';
+    await until(() => replies().length === 1 && idle());
+    // The commands the CLI reported are kept once for its project, not on each agent.
+    expect(ws.snapshot().commands?.[`mock#${p.projectId}`]?.map((c) => c.name)).toEqual(['compact', 'review', 'usage', 'deploy-check']);
+    expect('commands' in ws.snapshot().tasks.find((x) => x.taskId === t.taskId)!).toBe(false);
+    ws.addMemory({ scope: 'project', scopeId: p.projectId, body: 'Always run integration tests', approvedForReuse: true, source: 'test' });
+
+    expect((await ws.send(t.taskId, '/tmp/logs/app.log is full, clean it', 'text')).ok).toBe(true);
+    await until(() => replies().length === 2 && idle());
+    expect(replies()[1]).toMatch(/Memory update received: .*Always run integration tests/);
+  });
+
+  it('control commands (/compact, /usage) emit structured feedback quietly without overwriting title or creating noisy completions', async () => {
+    const ws = open();
+    const p = await ws.addProject(repo(), 'shop');
+    const t = await ws.createTask({ projectId: p.projectId, provider: 'mock', title: 'api', isolate: false, instruction: 'go' });
+    const task = () => ws.snapshot().tasks.find((x) => x.taskId === t.taskId)!;
+    const replies = () => ws.transcript(t.taskId).filter((i) => i.role === 'assistant');
+    await until(() => replies().length === 1 && task().status !== 'running');
+    const completionsBefore = ws.snapshot().attention.filter((a) => a.taskId === t.taskId && a.kind === 'completion' && a.state === 'open').length;
+
+    expect((await ws.send(t.taskId, '/compact', 'text')).ok).toBe(true);
+    await until(() => ws.transcript(t.taskId).some((i) => i.commandOutput?.command === '/compact') && task().status !== 'running');
+    expect(task().status).toBe('idle');
+    expect(task().summary ?? '').not.toMatch(/compact/i);
+    expect(task().title).toBe('api');
+    const compactItem = ws.transcript(t.taskId).find((i) => i.commandOutput?.command === '/compact');
+    expect(compactItem?.commandOutput).toEqual({ command: '/compact', kind: 'status', preTokens: 48200, postTokens: 11400 });
+
+    expect((await ws.send(t.taskId, '/usage', 'text')).ok).toBe(true);
+    await until(() => ws.transcript(t.taskId).some((i) => i.commandOutput?.command === '/usage') && task().status !== 'running');
+    const usageItem = ws.transcript(t.taskId).find((i) => i.commandOutput?.command === '/usage');
+    expect(usageItem?.commandOutput).toEqual({ command: '/usage', kind: 'output' });
+    expect(usageItem?.text).toMatch(/Estimated cost/);
+    const completionsAfter = ws.snapshot().attention.filter((a) => a.taskId === t.taskId && a.kind === 'completion' && a.state === 'open').length;
+    expect(completionsAfter).toBe(0);
   });
 
   it('voice "remember … for this project" saves to the focused project scope', async () => {

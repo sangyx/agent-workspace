@@ -1,8 +1,11 @@
+import type { FileDiff } from '../shared/content';
+import type { GitChange } from '../shared/types';
 import type { MapGrouping } from '../shared/session-map';
 import type { ResearchDoc, ResearchNotes } from '../shared/research';
 import type { FileMatch } from '../shared/file-match';
-import type { IpcChannel, IpcInput } from '../shared/ipc';
+import type { AppActionEvent, IpcChannel, IpcInput } from '../shared/ipc';
 import type { FoundSkill, LibrarySkill } from '../shared/skills';
+import type { ThemePayload } from '../shared/themes';
 import type {
   ModelOption,
   AttentionItem,
@@ -15,6 +18,7 @@ import type {
   MemoryRecord,
   MemorySyncStatus,
   NativeSessionInfo,
+  PinnedContext,
   Project,
   RemoteHostStatus,
   RouteDecision,
@@ -27,6 +31,8 @@ interface Bridge {
   pathForFile(file: File): string;
   onWorkspace(cb: (s: WorkspaceSnapshot) => void): () => void;
   onTranscript(cb: (update: { items: TranscriptItem[]; resets: string[] }) => void): () => void;
+  onTheme?(cb: (payload: ThemePayload) => void): () => void;
+  onAppAction?(cb: (action: AppActionEvent) => void): () => void;
 }
 
 declare global {
@@ -46,6 +52,7 @@ export interface Outputs {
   'project:add': Project;
   'project:rename': Project;
   'project:display': Project;
+  'project:archive': Project;
   'ssh:hosts': Array<{ host: string; hostName?: string; user?: string }>;
   'ssh:setEnabled': void;
   'ssh:check': RemoteHostStatus;
@@ -78,8 +85,11 @@ export interface Outputs {
   'research:addTasks': void;
   'attachment:save': ImageRef;
   'task:interrupt': void;
+  'task:cancelSteer': { cancelled: boolean; text?: string };
+  'task:flushSteer': boolean;
   'task:models': ModelOption[];
   'task:setModel': void;
+  'task:setEffort': void;
   'task:shell': { ok: boolean; error?: string };
   'memory:linkPreview': { incoming: MemoryCandidate[]; files: Array<{ path: string; kind: string; exists: boolean; before: string; after: string | null }>; blocked: string[] };
   'memory:link': { added: number; written: string[]; notices: string[]; errors: string[] };
@@ -109,6 +119,7 @@ export interface Outputs {
   'task:remove': string;
   'task:deleteConversation': string;
   'task:archive': void;
+  'diag:stall': void;
   'task:removeInfo': { canDelete: boolean; changes: number; commits: number };
   'sessions:discover': NativeSessionInfo[];
   'sessions:discoverAll': NativeSessionInfo[];
@@ -116,8 +127,13 @@ export interface Outputs {
   'btw:list': BtwEntry[];
   'btw:ask': BtwEntry;
   'btw:clear': void;
+  'pin:add': PinnedContext;
+  'pin:update': PinnedContext;
+  'pin:remove': void;
   'files:search': FileMatch[];
   'files:dropped': FileMatch[];
+  'files:upload': string;
+  'files:removeUpload': void;
   'files:agent': FileMatch & { name: string };
   'fs:listDirs': { dir: string; names: string[] };
   'sessions:discoverHost': NativeSessionInfo[];
@@ -147,6 +163,20 @@ export interface Outputs {
   'memory:import': number;
   'memory:syncNow': MemorySyncStatus | undefined;
   'settings:update': void;
+  'theme:get': ThemePayload;
+  'theme:set': ThemePayload;
+  'theme:setShell': ThemePayload;
+  'theme:import': ThemePayload;
+  'theme:selectCustom': ThemePayload;
+  'theme:trustPack': ThemePayload;
+  'theme:createStarter': ThemePayload;
+  'theme:createStarterPack': ThemePayload;
+  'theme:vibeStart': { task: Task; theme: ThemePayload };
+  'theme:setCustomEnabled': ThemePayload;
+  'theme:removeCustom': ThemePayload;
+  'theme:openFile': void;
+  'theme:openDir': void;
+  'theme:reset': ThemePayload;
   'capabilities:refresh': void;
   'provider:login': { url?: string; code?: string };
   'provider:loginCancel': void;
@@ -158,6 +188,16 @@ export interface Outputs {
   'task:remoteControl': string | undefined;
   'task:remoteControlRevoke': void;
   'file:stat': { mtimeMs: number; size: number } | null;
+  'git:changes': { top: string; files: GitChange[] } | { noRepo: true };
+  'monitor:create': import('../shared/monitors').Monitor;
+  'monitor:update': import('../shared/monitors').Monitor;
+  'monitor:delete': void;
+  'monitor:ask': { to: string; queued: boolean };
+  'monitor:reorder': void;
+  'monitor:run': import('../shared/monitors').MonitorReading;
+  'monitor:try': { ok: boolean; view?: import('../shared/monitors').MonitorView; error?: string };
+  'git:diff': FileDiff | null;
+  'files:list': { dir: string; entries: Array<{ name: string; dir: boolean; ignored?: boolean }> };
   'models:list': string[];
   'openai:setKey': { ok: boolean; error?: string; overriddenByEnv?: boolean };
   'openai:clearKey': void;

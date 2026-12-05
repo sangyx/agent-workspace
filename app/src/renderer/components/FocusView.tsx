@@ -6,10 +6,11 @@ import {presentTranscriptItem} from '../../shared/presentation';
 import {ContextNotes} from '../../renderer/ContextNotes';
 import { useCallback, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { TranscriptFold } from './TranscriptFold';
+import { Select } from './Select';
 import { createPortal } from 'react-dom';
 import { SideSlot } from '../side-slot';
-import { accountKey } from '../../shared/types';
-import type { AttentionItem, MemoryRecord, PermissionMode, Task, TranscriptItem, WorkspaceSnapshot, BtwEntry, ImageRef } from '../../shared/types';
+import { accountKey, commandsFor } from '../../shared/types';
+import type { AttentionItem, MemoryRecord, PermissionMode, SlashCommand, Task, TranscriptItem, WorkspaceSnapshot, BtwEntry, ImageRef } from '../../shared/types';
 import { PERMISSION_MODES } from './Settings';
 import { call, errorText } from '../api';
 import { AttentionView } from './AttentionView';
@@ -19,7 +20,11 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { AgentName, Alias, attentionHeadline, displayName, Icon, isMainAgent, Kbd, PROVIDER_LABEL, ProviderTag, StatusDot, systemText, warningText } from './bits';
 import { Markdown } from './Markdown';
 import { ModelPicker } from './ModelPicker';
+import { useStatusBarSlot } from '../theme-host';
+import { useActiveSkin, type SkinFocusSlotProps } from '../skins';
 import { AgentMemoryPanel, MemoryChip, RememberButton, RememberDialog } from './SessionMemory';
+import { estimateTokens, PinChip, PinDialog, PinnedContextPanel } from './PinnedContext';
+import { extractTranscriptSelection, formatTranscriptItemsForPin } from '../pin-selection';
 import { menuAt, useContextMenu } from './ContextMenu';
 import { agentMenuItems, canFork, EditableAgentName, RemoveAgentDialog, type AgentField } from './AgentMenu';
 import { RetryNotice } from './Retry';
@@ -34,17 +39,21 @@ import { MainLanes, MainLanesMini } from './MainLanes';
 import { mainLanes } from '../../shared/main-lanes';
 import { chapters } from '../../shared/chapters';
 import { sessionMap, type MapGrouping } from '../../shared/session-map';
-import { turnChanges } from '../turn-changes';
+import { sessionChanges, turnChanges } from '../turn-changes';
+import { ChangesPanel, type FilesFilter } from './ChangesPanel';
+import { SideTabs, type SideTabSpec, type ToolChoice } from './SideTabs';
+import { AgentMonitorStrip, MonitorsPanel } from './Monitors';
+import { QuickOpen } from './QuickOpen';
 import { resolvePosix } from '../../shared/preview';
 import { t, language } from '../i18n';
 import { OpenInApp } from './OpenInApp';
-import { AttachButton, AttachmentStrip, MessageImages, useAttachments } from './Attachments';
+import { AttachButton, AttachmentStrip, MessageImages, removeFileCard, useAttachments, withFiles } from './Attachments';
 import { findAgentIn } from '../../shared/agent-ref';
-import { agentMention, dropMentions, MentionHighlight, MentionMenu, useMentions } from './Mentions';
-import { CommandMenu, useCommandMenu } from './CommandMenu';
-import { commandsHint, composerCommands } from '../../shared/commandMenu';
-import { savedPreview, savePreview, type PreviewState } from '../preview-store';
-import { useDraft, setDraftText, setDraftImages } from '../drafts';
+import { agentMention, fileCards, MentionHighlight, MentionMenu, useMentions } from './Mentions';
+import { CommandMenu, CommandOutputView, splitUserCommand, useCommandMenu } from './CommandMenu';
+import { activeSlashCommand, composerMenu } from '../../shared/commandMenu';
+import { fileKey, readActive, readTabs, saveActive, savedPreview, savePreview, saveTabs, tabFile, tabTool, toolKey, withTab, type PreviewState, type TabKey, type ToolTab } from '../preview-store';
+import { draftText, setDraftText, setDraftImages, useDraft } from '../drafts';
 
 export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapshot: WorkspaceSnapshot; task: Task; transcript: TranscriptItem[]; now: number; onOpen?: (taskId: string) => void }) {
   const directoryWarning = warningText(task.sharedCwdWarning || '');
@@ -80,17 +89,42 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   const connected = snapshot.connectedTaskIds.includes(task.taskId);
   const session = snapshot.sessions.find((s) => s.localId === task.sessionLocalId);
   const project = snapshot.projects.find((p) => p.projectId === task.projectId);
-  // Closed by default; once opened it stays open for every agent.
-  const [showMemory, setShowMemoryState] = useState(() => localStorage.getItem('amw.showMemory') === '1');
-  const setShowMemory = (on: boolean) => {
-    localStorage.setItem('amw.showMemory', on ? '1' : '0');
-    setShowMemoryState(on);
+  // The side column: the tabs the user opened (tools and files), one shown, or closed (its tabs kept). Per agent.
+  const [tabs, setTabsState] = useState<TabKey[]>(() => readTabs(task.taskId));
+  const [active, setActiveState] = useState<TabKey | null>(() => readActive(task.taskId));
+  const setTabs = (v: TabKey[]) => {
+    saveTabs(task.taskId, v);
+    setTabsState(v);
   };
-  // The files the agent changed in its latest turn; their list shares the side column (closing a
-  // file previewed from it brings the list back). Follow: each file it changes opens as it changes.
+  const setActive = (k: TabKey | null) => {
+    saveActive(task.taskId, k);
+    setActiveState(k);
+  };
+  useEffect(() => {
+    setTabsState(readTabs(task.taskId));
+    setActiveState(readActive(task.taskId));
+  }, [task.taskId]);
+  /** A tool's tab: opened (at the end) if it is not, and shown. */
+  const openTool = (id: ToolTab) => {
+    setTabs(withTab(readTabs(task.taskId), toolKey(id)));
+    setActive(toolKey(id));
+  };
+  /** A tool's tab shown, or (`null`) the column closed. */
+  const setSideTab = (v: ToolTab | null) => (v ? openTool(v) : setActive(null));
+  const toggleTool = (id: ToolTab) => (active === toolKey(id) ? setActive(null) : openTool(id));
+  const sideTab = tabTool(active) ?? (tabFile(active) ? 'file' : null);
+  // The files the agent changed: in its latest turn, the whole conversation, or not committed yet. Their
+  // list shares the side column; closing a file opened from it brings the list back.
   const changes = useMemo(() => turnChanges(transcript), [transcript]);
+  const allChanges = useMemo(() => sessionChanges(transcript), [transcript]);
+  // The Files tab: the whole tree, or filtered to the files changed (this turn, this conversation, uncommitted).
+  const [filesFilter, setFilesFilterState] = useState<FilesFilter>(() => (localStorage.getItem('amw.filesFilter') as FilesFilter | null) ?? 'all');
+  const setFilesFilter = (f: FilesFilter) => {
+    localStorage.setItem('amw.filesFilter', f);
+    setFilesFilterState(f);
+  };
+  const [quickOpen, setQuickOpen] = useState(false);
   // Side questions ("btw"): asked from the reply box, read in the side column (which they open).
-  const [showBtw, setShowBtw] = useState(false);
   const [btw, setBtw] = useState<BtwEntry[]>([]);
   const [inject, setInject] = useState({ text: '', n: 0 });
   // Main agent: the request the user unfolded in "waiting on you"; what they write is likely about it.
@@ -115,9 +149,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     };
   }, [task.taskId]);
   const askBtw = (question: string) => {
-    setShowBtw(true);
-    setShowMap(false);
-    setPreview(null);
+    setSideTab('btw');
     if (!question) return;
     const taskId = task.taskId;
     // Shown at once, answered when the agent answers; the main conversation is not touched.
@@ -149,9 +181,6 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   }, [task.taskId, turnCount, settled, conversationOnly]);
   const forks = useMemo(() => snapshot.tasks.filter((x) => x.forkedFrom?.taskId === task.taskId), [snapshot.tasks, task.taskId]);
   const mapTasks = useMemo(() => (turnCount >= 2 ? sessionMap(transcript, forks, grouping) : []), [transcript, forks, grouping, turnCount]);
-  // The header's line: what the agent is on, the last task of its map (as drawn here, else as cached for
-  // the sidebar). Never its latest message, and nothing until a map exists.
-  const workTitle = (grouping ? mapTasks.at(-1)?.title : undefined) ?? snapshot.workTitles?.[task.taskId];
   // The main agent's map: lanes, one per agent it handed work to (instead of one trunk of tasks).
   const main = isMainAgent(task);
   // By chapter: the map draws the current one; earlier chapters fold to a line each.
@@ -174,7 +203,6 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     const parent = snapshot.tasks.find((x) => x.taskId === from.taskId);
     return { taskId: from.taskId, alias: parent?.alias ?? from.alias, name: parent?.name ?? from.alias };
   }, [task.forkedFrom, snapshot.tasks]);
-  const [showMap, setShowMap] = useState(false);
   /** The conversation pane's width (px), and the task whose turns are in view. */
   const [threadW, setThreadW] = useState(0);
   const [currentTask, setCurrentTask] = useState<string | null>(null);
@@ -228,7 +256,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   const MAP_ROOM = 250;
   // Opened in the side column by the user, it stays there (dragging the column narrower does not move it
   // beside the conversation under the pointer); closed, it comes back beside when there is room.
-  const mapBeside = !conversationOnly && hasMap && !showMap && threadW - MAP_ROOM - 32 >= 720;
+  const mapBeside = !conversationOnly && hasMap && sideTab !== 'map' && threadW - MAP_ROOM - 32 >= 720;
   // No room for it: its outline (no words) in a strip the column gives up on its right, unless even that
   // would leave too narrow a column; then nothing (nothing floats over the messages).
   const MINI_ROOM = 48;
@@ -237,8 +265,13 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   // Kept per agent: back on this agent, its file is shown again. `nonce` marks each request, so
   // asking for the file already shown jumps to the line and flashes instead of reloading it.
   const [preview, setPreviewState] = useState<ShownPreview | null>(() => restored(task.taskId));
-  const setPreview = (path: string | null, opts: { line?: number; diff?: boolean } = {}) =>
-    setPreviewState((cur) => {
+  // A file opened in the side column: its tab (added at the end, or the one it has) is shown.
+  const setPreview = (path: string | null, opts: { line?: number; diff?: boolean } = {}) => {
+    if (path) {
+      setTabs(withTab(readTabs(task.taskId), fileKey(path)));
+      setActive(fileKey(path));
+    }
+    return setPreviewState((cur) => {
       if (!path) {
         savePreview(task.taskId, null);
         return null;
@@ -246,6 +279,19 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
       savePreview(task.taskId, { path, ...(opts.line ? { line: opts.line } : {}), ...(opts.diff ? { diff: true } : {}) });
       return { path, line: opts.line, diff: opts.diff, nonce: (cur?.nonce ?? 0) + 1, again: cur?.path === path };
     });
+  };
+  // ⌘P: open any file of the agent's folder by name.
+  useEffect(() => {
+    if (isMainAgent(task)) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setQuickOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [task]);
   // The side panels go in the stage's full-height right column; the stage's width is the room the
   // conversation and the preview share, and decides the preview's width and whether it covers.
   const side = useContext(SideSlot);
@@ -286,8 +332,10 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   useEffect(() => setPreviewState(restored(task.taskId)), [task.taskId]);
   // Too narrow for both (the conversation keeps 400px, a side panel 300px): the panel covers it.
   const narrow = bodyW > 0 && bodyW < PREVIEW_MIN + CONVERSATION_MIN;
-  // Which panel the side column shows: one at a time, the preview first.
-  const sideKind: 'preview' | 'map' | 'btw' | 'memory' | null = preview ? 'preview' : showMap && hasMap && !conversationOnly ? 'map' : showBtw && btw.length ? 'btw' : showMemory ? 'memory' : null;
+  const TOOLS_AVAILABLE = (id: ToolTab) => (id === 'map' ? hasMap && !conversationOnly : id === 'btw' ? btw.length > 0 : id === 'changes' || id === 'files' ? !main : true);
+  // Which panel the side column shows: the shown tab's.
+  const sideKind: 'preview' | ToolTab | null =
+    sideTab === 'file' ? (preview ? 'preview' : null) : sideTab && TOOLS_AVAILABLE(sideTab) ? sideTab : null;
   useEffect(() => {
     setPreviewMax(false);
   }, [sideKind]);
@@ -295,7 +343,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   const covering = !!sideKind && (previewMax || narrow);
   // The room the map takes right of the conversation: all of it beside, a strip for the outline, or none
   // while the full map is open in the side column.
-  const mapRoom = mapBeside ? MAP_ROOM : miniFits && !(showMap && !preview) ? MINI_ROOM : 0;
+  const mapRoom = mapBeside ? MAP_ROOM : miniFits && sideKind !== 'map' ? MINI_ROOM : 0;
   const shownWidth = Math.min(Math.max(previewShare !== null && bodyW ? previewShare * bodyW : PREVIEW_WIDTH, PREVIEW_MIN), previewMaxWidth(bodyW));
   // The fork dialog: open, and the message it was opened from (its context menu), if any.
   const [forking, setForking] = useState<false | { fromPrompt?: string }>(false);
@@ -325,15 +373,63 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     [hasOpenExternal],
   );
 
-  // A file previewed while it has changes in the latest turn can show them (File / Changes).
-  const previewDiffs = preview ? changes.files.find((f) => f.path === preview.path || resolvePosix(task.cwd, f.path) === resolvePosix(task.cwd, preview.path))?.diffs : undefined;
-  /** The frame every side panel shares: one width, maximize (unless it already covers), close. */
-  const frame = (onClose: () => void) => ({ width: shownWidth, maximized: covering, onToggleMax: narrow ? undefined : () => setPreviewMax(!previewMax), onClose });
+  // A file previewed while it has changes can show them (File / Changes): from the latest turn or the whole
+  // conversation (the transcript), or uncommitted ones (read from the repository), as the changes panel shows.
+  const sameFile = (p: string) => preview && (p === preview.path || resolvePosix(task.cwd, p) === resolvePosix(task.cwd, preview.path));
+  const previewDiffs = !preview ? undefined : (filesFilter === 'turn' ? changes.files : allChanges).find((f) => sameFile(f.path))?.diffs;
+  const previewGit = !!preview && filesFilter === 'git';
+  // Closing a tab: the one to its left is shown (else the next); the last one closes the column.
+  const closeTab = (k: TabKey) => {
+    const list = readTabs(task.taskId);
+    const at = list.indexOf(k);
+    const rest = list.filter((x) => x !== k);
+    setTabs(rest);
+    if (active !== k) return;
+    const next = rest[Math.max(0, at - 1)] ?? null;
+    if (!next) return setActive(null);
+    const f = tabFile(next);
+    if (f) setPreview(f);
+    else setActive(next);
+  };
+  const TOOLS: Record<ToolTab, ToolChoice<ToolTab> | null> = {
+    changes: null,
+    files: main ? null : { id: 'files', label: t('Files'), icon: 'folder' },
+    map: hasMap ? { id: 'map', label: main ? t('Agents') : t('Task index'), icon: 'list' } : null,
+    btw: btw.length ? { id: 'btw', label: t('Side questions'), icon: 'btw' } : null,
+    pins: main ? null : { id: 'pins', label: t('Pinned context'), icon: 'pin' },
+    memory: { id: 'memory', label: t('Memory'), icon: 'remember' },
+    monitors: { id: 'monitors', label: t('Monitors'), icon: 'pulse' },
+  };
+  const shownTabs: SideTabSpec[] = tabs.flatMap((k): SideTabSpec[] => {
+    const f = tabFile(k);
+    if (f) return [{ key: k, label: f.split('/').pop() ?? f, icon: 'file', title: f }];
+    const tool = TOOLS[tabTool(k)!];
+    const count =
+      tool?.id === 'files' && changes.which === 'current' && changes.files.length
+        ? changes.files.length
+        : tool?.id === 'pins' && task.pins?.length
+          ? task.pins.length
+          : undefined;
+    return tool ? [{ key: k, label: tool.label, icon: tool.icon, ...(count ? { count } : {}) }] : [];
+  });
+  const choices = Object.values(TOOLS).filter((c): c is ToolChoice<ToolTab> => !!c && !tabs.includes(toolKey(c.id)));
+  const tabStrip = (
+    <SideTabs
+      tabs={shownTabs}
+      active={active}
+      onSelect={(k) => (tabFile(k as TabKey) ? setPreview(tabFile(k as TabKey)!) : setActive(k as TabKey))}
+      onClose={(k) => closeTab(k as TabKey)}
+      choices={choices}
+      onAdd={openTool}
+      onQuickOpen={main ? undefined : () => setQuickOpen(true)}
+    />
+  );
+  /** The frame every side panel shares: one width, maximize (unless it already covers), close, the tabs. */
+  const frame = (onClose: () => void) => ({ width: shownWidth, maximized: covering, onToggleMax: narrow ? undefined : () => setPreviewMax(!previewMax), onClose, tabs: tabStrip });
   /** In the conversation's place, acting on the conversation closes the panel first, so it is seen. */
   const thenConversation = (fn: () => void) => {
     if (!covering) return fn();
-    setShowMap(false);
-    setShowBtw(false);
+    setSideTab(null);
     setTimeout(fn, 50);
   };
   const previewPanel = preview ? (
@@ -347,10 +443,17 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
                 width={shownWidth}
                 maximized={covering}
                 onToggleMax={narrow ? undefined : () => setPreviewMax(!previewMax)}
-                onClose={() => setPreview(null)}
+                onClose={() => setSideTab(null)}
                 onOpenExternal={openExternal && (() => openExternal(preview.path))}
-                diffs={previewDiffs}
-                showDiff={!!preview.diff && !!previewDiffs?.length}
+                diffs={previewGit ? undefined : previewDiffs}
+                gitDiff={previewGit}
+                showDiff={!!preview.diff && (previewGit || !!previewDiffs?.length)}
+                onPick={(p) => {
+                  // The chosen file takes the ambiguous name's tab.
+                  setTabs(tabs.map((x) => (x === fileKey(preview.path) ? fileKey(p) : x)).filter((x, i, all) => all.indexOf(x) === i));
+                  setPreview(p);
+                }}
+                strip={tabStrip}
                 onToggleDiff={(on) => {
                   savePreview(task.taskId, { path: preview.path, ...(preview.line ? { line: preview.line } : {}), ...(on ? { diff: true } : {}) });
                   setPreviewState((cur) => (cur ? { ...cur, diff: on } : cur));
@@ -360,8 +463,22 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   const sidePanelContent =
     sideKind === 'preview' ? (
       previewPanel
+    ) : sideKind === 'files' ? (
+      <ChangesPanel
+        task={task}
+        turn={changes}
+        session={allChanges}
+        filter={filesFilter}
+        onFilter={setFilesFilter}
+        onOpen={(p, line) => setPreview(p, { line, diff: true })}
+        onOpenFile={(p) => setPreview(p)}
+        current={preview ? resolvePosix(task.cwd, preview.path) : undefined}
+        frame={frame(() => setSideTab(null))}
+      />
+    ) : sideKind === 'monitors' ? (
+      <MonitorsPanel task={task} snapshot={snapshot} frame={frame(() => setSideTab(null))} />
     ) : sideKind === 'map' ? (
-      <SidePanel title={main ? t('Agents') : t('Task index')} label={main ? t('Agents') : t('Task index')} testId="session-map-panel" frame={frame(() => setShowMap(false))}>
+      <SidePanel title={main ? t('Agents') : t('Task index')} label={main ? t('Agents') : t('Task index')} testId="session-map-panel" frame={frame(() => setSideTab(null))}>
         {lanes ? (
           <MainLanes earlier={earlier} tasks={snapshot.tasks} projects={snapshot.projects} lanes={lanes.lanes} rows={lanes.rows} outcomes={outcomes} onJump={(id) => thenConversation(() => jumpTo(id))} onOpenAgent={(id) => onOpen?.(id)} />
         ) : (
@@ -372,16 +489,18 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
       <BtwPanel
         task={task}
         entries={btw}
-        frame={frame(() => setShowBtw(false))}
+        frame={frame(() => setSideTab(null))}
         onClear={() => {
           setBtw([]);
-          setShowBtw(false);
+          setSideTab(null);
           void call('btw:clear', { taskId: task.taskId }).catch(() => {});
         }}
         onBring={(text) => thenConversation(() => setInject((cur) => ({ text, n: cur.n + 1 })))}
       />
+    ) : sideKind === 'pins' ? (
+      <PinnedContextPanel task={task} frame={frame(() => setSideTab(null))} />
     ) : sideKind === 'memory' ? (
-      <AgentMemoryPanel snapshot={snapshot} task={task} frame={frame(() => setShowMemory(false))} />
+      <AgentMemoryPanel snapshot={snapshot} task={task} frame={frame(() => setSideTab(null))} />
     ) : null;
   if (presentation === 'task-index') {
     const pick = (id: string) => {
@@ -404,44 +523,72 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
       {sidePanelContent}
     </ErrorBoundary>
   ) : null;
+  const { module: activeSkin, sidebarCollapsed, toggleSidebar, showHeaderExpandBtn } = useActiveSkin();
+  const statusBar = useStatusBarSlot();
+  const canToggleSidebar = showHeaderExpandBtn;
+  const hideHeaderControls = !!activeSkin.options?.hideHeaderControls;
+  const controlsInBar = !!activeSkin.options?.bottomStatusBar;
+  const ComposerControlsSlot = activeSkin.slots?.ComposerControls;
+  const ComposerFooterSlot = activeSkin.slots?.ComposerFooter;
+  // Shown once: a skin that puts the agent's place (folder, branch) under the composer leaves it out of the header.
+  const placeInFooter = !!ComposerFooterSlot;
+  const EmptyStageSlot = activeSkin.slots?.EmptyStage;
+  const centeredEmpty = !!activeSkin.options?.centeredEmpty && transcript.length === 0 && items.length === 0 && !task.retry;
+  const modelControl = <ModelPicker task={task} placement={ComposerControlsSlot || controlsInBar ? 'up' : 'down'} />;
+  const permControl = isMainAgent(task) ? null : (
+    <span className="perm" data-tip={t('Permissions')}>
+      <span className="perm-icon btn btn-icon" aria-hidden>
+        <Icon name="shield" />
+      </span>
+      <Select
+        className="perm-select"
+        value={task.permissionMode ?? snapshot.settings.permissionMode ?? 'auto'}
+        ariaLabel={t('Permissions')}
+        testId="task-permission"
+        onChange={(mode) => run(() => call('task:setPermissionMode', { taskId: task.taskId, mode: mode as PermissionMode }))}
+        options={PERMISSION_MODES.map((m) => ({ value: m.id, label: t(m.label), title: t(m.detail) }))}
+      />
+    </span>
+  );
+
   return (
     <div className="focus">
       <section className="focus-main">
-        <header className="focus-head drag">
+        <header className="focus-head drag" data-skin="header">
+          {canToggleSidebar ? (
+            <button type="button" className="btn btn-icon sidebar-toggle" onClick={toggleSidebar} title={t('Toggle sidebar')} aria-label={t('Toggle sidebar')} data-testid="toggle-sidebar">
+              <Icon name="sidebar" size={14} />
+            </button>
+          ) : null}
           {isMainAgent(task) ? (
-            <span className="alias alias-lg main-mark" aria-hidden>
-              <Icon name="spark" size={18} />
+            <span className="alias alias-lg main-mark" aria-hidden data-skin-slot="header-avatar">
+              <Icon name="hub" size={18} />
             </span>
           ) : (
-            <Alias alias={task.alias} size="lg" />
+            <Alias alias={task.alias} size="lg" slot="header-avatar" />
           )}
           <div className="focus-ident">
             <div className="focus-name">
-              <TaskName task={task} tasks={snapshot.tasks} snapshot={snapshot} /> <SessionTag provider={task.provider} id={session?.nativeSessionId} mode={session?.integrationMode} /> <ModelPicker task={task} /> <StatusDot status={task.status} connected={connected} />
+              <TaskName task={task} tasks={snapshot.tasks} snapshot={snapshot} /> <SessionTag provider={task.provider} id={session?.nativeSessionId} mode={session?.integrationMode} /> {!hideHeaderControls ? modelControl : null} <StatusDot status={task.status} connected={connected} />
             </div>
-            <div className="focus-meta mono">
+            <div className="focus-meta mono" data-skin-slot="header-meta">
               <MemoryChip
                 snapshot={snapshot}
                 task={task}
-                open={showMemory && !preview && !showBtw}
-                onToggle={() => {
-                  const on = preview || showBtw ? true : !showMemory;
-                  setShowMemory(on);
-                  setShowBtw(false);
-                  setPreview(null);
-                }}
+                open={sideKind === 'memory'}
+                onToggle={() => toggleTool('memory')}
               />
+              <PinChip task={task} open={sideKind === 'pins'} onToggle={() => toggleTool('pins')} />
               <UsageChips task={task} limits={snapshot.limits?.[accountKey(task)]} now={now} only={['tokens']} />
-              {workTitle ? (
-                <span className="truncate" title={workTitle} data-testid="focus-work">
-                  {workTitle}
-                </span>
-              ) : null}
-              <span title={task.host ? `${task.host}:${task.cwd}` : task.cwd}>
-                <Icon name="folder" size={12} /> {task.host ? `${task.host}:` : ''}
-                {project?.name}
-              </span>
-              {task.worktree ? (
+              {/* Its folder: a click opens it as a tree in the side column (under the composer instead, in skins that put it there). */}
+              {/* (Not the coordinator's: it belongs to no project, and its folder is the app's own.) */}
+              {placeInFooter || main ? null : (
+                <button className="meta-link" title={`${task.host ? `${task.host}:${task.cwd}` : task.cwd}\n${t('Show its files')}`} onClick={() => openTool('files')} data-testid="open-files">
+                  <Icon name="folder" size={12} /> {task.host ? `${task.host}:` : ''}
+                  {project?.name}
+                </button>
+              )}
+              {task.worktree && !placeInFooter ? (
                 <span title={task.worktree.path}>
                   <Icon name="branch" size={12} /> {task.worktree.branch}
                 </span>
@@ -456,26 +603,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
           <div className="focus-actions">
             {/* In order of use: running it, opening its folder, its session, putting it away (remove last). */}
             {/* Permissions: a menu with its mode's name; in a narrow agent column the same menu behind a shield icon. */}
-            {isMainAgent(task) ? null : (
-              <span className="perm" data-tip={t('Permissions')}>
-                <span className="perm-icon btn btn-icon" aria-hidden>
-                  <Icon name="shield" />
-                </span>
-                <select
-                  className="input select perm-select"
-                  value={task.permissionMode ?? snapshot.settings.permissionMode ?? 'auto'}
-                  aria-label={t('Permissions')}
-                  data-testid="task-permission"
-                  onChange={(e) => run(() => call('task:setPermissionMode', { taskId: task.taskId, mode: e.target.value as PermissionMode }))}
-                >
-                  {PERMISSION_MODES.map((m) => (
-                    <option key={m.id} value={m.id} title={t(m.detail)}>
-                      {t(m.label)}
-                    </option>
-                  ))}
-                </select>
-              </span>
-            )}
+            {!hideHeaderControls ? permControl : null}
             {task.status === 'running' && connected ? (
               <button className="btn btn-icon" data-tip={t('Interrupt')} aria-label={t('Interrupt')} onClick={() => run(() => call('task:interrupt', { taskId: task.taskId }))}>
                 <Icon name="pause" />
@@ -513,16 +641,19 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
                 <Icon name="refresh" />
               </button>
             ) : null}
-            {forkable ? (
+            {/* Its folder as a tree, in the side column. */}
+            {!isMainAgent(task) ? (
               <button
-                className="btn btn-icon"
-                aria-label={t('Fork')}
-                data-testid="fork-task"
-                disabled={task.status === 'running' || task.status === 'starting'}
-                onClick={() => setForking({})}
-                data-tip={task.status === 'running' || task.status === 'starting' ? t('Fork after this turn') : t('Fork')}
+                className={`btn btn-icon${sideKind === 'files' ? ' on' : ''}`}
+                aria-label={changes.which === 'current' && changes.files.length ? `${t('Files')} · ${t('{n} changed this turn', { n: changes.files.length })}` : t('Files')}
+                aria-pressed={sideKind === 'files'}
+                data-tip={t('Files')}
+                data-testid="toggle-files"
+                onClick={() => toggleTool('files')}
               >
-                <Icon name="branch" />
+                <Icon name="folder" />
+                {/* Files changed this turn: a quiet dot (how many, in the Files tab). */}
+                {changes.which === 'current' && changes.files.length ? <span className="btn-dot" data-testid="files-changed-dot" /> : null}
               </button>
             ) : null}
             {/* Remote Control: this agent on a phone, still running here (Claude Code: the Claude app; Codex: the ChatGPT app, with a ChatGPT login). */}
@@ -543,14 +674,21 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
           </div>
         ) : null}
         {error ? <div className="error-text pad">{error}</div> : null}
+        {quickOpen ? (
+          <QuickOpen
+            task={task}
+            onClose={() => setQuickOpen(false)}
+            onPick={(p) => setPreview(p)}
+          />
+        ) : null}
         {forking ? <ForkDialog snapshot={snapshot} task={task} fromPrompt={forking.fromPrompt} onClose={() => setForking(false)} onForked={(id) => onOpen?.(id)} /> : null}
 
-        <div className="focus-body" ref={bodyRef}>
+        <div className={`focus-body${centeredEmpty ? ' centered-empty' : ''}`} ref={bodyRef}>
           {/* Kept mounted while the preview is maximized, so the conversation keeps its place. */}
-          <div className={`focus-thread${mapRoom ? ' with-map' : ''}`} hidden={covering} ref={threadRef} style={mapRoom ? { ['--map-room' as string]: `${mapRoom}px` } : undefined}>
+          <div className={`focus-thread${mapRoom ? ' with-map' : ''}${centeredEmpty ? ' centered-empty' : ''}`} hidden={covering} ref={threadRef} style={mapRoom ? { ['--map-room' as string]: `${mapRoom}px` } : undefined}>
             {/* The session map in the room right of the conversation; with no room, its outline, opening the side column. */}
             {mapBeside ? (
-              <div className="session-map-beside" style={{ width: MAP_ROOM - 44 }} data-testid="session-map-beside">
+              <div className="session-map-beside" style={{ width: MAP_ROOM - 44 }} data-testid="session-map-beside" data-skin="workmap" data-skin-slot="workmap">
                 {lanes ? (
                   <MainLanes earlier={earlier} tasks={snapshot.tasks} projects={snapshot.projects} lanes={lanesBeside!.lanes} rows={lanesBeside!.rows} outcomes={outcomes} compact onJump={jumpTo} onOpenAgent={(id) => onOpen?.(id)} />
                 ) : (
@@ -558,15 +696,17 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
                 )}
               </div>
             ) : mapRoom ? (
-              lanes ? (
-                <MainLanesMini lanes={lanes.lanes} rows={lanes.rows} onOpen={() => { setShowMap(true); setPreview(null); setShowBtw(false); }} />
-              ) : (
-                <SessionMiniMap tasks={mapTasks} current={currentTask} onOpen={() => { setShowMap(true); setPreview(null); setShowBtw(false); }} />
-              )
+              <div data-skin="workmap" data-skin-slot="workmap">
+                {lanes ? (
+                  <MainLanesMini lanes={lanes.lanes} rows={lanes.rows} onOpen={() => setSideTab('map')} />
+                ) : (
+                  <SessionMiniMap tasks={mapTasks} current={currentTask} onOpen={() => setSideTab('map')} />
+                )}
+              </div>
             ) : null}
             <PreviewContext.Provider value={previewCtx}>
               <ErrorBoundary compact resetKey={task.taskId}>
-                <Transcript items={transcript} main={isMainAgent(task)} task={task} snapshot={snapshot} onOpen={onOpen} onForkFrom={forkable ? forkFrom : undefined} />
+                <Transcript items={transcript} main={isMainAgent(task)} task={task} snapshot={snapshot} onOpen={onOpen} onForkFrom={forkable ? forkFrom : undefined} onPinned={() => openTool('pins')} />
               </ErrorBoundary>
             </PreviewContext.Provider>
             {/* Requests wait at the end of the conversation, where the agent asked, above the reply box. */}
@@ -578,32 +718,95 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
                 ))}
               </div>
             ) : null}
+            <AgentMonitorStrip task={task} snapshot={snapshot} onOpen={() => openTool('monitors')} />
             {task.plan ? (
               <div className="pinned-plan">
                 <PlanChecklist plan={task.plan} />
               </div>
             ) : null}
-            {/* What the agents wait on: one line right above the reply box, unfolding to answer them here. */}
-            {isMainAgent(task) ? <WaitingOnYou snapshot={snapshot} now={now} onOpen={onOpen} bar onPick={setAboutId} /> : null}
-            <Composer
-              key={task.taskId}
-              task={task}
-              isAgent={isAgentRef}
-              onBtw={isMainAgent(task) || snapshot.capabilities.find((c) => c.provider === task.provider)?.sideQuestions === false ? undefined : askBtw}
-              btwCount={btw.length}
-              inject={inject}
-              about={about}
-              onClearAbout={() => setAboutId(null)}
-              // The context is this agent's (beside the box); its account's limits only when they are close
-              // (they are the account's: in the sidebar).
-              side={<UsageChips task={task} limits={snapshot.limits?.[accountKey(task)]} now={now} only={['context']} />}
-              under={<UsageChips task={task} limits={snapshot.limits?.[accountKey(task)]} now={now} only={['limits-if-hot']} />}
-            />
+            {/* What the agents wait on: one line right above the reply box, unfolding to answer them here (below a
+                skin's empty-conversation title, when it shows one). */}
+            {isMainAgent(task) && !(centeredEmpty && EmptyStageSlot) ? <WaitingOnYou snapshot={snapshot} now={now} onOpen={onOpen} bar onPick={setAboutId} /> : null}
+            {(() => {
+              const contextUsage = <UsageChips task={task} limits={snapshot.limits?.[accountKey(task)]} now={now} only={['context']} />;
+              const limitsUsage = <UsageChips task={task} limits={snapshot.limits?.[accountKey(task)]} now={now} only={['limits-if-hot']} />;
+              const slotProps: SkinFocusSlotProps = {
+                snapshot,
+                task,
+                project,
+                transcript,
+                now,
+                connected,
+                isMain: isMainAgent(task),
+                sidebarCollapsed,
+                toggleSidebar,
+                modelControl,
+                permControl,
+                contextUsage,
+                limitsUsage,
+              };
+              return (
+                <>
+                  {centeredEmpty && EmptyStageSlot ? <EmptyStageSlot {...slotProps} /> : null}
+                  {centeredEmpty && EmptyStageSlot && isMainAgent(task) ? <WaitingOnYou snapshot={snapshot} now={now} onOpen={onOpen} bar onPick={setAboutId} /> : null}
+                  <Composer
+                    key={task.taskId}
+                    task={task}
+                    isAgent={isAgentRef}
+                    commands={commandsFor(snapshot.commands, task)}
+                    onBtw={isMainAgent(task) || snapshot.capabilities.find((c) => c.provider === task.provider)?.sideQuestions === false ? undefined : askBtw}
+                    btwCount={btw.length}
+                    inject={inject}
+                    about={about}
+                    onClearAbout={() => setAboutId(null)}
+                    footerControls={ComposerControlsSlot ? <ComposerControlsSlot {...slotProps} /> : undefined}
+                    side={controlsInBar ? undefined : contextUsage}
+                    under={ComposerFooterSlot ? <ComposerFooterSlot {...slotProps} /> : limitsUsage}
+                  />
+                </>
+              );
+            })()}
           </div>
           {/* Maximized or too narrow, the preview takes the conversation's place under the header;
               beside it, it is a full-height column on the right (the side slot). */}
           {covering ? sidePanel : null}
         </div>
+        {(() => {
+          if (!controlsInBar) return null;
+          const leftContent = (
+            <>
+              <span className="workbench-loc mono truncate" title={task.host ? `${task.host}:${task.cwd}` : task.cwd}>
+                <Icon name="folder" size={11} /> {task.host ? `${task.host}:` : ''}{project?.name ?? task.cwd}
+              </span>
+              {task.worktree ? (
+                <span className="workbench-branch mono truncate" title={task.worktree.path}>
+                  <Icon name="branch" size={11} /> {task.worktree.branch}
+                </span>
+              ) : null}
+            </>
+          );
+          const rightContent = (
+            <>
+              {modelControl}
+              {permControl}
+              <UsageChips task={task} limits={snapshot.limits?.[accountKey(task)]} now={now} only={['context', 'tokens']} />
+            </>
+          );
+          if (statusBar.left && statusBar.right) {
+            return (
+              <>
+                {createPortal(leftContent, statusBar.left)}
+                {createPortal(rightContent, statusBar.right)}
+              </>
+            );
+          }
+          return (
+            <footer className="workbench-bar" data-testid="workbench-bar">
+              <span className="workbench-bar-group">{leftContent}</span>
+              <span className="workbench-bar-group workbench-bar-right">{rightContent}</span>
+            </footer>
+          );
+        })()}
       </section>
       {(() => {
         if (!sidePanel || covering) return null;
@@ -924,12 +1127,154 @@ function TaskName({ task, tasks, snapshot }: { task: Task; tasks: Task[]; snapsh
 
 // Memoized: resizing the window (or the side column) re-renders the view on every frame; the
 // conversation itself only when what it shows changes.
-const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void }) {
+const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom, onPinned }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void; onPinned?: () => void }) {
+  const commands = useMemo(() => commandsFor(snapshot.commands, task), [snapshot.commands, task]);
   // A fork starts before one of the user's prompts after the first (the first is a new agent).
   const firstPrompt = items.find((x) => x.role === 'user')?.id;
   const { pause, ...scroll } = useTranscriptScroll(task.taskId, items);
+  const { ref } = scroll;
   // "Keep as memory" on one of the user's messages: the dialog, and the right-click menu that opens it.
   const [remember, setRemember] = useState<string | null>(null);
+  // Pending steer actions in flight (avoid double clicks while cancelling/flushing).
+  const [steerBusy, setSteerBusy] = useState<string | null>(null);
+  const withdrawSteer = async (itemId: string) => {
+    if (steerBusy === itemId) return;
+    setSteerBusy(itemId);
+    try {
+      const res = await call('task:cancelSteer', { taskId: task.taskId, itemId });
+      if (res.cancelled && res.text) {
+        const cur = draftText(task.taskId).trim();
+        setDraftText(task.taskId, cur ? `${res.text}\n${cur}` : res.text);
+      }
+    } finally {
+      setSteerBusy((cur) => (cur === itemId ? null : cur));
+    }
+  };
+  const flushSteer = async (itemId: string) => {
+    if (steerBusy === itemId) return;
+    setSteerBusy(itemId);
+    try {
+      await call('task:flushSteer', { taskId: task.taskId, itemId });
+    } finally {
+      setSteerBusy((cur) => (cur === itemId ? null : cur));
+    }
+  };
+  // "Pin to context" on a message, cross-message selection, or multi-selected messages (stays anchored across compactions).
+  const existingPins = task.pins ?? [];
+  const latestPinId = existingPins[existingPins.length - 1]?.id;
+  const [pinDraft, setPinDraft] = useState<{ body: string; sourceItemId?: string; appendPinId?: string } | null>(null);
+  // Floating "Pin selection" bar when the user highlights text within or across conversation messages.
+  const [selPin, setSelPin] = useState<{ x: number; y: number; text: string; sourceItemId?: string; count: number } | null>(null);
+  // Lightweight multi-message pick mode (entered from message right-click menu).
+  const [pickPinIds, setPickPinIds] = useState<Set<string> | null>(null);
+  useEffect(() => {
+    setSelPin(null);
+    setPickPinIds(null);
+  }, [task.taskId]);
+  useEffect(() => {
+    if (!pickPinIds) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPickPinIds(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pickPinIds]);
+  useEffect(() => {
+    if (main) return;
+    const hide = () => setSelPin(null);
+    const onSelectionChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) setSelPin(null);
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    window.addEventListener('resize', hide);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      window.removeEventListener('resize', hide);
+    };
+  }, [main]);
+  const checkSelectionPin = () => {
+    if (main || pickPinIds) return setSelPin(null);
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return setSelPin(null);
+    const host = ref.current;
+    if (!host) return setSelPin(null);
+    const range = sel.getRangeAt(0);
+    const extracted = extractTranscriptSelection(range, host);
+    if (!extracted || (extracted.count === 1 && extracted.text.length < 4)) return setSelPin(null);
+    const rect = range.getBoundingClientRect();
+    if (!rect.width && !rect.height) return setSelPin(null);
+    setSelPin({
+      x: Math.max(110, Math.min(window.innerWidth - 110, rect.left + rect.width / 2)),
+      y: Math.max(44, rect.top - 8),
+      text: extracted.text,
+      sourceItemId: extracted.sourceItemId,
+      count: extracted.count,
+    });
+  };
+  const togglePickPin = (id: string) => {
+    setPickPinIds((prev) => {
+      if (!prev) return null;
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const openMessageMenu = (e: React.MouseEvent, item: TranscriptItem) => {
+    const sel = window.getSelection();
+    const host = ref.current;
+    const extracted =
+      sel && !sel.isCollapsed && sel.rangeCount && host && sel.getRangeAt(0).intersectsNode(e.currentTarget)
+        ? extractTranscriptSelection(sel.getRangeAt(0), host)
+        : null;
+    const picked = extracted?.text ?? '';
+    const text = picked || item.text;
+    const multiCount = extracted?.count ?? 1;
+    menu.open(
+      menuAt(
+        e,
+        [
+          !main && !!text.trim() && {
+            id: 'pin',
+            label: picked
+              ? multiCount > 1
+                ? t('Pin {n} selected messages…', { n: multiCount })
+                : t('Pin selection to context…')
+              : t('Pin to context…'),
+            icon: 'pin' as const,
+            onSelect: () => {
+              setSelPin(null);
+              setPinDraft({ body: text, sourceItemId: extracted?.sourceItemId ?? item.id });
+            },
+          },
+          !main && !!text.trim() && !!latestPinId && {
+            id: 'pin-append',
+            label: picked ? t('Append selection to pin…') : t('Append to pinned context…'),
+            icon: 'plus' as const,
+            onSelect: () => {
+              setSelPin(null);
+              setPinDraft({ body: text, sourceItemId: extracted?.sourceItemId ?? item.id, appendPinId: latestPinId });
+            },
+          },
+          !main && !!item.text.trim() && {
+            id: 'pin-multi',
+            label: t('Select multiple messages to pin…'),
+            icon: 'list' as const,
+            onSelect: () => {
+              setSelPin(null);
+              window.getSelection()?.removeAllRanges();
+              setPickPinIds(new Set([item.id]));
+            },
+          },
+          item.role === 'user' && item.via !== 'main' && item.via !== 'agent' && { id: 'remember', label: t('Keep as memory…'), icon: 'remember' as const, onSelect: () => setRemember(item.id) },
+          !!text.trim() && { id: 'copy', label: picked ? t('Copy selection') : t('Copy'), icon: 'copy' as const, onSelect: () => void navigator.clipboard.writeText(text).catch(() => {}) },
+          item.role === 'user' && item.id !== firstPrompt && !!onForkFrom && !!item.text.trim() && { id: 'fork-from', label: t('Fork from here…'), icon: 'branch' as const, onSelect: () => onForkFrom(item.text) },
+        ],
+        'message-menu',
+      ),
+    );
+  };
   // Right-click on a message: Copy, and on what the user said themselves, Keep as memory.
   const menu = useContextMenu();
   // ⌘F: find in this conversation (folded turns included).
@@ -972,48 +1317,83 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
                 </span>
               </div>
             );
-          if (item.role === 'plan')
+          if (item.role === 'plan') {
+            const picked = !!pickPinIds?.has(item.id);
             return (
-              <div key={item.id} className="msg plan-proposal" data-testid="plan-proposal">
+              <div
+                key={item.id}
+                className={`msg plan-proposal${pickPinIds ? ' pickable' : ''}${picked ? ' pick-selected' : ''}`}
+                data-role="plan"
+                data-item-id={item.id}
+                data-testid="plan-proposal"
+                onClick={
+                  pickPinIds
+                    ? (e) => {
+                        e.preventDefault();
+                        togglePickPin(item.id);
+                      }
+                    : undefined
+                }
+                onContextMenu={(e) => openMessageMenu(e, item)}
+              >
+                {pickPinIds ? <span className={`msg-pick-check${picked ? ' checked' : ''}`} aria-hidden>{picked ? <Icon name="check" size={10} /> : null}</span> : null}
                 <div className="section-label">
                   <Icon name="list" size={12} /> {t('Proposed plan')}
                 </div>
                 <Markdown text={item.text} />
               </div>
             );
+          }
+          const pinnable = item.role === 'user' || item.role === 'assistant';
+          const picked = pinnable && !!pickPinIds?.has(item.id);
           return (
             <div
               key={item.id}
-              className={`msg ${item.role}`}
+              className={`msg ${item.role}${item.steerPending ? ' steer-pending' : ''}${pinnable && pickPinIds ? ' pickable' : ''}${picked ? ' pick-selected' : ''}`}
               data-role={item.role}
               data-item-id={item.id}
-              onContextMenu={
-                item.role === 'user' || item.role === 'assistant'
+              onClick={
+                pinnable && pickPinIds
                   ? (e) => {
-                      // Copy takes the text selected in this message, else the whole message.
-                      const sel = window.getSelection();
-                      const picked = sel && !sel.isCollapsed && e.currentTarget.contains(sel.anchorNode) ? sel.toString() : '';
-                      const text = picked || item.text;
-                      menu.open(
-                        menuAt(
-                          e,
-                          [
-                            item.role === 'user' && item.via !== 'main' && item.via !== 'agent' && { id: 'remember', label: t('Keep as memory…'), icon: 'remember' as const, onSelect: () => setRemember(item.id) },
-                            !!text.trim() && { id: 'copy', label: picked ? t('Copy selection') : t('Copy'), icon: 'copy' as const, onSelect: () => void navigator.clipboard.writeText(text).catch(() => {}) },
-                            item.role === 'user' && item.id !== firstPrompt && !!onForkFrom && !!item.text.trim() && { id: 'fork-from', label: t('Fork from here…'), icon: 'branch' as const, onSelect: () => onForkFrom(item.text) },
-                          ],
-                          'message-menu',
-                        ),
-                      );
+                      e.preventDefault();
+                      togglePickPin(item.id);
                     }
                   : undefined
               }
+              onContextMenu={pinnable ? (e) => openMessageMenu(e, item) : undefined}
             >
+              {pinnable && pickPinIds ? <span className={`msg-pick-check${picked ? ' checked' : ''}`} aria-hidden>{picked ? <Icon name="check" size={10} /> : null}</span> : null}
               {item.role === 'user' ? <div className="msg-via">
-                  {item.via === 'main' ? t('Main agent') : item.via === 'agent' ? t('Another agent') : t('You')}
+                  {item.via === 'main' ? t('Coordinator') : item.via === 'agent' ? t('Another agent') : t('You')}
                   {item.via === 'voice' ? ` · ${t('voice')}` : item.via === 'card' ? ` · ${t('from tile')}` : item.via === 'main' ? ` · ${t('on your behalf')}` : ''}
                   {item.delivery === 'steer' ? <span className="delivery-tag">{t('added mid-turn')}</span> : null}
                   {item.delivery === 'interrupt' ? <span className="delivery-tag interrupt">{t('stopped the turn')}</span> : null}
+                  {item.steerPending ? (
+                    <span className="steer-actions">
+                      {item.steerCanFlush ? (
+                        <button
+                          type="button"
+                          className="steer-action"
+                          disabled={steerBusy === item.id}
+                          onClick={() => void flushSteer(item.id)}
+                          title={t('Send immediately without waiting')}
+                          data-testid="steer-flush"
+                        >
+                          {t('Send now')}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="steer-action withdraw"
+                        disabled={steerBusy === item.id}
+                        onClick={() => void withdrawSteer(item.id)}
+                        title={t('Withdraw this message before the agent reads it')}
+                        data-testid="steer-withdraw"
+                      >
+                        {t('Withdraw')}
+                      </button>
+                    </span>
+                  ) : null}
                   {/* What the user said themselves can become memory (not what the main agent relayed). */}
                   {item.via !== 'main' && item.via !== 'agent' ? <RememberButton onClick={() => setRemember(item.id)} /> : null}
                 </div> : null}
@@ -1032,11 +1412,40 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
                     ))}
                   </ul>
                 </details>
+              ) : item.role === 'system' && item.pinUpdate?.items.length ? (
+                <details className="msg-system memory-sent pin-sent" data-testid="pin-sent">
+                  <summary>
+                    <Icon name="pin" size={11} />{' '}
+                    {item.pinUpdate.reason === 'compaction'
+                      ? t('Pinned context re-anchored after compaction: {n}', { n: item.pinUpdate.items.length })
+                      : t('Pinned context synced with this message: {n}', { n: item.pinUpdate.items.length })}
+                  </summary>
+                  <ul>
+                    {item.pinUpdate.items.map((b, i) => (
+                      <li key={i} className={b.startsWith('✕ ') ? 'gone' : ''}>
+                        {b.startsWith('✕ ') ? `${t('Unpinned')}: ${b.slice(2)}` : b}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : item.role === 'system' && item.commandOutput ? (
+                <CommandOutputView text={item.text} output={item.commandOutput} />
               ) : item.role === 'system' ? (
                 <div className="msg-system">{systemText(item.text)}</div>
-              ) : (
-                <Markdown text={item.text} streaming={item.streaming} mentions={item.role === 'user'} />
-              )}
+              ) : (() => {
+                const cmd = splitUserCommand(item, commands);
+                if (!cmd) return <Markdown text={item.text} streaming={item.streaming} mentions={item.role === 'user'} />;
+                const multiline = cmd.rest.includes('\n');
+                return (
+                  <div className={`user-cmd-msg${multiline ? ' multiline' : ''}`} data-testid="user-command-msg">
+                    <span className={`command-chip${cmd.kind === 'skill' ? ' skill' : ''}`}>
+                      <Icon name={cmd.kind === 'builtin' ? 'btw' : cmd.kind === 'skill' ? 'spark' : 'terminal'} size={11} />
+                      <span className="mono">/{cmd.name}</span>
+                    </span>
+                    {cmd.rest ? <Markdown text={cmd.rest} streaming={item.streaming} mentions /> : null}
+                  </div>
+                );
+              })()}
               {item.streaming ? <span className="cursor" aria-hidden /> : null}
             </div>
           );
@@ -1045,9 +1454,11 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     <>
     {finding ? <FindBar scope={inner} version={items} onClose={() => setFinding(false)} onJump={pause} /> : null}
     <div
-      className="transcript"
+      className={`transcript${pickPinIds ? ' pin-picking' : ''}`}
       {...scroll}
       data-testid="transcript"
+      data-skin="chat"
+      onMouseUp={checkSelectionPin}
     >
       <div className="transcript-inner" ref={inner}>
         {items.length === 0 ? <div className="muted pad">{t('No messages yet.')}</div> : null}
@@ -1072,6 +1483,113 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
       </div>
       {menu.element}
       {remember ? <RememberDialog task={task} itemId={remember} snapshot={snapshot} onClose={() => setRemember(null)} /> : null}
+      {pinDraft ? (
+        <PinDialog
+          taskId={task.taskId}
+          initialBody={pinDraft.body}
+          sourceItemId={pinDraft.sourceItemId}
+          existingPins={existingPins}
+          initialAppendPinId={pinDraft.appendPinId}
+          onClose={() => setPinDraft(null)}
+          onSaved={onPinned}
+        />
+      ) : null}
+      {pickPinIds ? (
+        (() => {
+          const pickedBody = formatTranscriptItemsForPin(items, pickPinIds);
+          const pickedTok = estimateTokens(pickedBody);
+          const firstPickedId = items.find((i) => pickPinIds.has(i.id))?.id;
+          return (
+            <div className="pin-pick-bar" data-testid="pin-pick-bar">
+              <div className="pin-pick-info">
+                <Icon name="pin" size={12} />
+                <span>{t('{n} messages selected', { n: pickPinIds.size })}</span>
+                {pickedTok > 0 ? <span className="muted mono small">~{pickedTok} tok</span> : null}
+              </div>
+              <div className="pin-pick-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setPickPinIds(null)}
+                  data-testid="pin-pick-cancel"
+                >
+                  {t('Cancel')}
+                </button>
+                {latestPinId ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!pickedBody}
+                    onClick={() => {
+                      setPinDraft({ body: pickedBody, sourceItemId: firstPickedId, appendPinId: latestPinId });
+                      setPickPinIds(null);
+                    }}
+                    data-testid="pin-pick-append"
+                  >
+                    <Icon name="plus" size={11} />
+                    {t('Append to pin')}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!pickedBody}
+                  onClick={() => {
+                    setPinDraft({ body: pickedBody, sourceItemId: firstPickedId });
+                    setPickPinIds(null);
+                  }}
+                  data-testid="pin-pick-confirm"
+                >
+                  <Icon name="pin" size={11} />
+                  {t('Pin together')}
+                </button>
+              </div>
+            </div>
+          );
+        })()
+      ) : null}
+      {selPin
+        ? createPortal(
+            <div
+              className="pin-sel-pop"
+              style={{ left: selPin.x, top: selPin.y }}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <button
+                type="button"
+                className="pin-sel-btn"
+                data-testid="selection-pin-btn"
+                onClick={() => {
+                  setPinDraft({ body: selPin.text, sourceItemId: selPin.sourceItemId });
+                  setSelPin(null);
+                  window.getSelection()?.removeAllRanges();
+                }}
+              >
+                <Icon name="pin" size={11} />
+                {selPin.count > 1 ? t('Pin {n} messages', { n: selPin.count }) : t('Pin selection')}
+              </button>
+              {latestPinId ? (
+                <>
+                  <span className="pin-sel-sep" aria-hidden />
+                  <button
+                    type="button"
+                    className="pin-sel-btn"
+                    data-testid="selection-append-btn"
+                    onClick={() => {
+                      setPinDraft({ body: selPin.text, sourceItemId: selPin.sourceItemId, appendPinId: latestPinId });
+                      setSelPin(null);
+                      window.getSelection()?.removeAllRanges();
+                    }}
+                  >
+                    <Icon name="plus" size={11} />
+                    {t('Append')}
+                  </button>
+                </>
+              ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
     </>
   );
@@ -1151,8 +1669,10 @@ export function Composer({
   onClearAbout,
   side,
   under,
+  footerControls,
   isAgent,
   voiceKey,
+  commands,
 }: {
   /** The agent the box is for (on the research page: the one a message would reach, if it exists yet). */
   /** Whose spoken drafts this box shows (default: its agent's; the research page names its own box). */
@@ -1163,6 +1683,8 @@ export function Composer({
   side?: ReactNode;
   /** Shown under the box, on the right (the account's limits, when close). */
   under?: ReactNode;
+  /** Optional model/permission controls docked inside the composer toolbar (Codex / Claude layouts). */
+  footerControls?: ReactNode;
   onBtw?: (question: string) => void;
   btwCount?: number;
   inject?: { text: string; n: number };
@@ -1171,6 +1693,8 @@ export function Composer({
   onClearAbout?: () => void;
   /** Whether an @name in the box is another agent (dropped from the sidebar): marked like a file. */
   isAgent?: (ref: string) => boolean;
+  /** The "/" commands the agent's CLI accepts (`commandsFor`). */
+  commands?: SlashCommand[];
 }) {
   // The unsent message is the agent's, not the box's: it is still there after the Overview or another
   // agent, and the agent's Overview tile shows the same text.
@@ -1239,15 +1763,16 @@ export function Composer({
   // Images pasted, dropped or picked go with the next message (the main agent passes them on when the work is about them).
   // @ lists the files in the agent's folder (the main agent has none: only @~/ and @/ browse there).
   const mention = useMentions(task?.taskId, box, draft, setDraft, { browseOnly: !task || isMainAgent(task), isAgent });
-  // The "/" menu: the CLI's own commands (it runs them), plus /btw where side questions work.
-  const commandList = useMemo(() => composerCommands(task?.commands, { btw: !!onBtw }), [task?.commands, onBtw]);
-  const command = useCommandMenu(commandList, box, draft, setDraft, commandsHint(task?.provider, task?.commands));
-  // Other files dropped here are mentioned with @, as if picked from the list.
-  const attach = useAttachments(async (files) => {
-    const text = task ? await dropMentions(task.taskId, files) : '';
-    if (text) mention.insert(text);
-    box.current?.focus();
-  }, draftKey, task ? async (other) => {
+  // The "/" menu: the CLI's own commands & skills, plus /btw where side questions work.
+  // Only in an agent's own box: the research page's box sends through the research.
+  const menu = useMemo(
+    () => composerMenu(task && !target && !isMainAgent(task) ? { provider: task.provider, commands } : undefined, { btw: !!onBtw }),
+    [task, commands, onBtw, target],
+  );
+  const command = useCommandMenu(menu.commands, box, draft, setDraft, menu.hint);
+  const activeCommand = useMemo(() => activeSlashCommand(menu.commands, draft), [menu.commands, draft]);
+  // Other files, as cards above the text (copied to the agent's host first when it runs on one).
+  const attach = useAttachments(task ? (files, add) => fileCards(task.taskId, task.host, files, add).finally(() => box.current?.focus()) : undefined, draftKey, task ? async (other) => {
     // Another agent dragged from the sidebar: the file its conversation is in, for this agent to read.
     mention.insert(await agentMention(task.taskId, other));
     box.current?.focus();
@@ -1277,7 +1802,7 @@ export function Composer({
     if (text) setDraft('');
   };
   const send = async (interrupt = false) => {
-    const text = draft.trim();
+    const text = shell ? draft.trim() : withFiles(draft.trim(), attach.files);
     const images = shell ? [] : attach.refs;
     if ((!text && !images.length) || sending || attach.busy || target?.disabled) return;
     takeVoice();
@@ -1327,7 +1852,7 @@ export function Composer({
     }
   };
   return (
-    <div className="composer">
+    <div className="composer" data-skin="composer">
       {target?.about ? (
         <div className="composer-about" data-testid="composer-about">
           <span className="composer-about-label">{target.about.label}</span>
@@ -1365,22 +1890,23 @@ export function Composer({
       <MentionMenu m={mention} />
       <CommandMenu m={command} />
       <div
-        className={`composer-box${shell ? ' shell-mode' : ''}${suggestion ? ' has-suggestion' : ''}${voice !== null ? ' voice-live' : ''}${attach.dragging ? ' dropping' : ''}`}
+        className={`composer-box${shell ? ' shell-mode' : ''}${activeCommand && !shell ? ' command-mode' : ''}${suggestion ? ' has-suggestion' : ''}${voice !== null ? ' voice-live' : ''}${attach.dragging ? ' dropping' : ''}`}
         data-voice={voice !== null || undefined}
         {...attach.dropProps}
       >
-        <AttachmentStrip items={attach.items} busy={attach.busy} onRemove={attach.remove} />
+        <AttachmentStrip items={attach.items} files={attach.files} busy={attach.busy} onRemove={attach.remove} onRemoveFile={(path) => removeFileCard(task?.taskId, attach.removeFile(path))} />
         <div className="composer-field">
-        <MentionHighlight text={draft} box={box} isAgent={isAgent} />
+        <MentionHighlight text={draft} box={box} isAgent={isAgent} command={shell ? undefined : activeCommand?.name} />
         <textarea
           ref={box}
           className="composer-input"
           rows={3}
+          spellCheck={shell || activeCommand ? false : undefined}
           // A new agent with nothing asked yet: ready for its first message.
           autoFocus={!!task && !target && !task.title.trim()}
           value={draft}
           disabled={target?.disabled}
-          placeholder={target ? target.placeholder : btwHint ? t('Type a side question, then ⌥↵') : suggestion || t('Message {alias}…', { alias: task && isMainAgent(task) ? t('Main agent') : (task?.alias ?? '') })}
+          placeholder={target ? target.placeholder : btwHint ? t('Type a side question, then ⌥↵') : suggestion || t('Message {alias}…', { alias: task && isMainAgent(task) ? t('Coordinator') : (task?.alias ?? '') })}
           onChange={(e) => {
             takeVoice();
             setDraft(e.target.value);
@@ -1412,23 +1938,43 @@ export function Composer({
         <div className="composer-foot">
           {/* The mic, on an agent's page: here, like the buttons on the right (VoiceDock renders into it). */}
           <span id="composer-voice" className="composer-voice" />
-          {!shell ? <AttachButton onFiles={(files) => void attach.add(files)} /> : null}
-          <span className="to-label" data-testid="composer-target">
-            {shell ? (
-              <>
-                {t('Command')} · {task.host ?? t('Local')}
-                <span className="muted">
-                  {' '}
-                  — {task.provider === 'codex' ? t('runs in {dir} through Codex, which sees the output', { dir: task.cwd }) : t('runs in {dir}; {alias} sees the output with your next message', { dir: task.cwd, alias: task.alias })}
-                </span>
-              </>
-            ) : (
-              <>
-                {target ? target.label : task ? `${t('To: {alias}', { alias: isMainAgent(task) ? t('Main agent') : task.alias })} · ${PROVIDER_LABEL[task.provider]}` : null}
-              </>
-            )}
-          </span>
-          <span className="hint" data-testid="composer-hint">
+          {!shell ? <AttachButton imagesOnly={!task} onFiles={(files) => void attach.add(files)} /> : null}
+          {footerControls ? <span className="composer-controls" data-testid="composer-controls">{footerControls}</span> : null}
+          {!shell && activeCommand ? (
+            <span
+              className="composer-cmd-indicator"
+              data-testid="composer-command-mode"
+              data-command={`/${activeCommand.name}`}
+              title={activeCommand.description ? `/${activeCommand.name} — ${t(activeCommand.description)}` : `/${activeCommand.name}`}
+            >
+              <span className="composer-cmd-pill">
+                <Icon name={activeCommand.kind === 'builtin' ? 'btw' : activeCommand.kind === 'skill' ? 'spark' : 'terminal'} size={11} />
+                {activeCommand.kind === 'builtin'
+                  ? t('Side question')
+                  : activeCommand.kind === 'skill'
+                    ? t('Skill')
+                    : t('Slash command')}
+              </span>
+              {activeCommand.description ? <span className="composer-cmd-desc">{t(activeCommand.description)}</span> : null}
+            </span>
+          ) : (
+            <span className="to-label" data-testid="composer-target" data-skin-slot="composer-target">
+              {shell ? (
+                <>
+                  {t('Command')} · {task.host ?? t('Local')}
+                  <span className="muted">
+                    {' '}
+                    — {task.provider === 'codex' ? t('runs in {dir} through Codex, which sees the output', { dir: task.cwd }) : t('runs in {dir}; {alias} sees the output with your next message', { dir: task.cwd, alias: task.alias })}
+                  </span>
+                </>
+              ) : (
+                <>
+                  {target ? target.label : task ? `${t('To: {alias}', { alias: isMainAgent(task) ? t('Coordinator') : task.alias })} · ${PROVIDER_LABEL[task.provider]}` : null}
+                </>
+              )}
+            </span>
+          )}
+          <span className="hint" data-testid="composer-hint" data-skin-slot="composer-hints">
             {suggestion ? (
               <>
                 <Kbd>→</Kbd> {t('use suggestion')}{shell || working ? ' · ' : ''}
@@ -1445,7 +1991,7 @@ export function Composer({
             ) : null}
           </span>
           {working && !shell ? (
-            <button className="btn btn-sm" disabled={(!draft.trim() && !attach.items.length) || sending || attach.busy} onClick={() => void send(true)} title={t('Stop the current turn and start over with this message')} data-testid="send-interrupt">
+            <button className="btn btn-sm" disabled={(!draft.trim() && !attach.items.length && !attach.files.length) || sending || attach.busy} onClick={() => void send(true)} title={t('Stop the current turn and start over with this message')} data-testid="send-interrupt">
               {t('Stop & send')}
             </button>
           ) : null}
@@ -1461,7 +2007,7 @@ export function Composer({
               </svg>
             </button>
           ) : (
-            <button className="send-btn" aria-label={t('Send')} disabled={(!draft.trim() && !(attach.items.length && !shell)) || sending || attach.busy || !!target?.disabled} onClick={() => void send()} data-testid="composer-send">
+            <button className="send-btn" aria-label={t('Send')} disabled={(!draft.trim() && !((attach.items.length || attach.files.length) && !shell)) || sending || attach.busy || !!target?.disabled} onClick={() => void send()} data-testid="composer-send">
               <Icon name="send" />
             </button>
           )}
@@ -1477,11 +2023,12 @@ export function Composer({
 /** The provider's tag; it carries the native session id (in its tooltip; a click copies it). */
 function SessionTag({ provider, id, mode }: { provider: Task['provider']; id?: string; mode?: string }) {
   const [copied, setCopied] = useState(false);
-  if (!id) return <ProviderTag provider={provider} />;
+  if (!id) return <ProviderTag provider={provider} slot="session-tag" />;
   return (
     <button
       className="session-tag"
       data-testid="session-tag"
+      data-skin-slot="session-tag"
       title={`${copied ? t('Copied') : t('Session {id} · click to copy', { id })}${mode === 'resumed' ? ` · ${t('resumed')}` : ''}`}
       onClick={() => {
         void navigator.clipboard.writeText(id).then(() => {

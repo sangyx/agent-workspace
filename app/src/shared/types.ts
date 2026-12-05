@@ -43,6 +43,10 @@ export interface Project {
   /** SSH alias (from ~/.ssh/config) when the folder is on another machine; unset = this computer. */
   host?: string;
   isGitRepo: boolean;
+  /** Archived by the user: folds the entire project (agents and teams) into the sidebar's Archived section. */
+  archived?: boolean;
+  /** ISO timestamp when the project was archived; used on unarchive to preserve pre-archive active/idle state. */
+  archivedAt?: string;
   createdAt: string;
 }
 
@@ -104,6 +108,8 @@ export interface Task {
    * back, until its turn ends and it is connected again as usual.
    */
   awayRun?: AwayRun;
+  /** Left at work in its host's Codex daemon (it goes on there by itself); connected again when the app starts. */
+  onDaemon?: DaemonLeft;
   /** Why the task edits its folder directly (no worktree on an SSH host, or creating one failed). */
   cwdNote?: string;
   /** An imported session that kept the folder it was started in. */
@@ -137,10 +143,29 @@ export interface Task {
   model?: string;
   /** The model the agent reports it is running on. */
   activeModel?: string;
+  /** Thinking/reasoning effort picked for this agent (unset: the CLI/model default). */
+  effort?: string;
   /** The agent's guess at what the user will say next; cleared when the user sends. */
   suggestion?: string;
   /** Tokens this agent has used, summed over its sessions (survives restarts and resumes), and its context now. */
   usage?: TaskUsage;
+  /** Per-task pinned context snippets kept across context compactions (plans, constraints, decisions). */
+  pins?: PinnedContext[];
+  /** Snapshot of pinned context last synced into the running session (for incremental updates). */
+  pinsSeen?: Record<string, { at: string; title: string; body: string }>;
+  /** Set when context compaction happens while pins exist; triggers a full re-anchor on the next message. */
+  pinsNeedReinject?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A per-task context snippet pinned by the user to survive context compaction. */
+export interface PinnedContext {
+  id: string;
+  title: string;
+  body: string;
+  /** Optional transcript item id this pin originated from. */
+  sourceItemId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -227,6 +252,25 @@ export interface FilePreview {
   frameUrl?: string;
   /** pdf / document: the bytes, main process only (served to the frame, never sent to the window). */
   data?: Uint8Array;
+  /** Last modified (ms), to notice later changes. */
+  mtimeMs?: number;
+  /** A long text file: only its first `shown` bytes are here (ask again with a larger `maxBytes` for more). */
+  truncated?: { shown: number; total: number };
+  /** Not text (zero bytes inside): no `text`, only its size. */
+  binary?: boolean;
+  /** Several files match the name: their paths, to choose one (nothing else is set). */
+  candidates?: string[];
+}
+
+/** A file with changes not committed yet (git status against HEAD), in the agent's repository. */
+export interface GitChange {
+  /** Absolute path. */
+  path: string;
+  /** Relative to the repository's top folder. */
+  rel: string;
+  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+  added?: number;
+  removed?: number;
 }
 
 /** A place an agent's conversation can be forked: just before one of the user's earlier prompts. */
@@ -340,6 +384,14 @@ export interface AwayRun {
   pending?: Array<{ key: string; line: string }>;
   /** Messages the user sent meanwhile: sent once it is connected again. */
   queued?: Array<{ text: string; via: TranscriptItem['via'] }>;
+  /** Left between turns (a research's lead, so the research runtime there can tell it what goes wrong). */
+  idle?: boolean;
+}
+
+/** A Codex agent left at work in its host's app-server daemon as the app quit: connected again when the app starts. */
+export interface DaemonLeft {
+  host: string;
+  since: string;
 }
 
 export interface TranscriptItem {
@@ -362,6 +414,12 @@ export interface TranscriptItem {
   via?: 'text' | 'voice' | 'card' | 'initial' | 'main' | 'agent';
   /** User messages sent while the agent was working. */
   delivery?: 'steer' | 'interrupt';
+  /** Provider-side correlation ID for a steered/queued user message so it can be withdrawn while pending. */
+  steerId?: string;
+  /** True while a steered/queued user message has not yet been consumed by the model and can be withdrawn. */
+  steerPending?: boolean;
+  /** True when the pending steer sits in a short grace buffer and can be flushed immediately ("Send now"). */
+  steerCanFlush?: boolean;
   toolLabel?: string;
   toolStatus?: ToolStatus;
   /** Structured tool call (role 'tool'). */
@@ -374,6 +432,23 @@ export interface TranscriptItem {
   createdAt: string;
   /** A system note that memory went with the next message: what was sent (a removed note marked ✕). */
   memoryUpdate?: string[];
+  /** A system note that pinned context was synced or re-anchored after compaction. */
+  pinUpdate?: { reason: 'sync' | 'compaction'; items: string[] };
+  /** Output or status emitted by a CLI slash command (e.g. /usage, /compact, /review). */
+  commandOutput?: CommandOutput;
+  /** Leading slash command / skill invoked by a user message (rendered as a chip in the bubble). */
+  slashCommand?: { name: string; kind?: SlashCommandKind };
+}
+
+/** Structured feedback for a slash command run (local stdout, compaction divider, or error). */
+export interface CommandOutput {
+  /** Leading "/" command name when known (e.g. "/usage", "/compact"). */
+  command?: string;
+  /** 'output': terminal/card output block; 'status': compact divider/inline status; 'error': failed command. */
+  kind: 'output' | 'status' | 'error';
+  /** Context tokens before/after compaction when reported by the CLI. */
+  preTokens?: number;
+  postTokens?: number;
 }
 
 export type ToolStatus = 'running' | 'awaiting_approval' | 'completed' | 'failed' | 'declined' | 'interrupted';
@@ -549,6 +624,8 @@ export interface Settings {
   liveVoice?: import('./voice-settings').LiveVoiceSettings;
   /** Chat interface and imported CSS, owned by Workspace rather than an embedding app. */
   chatAppearance?: import('./chat-appearance').ChatAppearance;
+  /** Built-in theme skin and lightweight metadata for an optional custom CSS file (CSS itself lives on disk). */
+  appearance?: import('./themes').AppearanceSettings;
   /** First-run guide: shown on a fresh workspace until finished or skipped; reopened from Settings. */
   onboarding?: { started?: boolean; dismissed?: boolean; voiceSkipped?: boolean; remoteSkipped?: boolean; languageChosen?: boolean };
   /** Overview tiles: 1, 2, 4, 6 or 9; unset or 0 = automatic (every agent that is busy or recently was). */
@@ -562,6 +639,8 @@ export interface Settings {
   /** Which CLI runs the main agent; unset = the first one installed and signed in. */
   /** The main agent's CLI (any coding provider), or off. */
   mainAgent?: CodingProvider | 'off';
+  /** The CLI new agents start on unless one is chosen for them ('auto' or unset: Workspace.preferredProvider). */
+  defaultProvider?: CodingProvider | 'auto';
   /** Start a new chapter of the main agent's conversation by itself after a long pause or a long chapter (default on). */
   mainChapters?: 'auto' | 'off';
   /** Speech-to-text model (OpenAI id). */
@@ -648,36 +727,6 @@ export interface LocalModelState {
  */
 export type PermissionMode = 'auto' | 'edits' | 'ask';
 
-/** A slash command a native CLI accepts as message text ("/name args"); the CLI itself runs it. */
-export interface SlashCommand {
-  /** Without the leading "/". */
-  name: string;
-  description?: string;
-  /** What to type after the command, when the CLI says. */
-  hint?: string;
-}
-
-/** A message the CLI should run as a slash command: "/name" first, then optional arguments. Paths ("/home/…") are not. */
-export function isSlashCommand(text: string): boolean {
-  return /^\/[A-Za-z0-9][\w:.-]*(\s|$)/.test(text.trim());
-}
-
-/** Normalizes a CLI's command list: names without "/", no blanks or duplicates, bounded. */
-export function slashCommands(items: Array<{ name?: unknown; description?: unknown; hint?: unknown }>): SlashCommand[] {
-  const seen = new Set<string>();
-  const out: SlashCommand[] = [];
-  for (const item of items) {
-    const name = typeof item.name === 'string' ? item.name.trim().replace(/^\//, '') : '';
-    if (!name || /\s/.test(name) || seen.has(name) || name.length > 80) continue;
-    seen.add(name);
-    const description = typeof item.description === 'string' && item.description.trim() ? item.description.trim().slice(0, 300) : undefined;
-    const hint = typeof item.hint === 'string' && item.hint.trim() ? item.hint.trim().slice(0, 120) : undefined;
-    out.push({ name, ...(description ? { description } : {}), ...(hint ? { hint } : {}) });
-    if (out.length >= 200) break;
-  }
-  return out;
-}
-
 /** Updating the app from inside it (main/updater.ts). */
 export interface UpdateState {
   current: string;
@@ -693,6 +742,63 @@ export interface UpdateState {
   manual?: boolean;
   error?: string;
   checkedAt?: string;
+}
+
+export type SlashCommandKind = 'command' | 'skill' | 'builtin';
+
+/** A slash command a native CLI accepts (either as message text or via provider RPC). */
+export interface SlashCommand {
+  /** Without the leading "/". */
+  name: string;
+  description?: string;
+  /** What to type after the command, when the CLI says. */
+  hint?: string;
+  /** 'command' (CLI command, default), 'skill' (reusable skill), or 'builtin' (app action like /btw). */
+  kind?: SlashCommandKind;
+}
+
+/** The command a message starts with ("/name", then optional arguments); paths ("/home/…") have none. */
+export function slashCommandName(text: string): string | undefined {
+  return /^\/([A-Za-z0-9][\w:.-]*)(?:\s|$)/.exec(text.trim())?.[1];
+}
+
+/**
+ * Resolves the known slash command a message invokes, or undefined when the message is ordinary text
+ * (including paths like "/tmp is full" or "/Users/me/app.ts").
+ */
+export function findSlashCommand(text: string, known: SlashCommand[] | undefined): SlashCommand | undefined {
+  const name = slashCommandName(text);
+  return name ? known?.find((c) => c.name === name) : undefined;
+}
+
+/** Whether a message starts with a command the CLI reported it accepts. */
+export function isSlashCommand(text: string, known: SlashCommand[] | undefined): boolean {
+  return !!findSlashCommand(text, known);
+}
+
+/** Where the "/" commands a CLI reported are kept: its account in one project (project commands and skills differ). */
+export const commandsKey = (t: { provider: AgentProvider; host?: string; projectId: string }) => `${accountKey(t)}#${t.projectId}`;
+
+/** The "/" commands an agent's CLI accepts, as last reported in its project, else anywhere on its account. */
+export function commandsFor(known: Record<string, SlashCommand[]> | undefined, t: { provider: AgentProvider; host?: string; projectId: string }): SlashCommand[] | undefined {
+  return known?.[commandsKey(t)] ?? known?.[accountKey(t)];
+}
+
+/** Normalizes a CLI's command list: names without "/", no blanks or duplicates, bounded. */
+export function slashCommands(items: Array<{ name?: unknown; description?: unknown; hint?: unknown; kind?: unknown }>): SlashCommand[] {
+  const seen = new Set<string>();
+  const out: SlashCommand[] = [];
+  for (const item of items) {
+    const name = typeof item.name === 'string' ? item.name.trim().replace(/^\//, '') : '';
+    if (!name || /\s/.test(name) || name.includes('/') || seen.has(name) || name.length > 80) continue;
+    seen.add(name);
+    const description = typeof item.description === 'string' && item.description.trim() ? item.description.trim().slice(0, 300) : undefined;
+    const hint = typeof item.hint === 'string' && item.hint.trim() ? item.hint.trim().slice(0, 120) : undefined;
+    const kind: SlashCommandKind | undefined = item.kind === 'skill' || item.kind === 'builtin' || item.kind === 'command' ? item.kind : undefined;
+    out.push({ name, ...(description ? { description } : {}), ...(hint ? { hint } : {}), ...(kind ? { kind } : {}) });
+    if (out.length >= 200) break;
+  }
+  return out;
 }
 
 export interface WorkspaceSnapshot {
@@ -742,11 +848,20 @@ export interface WorkspaceSnapshot {
   workTitles: Record<string, string>;
   /** Saved task maps are display data. Opening an agent never waits for a model. */
   sessionMaps?: Record<string, import("./session-map").MapGrouping>;
+  /** A research agent's problem found by the health checks (research-health.ts), until it works again. */
+  researchHealth?: Record<string, { kind: import('./research-health').HealthKind; detail: string; at: string }>;
   /** Per provider: its account's usage limits as last seen (Claude Code: after a turn; Codex: also at start). */
   /** Usage limits per account, keyed by `accountKey` (a provider on a machine: accounts differ between machines). */
   limits: Record<string, ProviderLimits>;
+  /** The "/" commands each CLI last reported, keyed by `commandsKey` and by `accountKey` (see `commandsFor`). */
+  commands?: Record<string, SlashCommand[]>;
   /** Updating the app (packaged builds only). */
   update?: UpdateState;
+  /** The CLI a new agent starts on unless one is chosen (Workspace.preferredProvider). */
+  preferredProvider?: CodingProvider;
+  /** What is kept an eye on (shared/monitors.ts), and each one's latest reading by id. */
+  monitors?: import('./monitors').Monitor[];
+  monitorReadings?: Record<string, import('./monitors').MonitorReading>;
 }
 
 export interface DispatchResult {
@@ -771,6 +886,12 @@ export interface ModelOption {
   isDefault?: boolean;
   /** The full model id an alias stands for (Claude Code's `opus` → `claude-opus-…`), to recognise the running model. */
   resolves?: string;
+  /** Thinking/reasoning effort levels this model supports, ordered lowest → highest. */
+  efforts?: string[];
+  /** Optional provider-supplied display names for effort ids (e.g. ACP option labels). */
+  effortLabels?: Record<string, string>;
+  /** Default effort level for this model when none is explicitly chosen. */
+  defaultEffort?: string;
 }
 
 /**

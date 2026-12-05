@@ -4,15 +4,17 @@ import { keepRewindHistory, rewindInstructions } from '../shared/rewind';
 import {sessionKey} from '../shared/session-identity';
 import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { z } from 'zod';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, join, posix, resolve, sep } from 'node:path';
 import type { ModelOption,
   AgentProvider,
   AttentionItem,
   CoordinatorEntry,
   DispatchResult,
   FilePreview,
+  GitChange,
   ForkPoint,
   MemoryCandidate,
   MemoryRecord,
@@ -21,6 +23,7 @@ import type { ModelOption,
   NativeSessionInfo,
   NativeProvider,
   PermissionMode,
+  PinnedContext,
   Project,
   ProviderCapabilities,
   CodexRemoteControl,
@@ -33,22 +36,35 @@ import type { ModelOption,
   ToolCallInfo,
   TranscriptItem,
   TransientKind,
-  WorkspaceSnapshot, SlashCommand, BtwEntry, ImageRef, AgentStatus, TaskUsage, ProviderLimits, LimitWindow } from '../shared/types';
-import { accountKey, isSlashCommand, NATIVE_PROVIDERS, CODING_PROVIDERS, type CodingProvider, type UpdateState } from '../shared/types';
+  WorkspaceSnapshot, BtwEntry, ImageRef, AgentStatus, TaskUsage, ProviderLimits, LimitWindow } from '../shared/types';
+import { accountKey, NATIVE_PROVIDERS, CODING_PROVIDERS, commandsFor, commandsKey, findSlashCommand, type CodingProvider, type UpdateState } from '../shared/types';
 import { acpAgent, isAcpProvider } from '../shared/acp-agents';
-import { clipOutput } from '../shared/content';
+import { clipOutput, type FileDiff } from '../shared/content';
 import { CARRY_NOTE, conversationCopy, parseCopy, type SaidLine } from '../shared/conversation-copy';
-import { statusGroup, type Group } from '../shared/agent-order';
+import { IDLE_AFTER_MS, statusGroup, type Group } from '../shared/agent-order';
 import { asksUser, clip, headlineFor, summaryFor, userDecides } from './attention';
 import { detectSignIn, signInHost } from './signin';
 import { deltaSize, instructionsFor, memoryDelta, memoryForTask, memoryUpdateText, seenOf } from './memory';
+import {
+  detectContextDrop,
+  MAX_PIN_CHARS,
+  MAX_PINS_PER_TASK,
+  MAX_TOTAL_PIN_CHARS,
+  pinsDelta,
+  pinsDeltaSize,
+  pinsReanchorText,
+  pinsSeenOf,
+  pinsUpdateText,
+  pinTitleFromBody,
+} from './pins';
 import { bodyHash, candidatesFrom, importCandidates, LOCAL, markCandidates, MEMORY_SCAN_SCRIPT, parseScanOutput, syncUserMemory, tombstone } from './memory-import';
 import type { OpenAiClient } from './openai';
 import type { LocalStt } from './stt/local';
 import { STT_MODEL, ROUTER_MODEL } from './openai';
-import type { HistoryImage, ProviderAdapter, ProviderEvent, ProviderSession } from './providers/types';
+import type { Delivery, HistoryImage, ProviderAdapter, ProviderEvent, ProviderSession } from './providers/types';
 import { AttachmentStore, MAX_IMAGES } from './attachments';
-import { planLimited } from './retry';
+import { removeChatDocument, uploadChatDocument, uploadsFolder } from './chat-uploads';
+import { planLimited, transientKind } from './retry';
 import { AWAY_PROMPT, CONTINUE_PROMPT, DEFAULT_RETRY, RECONNECT_PROMPT, RETRY_LABEL, RETRY_PROMPT, retryDelayMs, type RetryPolicy } from './retry';
 import { decideDeterministic, decideRoute, type RouteContext } from './router';
 import { aliasFor, JsonStore } from './store';
@@ -58,23 +74,32 @@ import { MAIN_AGENT_PROMPT, pickMainProvider, workspaceTools } from './main-agen
 import { DISPATCH_NOTE, PEER_TOOLS_NOTE, peerTools } from './peer-tools';
 import { gitRoot, repoOf, WorktreeService } from './worktree';
 import { GROUPING_PROMPT, GROUPING_UPDATE_NOTE, GROUPING_VERSION, mergeGrouping, parseGrouping, groupingDigest, turnsDigest, turnsOf, type MapGrouping } from '../shared/session-map';
-import { localPath, readLocal, readRemote, workDirs, type PreviewWhere } from './preview';
+import { checkContained, isHardPrivate, localPath, readLocal, readLocalAssets, readRemote, readRemoteAssets, remoteHome, statRemote, workDirs, type PreviewWhere } from './preview';
+import { listDirScript, listLocalDir, parseListDir, type DirEntry } from './file-tree';
+import { ASSET_LIMITS, inlineAssets } from './html-assets';
+import { gitChangesScript, gitDiffScript, parseGitChanges, parseGitDiff } from './git-changes';
 import { run } from './util/exec';
 import { DISTILL_SYSTEM, distillPrompt, parseDistill } from './memory-distill';
 import { chapterDue, chapterStart, IDLE_NEW } from '../shared/chapters';
 import { browsePath, matchFiles, mentionText, splitMentions, type FileMatch } from '../shared/file-match';
 import { agentRefName, findAgentIn } from '../shared/agent-ref';
-import { peekRun, stopRun, writeRun, type RemoteRunner } from './util/detached';
+import { peekRun, runAnswered, stopRun, writeRun, type RemoteRunner } from './util/detached';
 import { protocolOf, readLine, readOutput } from './away-run';
+import { HEALTH_DEFAULTS, judgeAgent, leadReport, type AgentLook, type HealthConfig, type HealthFinding, type HealthKind } from '../shared/research-health';
+import type { WatchFile } from '../runtime/research-runtime';
+import { clearRuntimeState, ensureBridge, ensureRuntimeAt, linkRuntime, readHealth, runtimeBundle, takeRuntimeState, writeWatch, type RuntimeLink } from './research-watch';
 import { MemoryWriteback, notesFor, ownerOf, plan as planWriteback, renderNotes, type BackupEntry, type TargetKind, type TargetState, type WriteResult } from './memory-writeback';
 import { parseRemoteScan, remoteScanScript, scanLocal, SkillLibrary, type FoundSkill } from './skills';
 import { readResearch, sampleResearch, writeResearch, writeSampleNotes } from './research';
 import { ResearchFiles } from './research-files';
-import { aboutPrefix, leadBrief, researchBrief, researchTools, roleInstructions } from './research-tools';
+import { aboutPrefix, coordinatorTools, leadBrief, researchBrief, researchTools, roleInstructions } from './research-tools';
 import { moveClaudeSession } from './research-move';
 import { asksTo, aspectOf, childrenOf, formatValue, isResearchDir, nextResearchColor, parseResearchId, RESEARCH_COLORS, researchColor, researchId, routeFor, taskIdsOf, updateNode, type ResearchDoc, type ResearchNotes, type ResearchSessionRef, type ResearchSummary } from '../shared/research';
 import { loadKeychainKeys, openInTerminal, shq, sshConnect, sshError, sshHostEntries, sshHosts, sshProbe, sshRun, sshRunner, unlockKeys, type SshHostEntry } from './util/ssh';
 import { settleStops } from './util/detached';
+import { monitorTools } from './monitor-tools';
+import { MIN_INTERVAL_SEC, MonitorRunner, newMonitorId, runMonitorBatch, runMonitorCommand } from './monitors';
+import { mainRow, parseMonitorOutput, type Monitor, type MonitorAlert, type MonitorReading, type MonitorView } from '../shared/monitors';
 
 /** Words that clearly approve (zh / en). */
 const APPROVAL = /(批准|允许|同意|可以|行吧|没问题|好的|确认|执行吧|跑吧|(?:^|[\s，,。！!])行(?:$|[\s，,。！!吧啊的])|\b(yes|yep|allow|approve|approved|go ahead|ok|okay|sure|do it|confirm)\b)/i;
@@ -109,6 +134,18 @@ interface LiveSession {
   researchTools?: boolean;
   /** When it was last connected to or sent to (ms): a research agent idle for long is disconnected. */
   lastUsed?: number;
+  /** Guards against overlapping mid-turn compaction pin re-anchor steers. */
+  reanchoringPins?: boolean;
+  /** Timestamp (ms) of the last handled compaction so trailing usage drops never double-trigger re-injection. */
+  lastCompactionAt?: number;
+  /** Active non-skill slash command for the current turn (e.g. "/compact", "/usage"). */
+  slashCommand?: string;
+  /** Previous task summary saved before a control slash command so transient progress restores cleanly. */
+  slashPrevSummary?: string;
+  /** Whether the current turn emitted an assistant reply or tool call (e.g. "/review"). */
+  slashTurnSawReply?: boolean;
+  /** Whether the current turn emitted explicit command feedback (stdout or status divider). */
+  slashTurnSawFeedback?: boolean;
 }
 
 /** How long an agent starting on an SSH host waits for its project's research tree before starting without its tools. */
@@ -140,6 +177,10 @@ export interface WorkspaceOptions {
   /** An embedding host may enforce its own document approvals before a peer dispatch. */
   beforePeerAction?: (action:"create"|"send", caller:Task, target:Pick<Task,"name"|"projectId"|"dispatchedBy">) => Promise<void>;
   dataDir: string;
+  /** A monitor's alert showed (the app tells the user: a system notification). */
+  onMonitorAlert?: (m: Monitor, alert: MonitorAlert, reading: MonitorReading) => void;
+  /** Monitors are not run (tests that do not need them). */
+  noMonitors?: boolean;
   adapters: Partial<Record<AgentProvider, ProviderAdapter>>;
   openai?: OpenAiClient;
   log?: (...args: unknown[]) => void;
@@ -159,6 +200,10 @@ export interface WorkspaceOptions {
   remoteRunner?: (host: string) => RemoteRunner;
   /** How often a run left on a host is read while the app is back (ms). */
   awayPollMs?: number;
+  /** Research health checks: how often (ms; 0 = never), and their thresholds. */
+  health?: { everyMs?: number; config?: Partial<HealthConfig> };
+  /** Where the research runtime's code is (research-runtime.cjs; default: beside the main process). */
+  runtimeDir?: string;
   /** Home folder whose native memory files this computer's scan reads (tests); default $HOME. */
   home?: string;
   /** Replaces the CLIs' one-shot answers for background jobs (tests). */
@@ -228,13 +273,22 @@ export class Workspace {
     for (const a of this.store.data.attention) if (a.state === 'open' && a.kind === 'question' && a.delegatedTo) this.armDelegation(a.id);
     // Agents left working on their hosts when the app last quit: their runs are read again.
     for (const t of this.store.data.tasks) if (t.awayRun) setTimeout(() => void this.watchAway(t.taskId), 0);
+    for (const t of this.store.data.tasks) if (t.onDaemon) setTimeout(() => void this.backFromDaemon(t.taskId), 0);
     this.migrateLabels();
     this.refreshSharedFolders();
     // Relabelling waits for the CLIs to be detected (refreshCapabilities), so the user's own Claude Code
     // or Codex writes the labels rather than a fallback; tests hand in a model directly.
     if (opts.backgroundModel) setTimeout(() => this.relabelStale(), 0);
     this.idleSweep = setInterval(() => void this.closeIdleResearchAgents(), Math.min(60_000, Math.max(20, (opts.researchIdleMs ?? 15 * 60_000) / 4)));
+    const healthMs = opts.health?.everyMs ?? this.healthConfig().intervalMin * 60_000;
+    if (healthMs > 0) {
+      this.healthTimer = setInterval(() => void this.checkHealth(), healthMs);
+      this.healthTimer.unref?.();
+    }
     this.idleSweep.unref?.();
+    // Readings from before a restart: shown again, alerts already given not given again.
+    this.monitors.restore(this.store.data.monitorReadings ?? {});
+    if (!opts.noMonitors) this.monitors.start();
   }
 
   private idleSweep?: NodeJS.Timeout;
@@ -451,6 +505,12 @@ export class Workspace {
         t.status = 'running';
         continue;
       }
+      if (t.onDaemon) {
+        // Its turn went on in its host's Codex daemon: connected again (backFromDaemon), which asks again what waits.
+        for (const a of d.attention) if (a.taskId === t.taskId && a.state === 'open' && a.providerRequestId) Object.assign(a, { state: 'expired', resolvedAt: now(), resolution: 'Asked again.' });
+        t.status = 'running';
+        continue;
+      }
       if (['running', 'starting'].includes(t.status) || (t.status === 'waiting_for_user' && this.hasOpenNative(t.taskId))) {
         t.status = 'disconnected';
         t.summary = t.summary ? `${t.summary} (app restarted — resume to continue)` : 'App restarted — resume to continue';
@@ -616,17 +676,45 @@ export class Workspace {
     for (const r of this.retries.values()) clearTimeout(r.timer);
     this.retries.clear();
     clearInterval(this.idleSweep);
+    this.monitors.stop();
+    this.saveReadings();
     for (const r of this.reconnects.values()) clearTimeout(r.timer);
     this.reconnects.clear();
     for (const t of this.awayTimers.values()) clearTimeout(t);
     this.awayTimers.clear();
+    if (this.healthTimer) clearInterval(this.healthTimer);
+    this.shuttingDown = true;
     const sessions = [...this.live.entries()];
     this.live.clear();
+    const leads: Array<[string, LiveSession]> = [];
     for (const [taskId, l] of sessions) {
+      // A Codex agent at work on a host: its daemon there goes on with the turn by itself; connected again on start.
+      const t = this.findTask(taskId);
+      if (t?.host && t.provider === 'codex' && l.turnActive && t !== this.store.data.mainAgent) {
+        t.onDaemon = { host: t.host, since: now() };
+        t.summary = `Working on ${t.host} while the app is closed.`;
+        this.store.save();
+        await l.session.close().catch(() => {});
+        continue;
+      }
       // An agent at work on an SSH host keeps working there: its run is left, and picked up when the app is back.
       if (this.leaveRunning(taskId, l)) continue;
+      if (this.leadOnHost(taskId)) leads.push([taskId, l]);
+      else await l.session.close().catch(() => {});
+    }
+    // A research's lead on a host with agents still at work there is left too, between turns: the research
+    // runtime there tells it what goes wrong with them while the app is away.
+    for (const [taskId, l] of leads) {
+      const place = this.researchPlace(this.findTask(taskId)!);
+      const busy = !!place && taskIdsOf(this.researchGet(place.id) ?? ({ nodes: [] } as unknown as ResearchDoc)).some((id) => id !== taskId && !!this.findTask(id)?.awayRun);
+      if (busy && this.leaveRunning(taskId, l, true)) continue;
       await l.session.close().catch(() => {});
     }
+    // What the runtimes look after from now on (the runs just left).
+    await Promise.race([this.syncRuntimes(false), new Promise((r) => setTimeout(r, 5000))]).catch(() => {});
+    // The links go with the app: from now on each runtime acts on its own.
+    for (const link of this.runtimeLinks.values()) link.close();
+    this.runtimeLinks.clear();
     // CLIs on hosts run detached from their connection: their stops have to reach the host before we go.
     await settleStops();
     this.store.flush();
@@ -645,9 +733,9 @@ export class Workspace {
    * The app quits: an agent working on an SSH host (a turn under way, or a request it waits on) is left
    * running there instead of being stopped. Returns whether it was.
    */
-  private leaveRunning(taskId: string, l: LiveSession): boolean {
+  private leaveRunning(taskId: string, l: LiveSession, idle = false): boolean {
     const task = this.findTask(taskId);
-    if (!task?.host || task === this.store.data.mainAgent || !(l.turnActive || this.hasOpenNative(taskId)) || !l.session.leave) return false;
+    if (!task?.host || task === this.store.data.mainAgent || !(idle || l.turnActive || this.hasOpenNative(taskId)) || !l.session.leave) return false;
     const protocol = protocolOf(task.provider);
     if (!protocol) return false;
     const run = l.session.leave();
@@ -658,7 +746,12 @@ export class Workspace {
       const ev = readLine(protocol, line);
       if (ev?.kind === 'request' && !run.answered.includes(ev.request.key.slice(ev.request.key.indexOf(':') + 1)) && !pending.some((x) => x.key === ev.request.key)) pending.push({ key: ev.request.key, line });
     }
-    task.awayRun = { host: task.host, runId: run.runId, offset: run.offset, protocol, since: now(), ...(pending.length ? { pending } : {}) };
+    task.awayRun = { host: task.host, runId: run.runId, offset: run.offset, protocol, since: now(), ...(pending.length ? { pending } : {}), ...(idle && !l.turnActive ? { idle: true } : {}) };
+    if (task.awayRun.idle) {
+      // Between turns: nothing to show; picked up quietly when the app is back (unless it was given a turn).
+      this.store.save();
+      return true;
+    }
     task.status = 'running';
     task.summary = `Working on ${task.host} while the app is closed.`;
     // Its requests were for this session; they are asked again from the run when the app is back.
@@ -666,6 +759,35 @@ export class Workspace {
     this.appendSystem(taskId, `The app was closed; ${task.alias} kept working on ${task.host}.`);
     this.store.save();
     return true;
+  }
+
+  /**
+   * A Codex agent left at work in its host's daemon: connected again (its thread resumed). Still at work, its turn
+   * goes on here (and what waits on an answer is asked again); finished meanwhile, it says so.
+   */
+  private async backFromDaemon(taskId: string): Promise<void> {
+    const task = this.findTask(taskId);
+    const left = task?.onDaemon;
+    if (!task || !left) return;
+    try {
+      await this.connect(taskId, true);
+    } catch (error) {
+      task.summary = `Working on ${left.host}; not reachable now (${clip((error as Error).message, 80)}).`;
+      this.changed();
+      // Tried again in a while (the host down, the network gone).
+      setTimeout(() => void this.backFromDaemon(taskId), 30_000).unref?.();
+      return;
+    }
+    task.onDaemon = undefined;
+    if (this.live.get(taskId)?.turnActive) task.status = 'running';
+    else {
+      task.status = 'done';
+      task.summary = `${task.alias} finished on ${left.host} while the app was closed.`;
+      task.updatedAt = now();
+      this.appendSystem(taskId, task.summary);
+    }
+    this.store.save();
+    this.changed();
   }
 
   /** Reads an agent's run left on its host: what it did, what it asks, and whether its turn ended. */
@@ -694,13 +816,30 @@ export class Workspace {
       const ev = line.trim() ? readLine(away.protocol, line) : undefined;
       if (ev?.kind === 'request' && !(away.pending ?? []).some((x) => x.key === ev.request.key)) (away.pending ??= []).push({ key: ev.request.key, line });
     }
+    // A turn that ended may be followed by another (the research runtime there told it to carry on, or told the
+    // lead something): it is over when its last turn is.
+    let ended: { ok: boolean; text?: string } | undefined;
+    let worked = false;
+    // Calls the research runtime there answered while the app was away are not a stop.
+    const answered = read.events.some((e) => e.kind === 'blocked' && e.key) ? await runAnswered(this.runnerFor(away.host), away.runId).catch(() => new Set<string>()) : new Set<string>();
     for (const e of read.events) {
-      if (e.kind === 'activity') task.summary = `On ${away.host}: ${e.text}`;
+      if (e.kind === 'activity') (task.summary = `On ${away.host}: ${e.text}`), (ended = undefined), (worked = true);
+      else if (e.kind === 'request') (ended = undefined), (worked = true);
+      else if (e.kind === 'blocked' && e.key && answered.has(e.key)) (ended = undefined), (worked = true);
       else if (e.kind === 'blocked') return void this.finishAway(taskId, 'blocked', e.what);
-      else if (e.kind === 'done') return void this.finishAway(taskId, e.ok ? 'done' : 'failed', e.text);
+      else if (e.kind === 'done') ended = e;
+    }
+    // (Left between turns and given one meanwhile, it did work: connected again like any agent that did.)
+    if (ended) return void this.finishAway(taskId, away.idle && ended.ok && !worked ? 'idle' : ended.ok ? 'done' : 'failed', ended.text);
+    if (worked && away.idle) {
+      // Given a turn while the app was away: watched like any agent left at work.
+      away.idle = undefined;
+      task.status = 'running';
     }
     this.askAway(task);
     if (state.exit !== null) return void this.finishAway(taskId, 'exited', `exit ${state.exit}`);
+    // Left between turns and still between them: nothing happened; taken back.
+    if (away.idle) return void this.finishAway(taskId, 'idle');
     this.store.save();
     this.changed();
     again(this.opts.awayPollMs ?? 10_000);
@@ -740,7 +879,7 @@ export class Workspace {
    * answer, the user interrupted it): it is stopped there, and the agent connected again as usual, which brings
    * what it did into the conversation. Messages sent meanwhile go then.
    */
-  private async finishAway(taskId: string, why: 'done' | 'failed' | 'blocked' | 'exited' | 'gone' | 'interrupted', detail?: string): Promise<void> {
+  private async finishAway(taskId: string, why: 'done' | 'failed' | 'blocked' | 'exited' | 'gone' | 'interrupted' | 'idle', detail?: string): Promise<void> {
     const task = this.findTask(taskId);
     const away = task?.awayRun;
     if (!task || !away) return;
@@ -757,7 +896,14 @@ export class Workspace {
       exited: `${task.alias}'s CLI on ${away.host} ended (${detail ?? 'exited'}).`,
       gone: `${task.alias}'s run on ${away.host} is gone (the host was restarted or it was cleaned up).`,
       interrupted: `Stopped ${task.alias}'s work on ${away.host}.`,
+      idle: '',
     };
+    if (why === 'idle') {
+      // Left between turns, nothing to tell: connected again as usual when used.
+      task.status = 'disconnected';
+      this.changed();
+      return;
+    }
     task.status = why === 'done' ? 'done' : why === 'failed' ? 'failed' : 'disconnected';
     task.summary = note[why];
     task.updatedAt = now();
@@ -973,7 +1119,7 @@ export class Workspace {
           nameSource: ref.name ? 'user' : 'auto',
           title: ref.title?.trim() || ids.alias,
           status: 'disconnected',
-          summary: 'Taken up again from the research. Send a message to continue.',
+          summary: 'Taken up again from the team. Send a message to continue.',
           session: { nativeSessionId: ref.id, integrationMode: 'resumed' },
           keepsOriginalFolder: true,
         });
@@ -1145,6 +1291,11 @@ export class Workspace {
     const wanted = aspect?.provider ?? doc?.policy?.provider;
     if (wanted && this.opts.adapters[wanted]) return wanted;
     const onlyMock = Object.keys(this.opts.adapters).every((k) => k === 'mock');
+    // Else the user's preferred CLI (as for any new agent), not always Claude Code first.
+    if (!this.opts.demo && !onlyMock) {
+      const preferred = this.preferredProvider();
+      if (preferred && this.opts.adapters[preferred]) return preferred;
+    }
     const order: AgentProvider[] = this.opts.demo || onlyMock ? ['mock', 'claude', 'codex'] : ['claude', 'codex'];
     const p = order.find((x) => this.opts.adapters[x] && (x === 'mock' || this.capabilities.find((c) => c.provider === x)?.available));
     if (!p) throw new Error('No signed-in Claude Code or Codex to start an agent.');
@@ -1191,6 +1342,18 @@ export class Workspace {
   }
 
   /** The agent's place in its project's research, if it has one: which research, and as what. */
+  /** An agent working inside a team other than its lead (the coordinator reaches it through the lead). */
+  teamWorker(taskId: string): { team: string; lead?: string } | undefined {
+    const task = this.findTask(taskId);
+    if (!task || task === this.store.data.mainAgent) return undefined;
+    const place = this.researchPlace(task);
+    if (!place || place.role === 'lead') return undefined;
+    const doc = this.researchGet(place.id);
+    if (!doc) return undefined;
+    const lead = doc.leadTaskId ? this.findTask(doc.leadTaskId) : undefined;
+    return { team: doc.title, ...(lead ? { lead: lead.alias } : {}) };
+  }
+
   private researchPlace(task: Task): { id: string; role: 'lead' | 'aspect' | 'experiment' } | undefined {
     for (const r of this.researchSummaries()) {
       if (r.projectId !== task.projectId) continue;
@@ -1234,7 +1397,7 @@ export class Workspace {
     const task = await this.createTask({
       projectId: parseResearchId(projectId).projectId,
       provider,
-      title: node.type === 'aspect' ? (zh ? `${node.title}（研究）` : `${node.title} (research)`) : `${aspect?.title ?? ''} · ${node.title}`,
+      title: node.type === 'aspect' ? (zh ? `${node.title}（团队）` : `${node.title} (team)`) : `${aspect?.title ?? ''} · ${node.title}`,
       isolate: opts.isolate,
       researchAgent: true,
       ...(node.type === 'aspect' ? { researchManager: true } : {}),
@@ -1260,7 +1423,7 @@ export class Workspace {
     const task = await this.createTask({
       projectId: parseResearchId(projectId).projectId,
       provider: leadProvider,
-      title: zh ? `${doc.title}（研究负责人）` : `${doc.title} (research lead)`,
+      title: zh ? `${doc.title}（团队负责人）` : `${doc.title} (team lead)`,
       isolate: false,
       researchManager: true,
       ...(parseResearchId(projectId).dir ? { subdir: parseResearchId(projectId).dir } : {}),
@@ -1400,7 +1563,7 @@ export class Workspace {
       task.cwd = target;
       const s = this.currentSession(task);
       if (s) s.cwd = target;
-      this.appendSystem(task.taskId, this.language() === 'zh' ? `已移到研究文件夹 ${target}，对话保留；项目根目录的记忆不再带上。` : `Moved into the research's folder ${target} with its conversation; the project root's memory no longer comes with it.`);
+      this.appendSystem(task.taskId, this.language() === 'zh' ? `已移到团队文件夹 ${target}，对话保留；项目根目录的记忆不再带上。` : `Moved into the team's folder ${target} with its conversation; the project root's memory no longer comes with it.`);
       moved.push(task.alias);
       // Reconnect in its new folder (not warm(): a history refresh would copy the old turns after the note).
       if (live && !task.host) void this.connect(task.taskId, true).catch((error) => this.log('background connect failed', task.taskId, error));
@@ -1478,7 +1641,7 @@ export class Workspace {
         return atRoot ? { ...r, atRoot } : r;
       }),
       projects: d.projects,
-      tasks: withKnownCommands(d.tasks, d.commandsByAccount),
+      tasks: d.tasks,
       sessions: d.sessions,
       // A research agent's request its lead is deciding is the lead's for now, not the user's.
       attention: d.attention.filter((a) => !(a.state === 'open' && a.delegatedTo)),
@@ -1508,10 +1671,512 @@ export class Workspace {
       codexRemote: Object.fromEntries(this.liveRemote().flatMap(([id, r]) => (r.codex ? [[id, r.codex]] : []))),
       // Read from the cached groupings only: nothing is asked of a model to fill it.
       limits: d.limits ?? {},
+      commands: d.commandsByAccount,
       update: this.updateState,
       sessionMaps: d.sessionMaps ?? {},
       workTitles: Object.fromEntries(Object.entries(d.sessionMaps ?? {}).flatMap(([id, g]) => (g.version === GROUPING_VERSION && g.tasks.length ? [[id, g.tasks.at(-1)!.title]] : []))),
+      ...(this.health.size ? { researchHealth: Object.fromEntries(this.health) } : {}),
+      preferredProvider: this.preferredProvider(),
+      monitors: d.monitors ?? [],
+      monitorReadings: Object.fromEntries(this.monitors.readings),
     };
+  }
+
+  // ---------------------------------------------------------------- monitors
+
+  /** Monitors (main/monitors.ts): their commands run on schedule; readings are kept in memory and shown. */
+  readonly monitors = new MonitorRunner({
+    list: () => this.store.data.monitors ?? [],
+    exec: (command, o) => runMonitorCommand(command, o),
+    execBatch: (host, items, timeoutMs) => runMonitorBatch(host, items, timeoutMs),
+    // Reconnecting, or found unreachable: its monitors wait instead of failing.
+    hostDown: (host) => this.reconnects.has(host) || ['unreachable', 'needs_key', 'needs_login', 'unknown_host_key'].includes(this.hostStatus.get(host)?.ssh ?? ''),
+    onReading: () => {
+      this.shown();
+      this.saveReadingsSoon();
+    },
+    onAlert: (m, alert, reading) => {
+      this.monitorAlert(m, alert, reading);
+      // Kept at once: after a restart the same alert is not given again.
+      this.saveReadings();
+    },
+  });
+
+  private readingsTimer?: NodeJS.Timeout;
+  /** Readings are kept across restarts (not saved with every reading: once a minute, and on alerts and quitting). */
+  private saveReadingsSoon(): void {
+    if (this.readingsTimer) return;
+    this.readingsTimer = setTimeout(() => this.saveReadings(), 60_000);
+    this.readingsTimer.unref?.();
+  }
+
+  private saveReadings(): void {
+    clearTimeout(this.readingsTimer);
+    this.readingsTimer = undefined;
+    const ids = new Set((this.store.data.monitors ?? []).map((m) => m.id));
+    this.store.data.monitorReadings = Object.fromEntries(Object.entries(this.monitors.persisted()).filter(([id]) => ids.has(id)));
+    this.store.save();
+  }
+
+  /** Shown without saving: a change only the snapshot carries (monitor readings). */
+  private shown(): void {
+    for (const cb of this.changeListeners) cb();
+  }
+
+  private monitorAlert(m: Monitor, alert: MonitorAlert, reading: MonitorReading): void {
+    this.opts.onMonitorAlert?.(m, alert, reading);
+    const task = m.taskId ? this.findTask(m.taskId) : undefined;
+    if (!task || !m.wake) return;
+    // Told to its agent, which can look into it (restart a job that stopped, report one that finished).
+    const main = mainRow(reading.view);
+    const value = main ? `${main.value}${main.max ? `/${main.max}` : ''}${main.unit ? ` ${main.unit}` : ''}` : '';
+    const what: Record<MonitorAlert, string> = {
+      done: 'has finished',
+      stalled: `has not changed for ${m.stallMin} minutes`,
+      failing: `failed ${reading.failures} times in a row`,
+      warn: 'reports a warning',
+      error: 'reports an error',
+    };
+    const detail = [value && `Latest value: ${value}.`, reading.error && `Error: ${reading.error}`, reading.view?.text && `Output:\n${reading.view.text}`].filter(Boolean).join('\n');
+    void this.send(task.taskId, `[Monitor "${m.title}"] It ${what[alert]}.${detail ? `\n${detail}` : ''}\nLook into it if it needs anything; otherwise carry on.`, 'agent').catch((e) => this.log('monitor wake', e));
+  }
+
+  /** Where an agent's monitor runs: its machine and folder. */
+  private monitorPlace(taskId?: string): { host?: string; cwd?: string } {
+    const t = taskId ? this.findTask(taskId) : undefined;
+    if (taskId && !t) throw new Error('No such agent.');
+    return t ? { ...(t.host ? { host: t.host } : {}), cwd: t.cwd } : {};
+  }
+
+  /** Who was asked by the user to set a monitor up, and when ('main': the main agent, for the workspace's own). */
+  private monitorAsks = new Map<string, number>();
+  /** What the user asked an agent for runs without asking back (for a while after they asked). */
+  private askedFor(caller?: string): boolean {
+    const at = caller ? this.monitorAsks.get(caller) : undefined;
+    return !!at && Date.now() - at < 30 * 60_000;
+  }
+
+  /**
+   * "Watch how many queries are done": said to the agent the monitor is for (it knows its job, its files and
+   * its machine). It sets the monitor up with its tools.
+   */
+  async monitorAsk(i: { taskId: string; text: string }): Promise<{ to: string; queued: boolean }> {
+    const target = this.findTask(i.taskId);
+    if (!target) throw new Error('No such agent.');
+    const toMain = target === this.store.data.mainAgent;
+    this.monitorAsks.set(toMain ? 'main' : target.taskId, Date.now());
+    const zh = this.language() === 'zh';
+    const what = i.text.trim();
+    const text = zh ? `添加一个监控（monitor_watch）：${what}` : `Add a monitor (monitor_watch): ${what}`;
+    const queued = ['running', 'starting'].includes(target.status);
+    await this.send(target.taskId, text, 'text');
+    return { to: target.alias, queued };
+  }
+
+  monitorCreate(i: { title: string; command: string; host?: string; cwd?: string; intervalSec?: number; taskId?: string; stallMin?: number; wake?: boolean; by?: 'user' | 'agent'; caller?: string }): Monitor {
+    const place = this.monitorPlace(i.taskId);
+    const by = i.by ?? 'user';
+    const m: Monitor = {
+      id: newMonitorId(),
+      title: i.title.trim().slice(0, 80) || 'Monitor',
+      command: i.command.trim(),
+      ...(i.host ?? place.host ? { host: i.host ?? place.host } : {}),
+      ...(i.cwd ?? place.cwd ? { cwd: i.cwd ?? place.cwd } : {}),
+      intervalSec: Math.max(MIN_INTERVAL_SEC, Math.round(i.intervalSec ?? 30)),
+      ...(i.taskId ? { taskId: i.taskId } : {}),
+      createdBy: by,
+      // What an agent asks to run on a schedule waits for the user's yes, unless the user asked it for one.
+      approved: by === 'user' || this.askedFor(i.caller),
+      ...(i.stallMin !== undefined ? { stallMin: i.stallMin } : {}),
+      ...(i.wake ? { wake: true } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    if (!m.command) throw new Error('A monitor needs a command.');
+    this.store.data.monitors = [...(this.store.data.monitors ?? []), m];
+    this.changed();
+    if (m.approved) void this.monitors.runOne(m);
+    return m;
+  }
+
+  monitorUpdate(id: string, patch: Partial<Pick<Monitor, 'title' | 'command' | 'host' | 'cwd' | 'intervalSec' | 'paused' | 'approved' | 'stallMin' | 'wake' | 'pinned' | 'onCard'>>, by: 'user' | 'agent' = 'user', caller?: string): Monitor {
+    const m = (this.store.data.monitors ?? []).find((x) => x.id === id);
+    if (!m) throw new Error('No such monitor.');
+    const commandChanged = (patch.command !== undefined && patch.command.trim() !== m.command) || ('host' in patch && patch.host !== m.host) || ('cwd' in patch && patch.cwd !== m.cwd);
+    Object.assign(m, patch);
+    if (patch.title !== undefined) m.title = patch.title.trim().slice(0, 80) || m.title;
+    if (patch.command !== undefined) m.command = patch.command.trim();
+    if (patch.intervalSec !== undefined) m.intervalSec = Math.max(MIN_INTERVAL_SEC, Math.round(patch.intervalSec));
+    for (const k of ['host', 'cwd'] as const) if (k in patch && !patch[k]) delete m[k];
+    // An agent changing what runs asks again; the reading starts over with a new command.
+    if (commandChanged) {
+      if (by === 'agent' && !this.askedFor(caller)) m.approved = false;
+      this.monitors.forget(m.id);
+    }
+    this.changed();
+    if (m.approved && !m.paused && (commandChanged || patch.approved)) void this.monitors.runOne(m);
+    return m;
+  }
+
+  /** The order the user dragged them into (ids not listed keep their place after these). */
+  monitorReorder(ids: string[]): void {
+    const all = this.store.data.monitors ?? [];
+    const rank = new Map(ids.map((id, n) => [id, n]));
+    this.store.data.monitors = [...all].sort((a, b) => (rank.get(a.id) ?? ids.length + all.indexOf(a)) - (rank.get(b.id) ?? ids.length + all.indexOf(b)));
+    this.changed();
+  }
+
+  monitorDelete(id: string): void {
+    this.store.data.monitors = (this.store.data.monitors ?? []).filter((m) => m.id !== id);
+    this.monitors.forget(id);
+    this.changed();
+  }
+
+  async monitorRunNow(id: string): Promise<MonitorReading> {
+    const m = (this.store.data.monitors ?? []).find((x) => x.id === id);
+    if (!m) throw new Error('No such monitor.');
+    if (!m.approved) throw new Error('Allow this monitor first.');
+    return this.monitors.runOne(m);
+  }
+
+  /** A command tried before it is saved: what it prints, as it would show. */
+  async monitorTry(i: { command: string; host?: string; cwd?: string; taskId?: string }): Promise<{ ok: boolean; view?: MonitorView; error?: string }> {
+    const place = this.monitorPlace(i.taskId);
+    const r = await runMonitorCommand(i.command, { host: i.host ?? place.host, cwd: i.cwd ?? place.cwd, timeoutMs: 20_000 });
+    const ok = r.code === 0;
+    return { ok, ...(r.stdout.trim() || ok ? { view: parseMonitorOutput(r.stdout.slice(-64 * 1024)) } : {}), ...(ok ? {} : { error: (r.stderr.trim() || `Exited with ${r.code}`).slice(0, 500) }) };
+  }
+
+  /** Monitors of an agent (by its tools). */
+  monitorsOf(taskId: string): Monitor[] {
+    return (this.store.data.monitors ?? []).filter((m) => m.taskId === taskId);
+  }
+
+  // ---------------------------------------------------------------- research health
+
+  /** Each research agent's problem found by the checks, until it works again (shown on its node). */
+  private health = new Map<string, { kind: HealthKind; detail: string; at: string }>();
+  private healthTimer?: NodeJS.Timeout;
+  private healthBusy = false;
+  /** The research runtime on each host (this run of the app): started, linked, with its tools' bridge there. */
+  private runtimes = new Map<string, Promise<{ bridge: string }>>();
+  private runtimeLinks = new Map<string, RuntimeLink>();
+  private shuttingDown = false;
+
+  /**
+   * A host's research runtime, ready: started (with this version), linked to this app (the research tools the
+   * agents there call through it are run here while the app is connected), and the tools' MCP bridge put there.
+   * Tried again on the next use after a failure (a host down now, a node fetched later).
+   */
+  private hostResearch(host: string): Promise<{ bridge: string }> {
+    let p = this.runtimes.get(host);
+    if (!p) {
+      const bundle = runtimeBundle(this.opts.runtimeDir);
+      if (!bundle) return Promise.reject(new Error('The research runtime is not built.'));
+      const runner = this.runnerFor(host);
+      p = (async () => {
+        const at = await ensureRuntimeAt(runner, bundle);
+        const bridge = await ensureBridge(runner);
+        this.linkRuntime(host, runner, at);
+        return { bridge };
+      })();
+      p.catch(() => this.runtimes.delete(host));
+      this.runtimes.set(host, p);
+    }
+    return p;
+  }
+
+  /** The link to a host's runtime: kept while the app runs, made again a little after it ends. */
+  private linkRuntime(host: string, runner: RemoteRunner, at: { node: string; file: string }): void {
+    this.runtimeLinks.get(host)?.close();
+    const link = linkRuntime(runner, at, (method, params) => this.answerRuntime(method, params));
+    this.runtimeLinks.set(host, link);
+    void link.ended.then(() => {
+      if (this.runtimeLinks.get(host) !== link || this.shuttingDown) return;
+      this.runtimeLinks.delete(host);
+      this.runtimes.delete(host);
+      setTimeout(() => !this.shuttingDown && void this.hostResearch(host).catch(() => {}), 10_000).unref?.();
+    });
+  }
+
+  /** What a host's runtime asks of the app: an agent's research tools, and its calls to them. */
+  private async answerRuntime(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const taskId = String(params.task ?? '');
+    if (!this.findTask(taskId)) throw new Error('This agent is not known to the app.');
+    // Its research tools, and its monitor tools (answered here: monitors run from the app).
+    const tools = [...researchTools(this, { kind: 'agent', taskId }), ...monitorTools(this, { kind: 'agent', taskId })];
+    if (method === 'tools') return tools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) }));
+    if (method !== 'call') throw new Error(`Unknown request ${method}.`);
+    const name = String(params.name ?? '');
+    const tool = tools.find((t) => t.name === name || name.endsWith(`_${t.name}`) || name.endsWith(`__${t.name}`));
+    if (!tool) return { text: `Unknown tool: ${name}`, isError: true };
+    const parsed = tool.schema.safeParse(params.arguments ?? {});
+    if (!parsed.success) return { text: `Invalid arguments: ${parsed.error.message}`, isError: true };
+    try {
+      return { text: await tool.run(parsed.data as Record<string, unknown>) };
+    } catch (error) {
+      return { text: (error as Error).message || String(error), isError: true };
+    }
+  }
+
+  private healthConfig(): HealthConfig {
+    return { ...HEALTH_DEFAULTS, ...this.opts.health?.config };
+  }
+
+  /** A research's lead working on an SSH host. */
+  private leadOnHost(taskId: string): boolean {
+    const t = this.findTask(taskId);
+    return !!t?.host && this.researchPlace(t)?.role === 'lead';
+  }
+
+  /** Each research and where it is: its host (or undefined: this computer), its folder there, its lead. */
+  private healthResearches(): Array<{ id: string; projectId: string; host?: string; dir: string; lead?: string; taskIds: string[] }> {
+    return this.researchSummaries().flatMap((r) => {
+      const p = this.store.data.projects.find((x) => x.projectId === r.projectId);
+      if (!p) return [];
+      const doc = this.researchGet(r.id);
+      const dir = r.dir ? (p.host ? `${p.rootPath.replace(/\/+$/, '')}/${r.dir}` : join(p.rootPath, r.dir)) : p.rootPath;
+      return [{ id: r.id, projectId: r.projectId, ...(p.host ? { host: p.host } : {}), dir, ...(doc?.leadTaskId ? { lead: doc.leadTaskId } : {}), taskIds: r.taskIds }];
+    });
+  }
+
+  /**
+   * One round of health checks. A research on this computer is checked here; one on an SSH host by the research
+   * runtime there (started if need be, told which runs to look after), whose findings are read back. Problems are
+   * shown on the agents' nodes, and what nobody has dealt with yet is told to the research's lead.
+   */
+  async checkHealth(): Promise<void> {
+    if (this.healthBusy) return;
+    this.healthBusy = true;
+    try {
+      const all = this.healthResearches();
+      // Here: a research on this computer, and the Codex agents of one on a host (they run in Codex's daemon there,
+      // which the app follows while it is connected; the runtime there follows them when the app is away).
+      for (const r of all) {
+        const found = this.localFindings(r, !!r.host);
+        if (found.length || !r.host) this.handleFindings(r, found, false);
+      }
+      await this.syncRuntimes(true);
+    } catch (error) {
+      this.log('health check failed', error);
+    } finally {
+      this.healthBusy = false;
+    }
+  }
+
+  /**
+   * The research runtimes on hosts: started there, told which runs to look after, and (`read`) what they found
+   * read back. Before quitting it only tells them (the runs being left).
+   */
+  private async syncRuntimes(read: boolean): Promise<void> {
+    const byHost = new Map<string, ReturnType<Workspace['healthResearches']>>();
+    for (const r of this.healthResearches()) if (r.host) byHost.set(r.host, [...(byHost.get(r.host) ?? []), r]);
+    const bundle = runtimeBundle(this.opts.runtimeDir);
+    if (!bundle) return;
+    await Promise.all(
+      [...byHost].map(async ([host, researches]) => {
+        const runner = this.runnerFor(host);
+        try {
+          await this.hostResearch(host);
+        } catch (error) {
+          this.log('research runtime not started', host, error);
+          return;
+        }
+        if (read) await this.takeOver(host, runner).catch((error) => this.log('research runtime take over', host, error));
+        await writeWatch(runner, this.watchFile(researches)).catch((error) => this.log('research runtime watch', host, error));
+        if (!read) return;
+        const offsets = (this.store.data.healthOffsets ??= {});
+        const got = await readHealth(runner, researches.map((r) => ({ dir: r.dir, offset: offsets[`${host}\u0000${r.dir}`] ?? 0 }))).catch(() => []);
+        for (const g of got) {
+          const r = researches.find((x) => x.dir === g.dir);
+          offsets[`${host}\u0000${g.dir}`] = g.offset;
+          if (r && g.findings.length) this.handleFindings(r, g.findings, true);
+        }
+        this.store.save();
+      }),
+    );
+  }
+
+  /**
+   * What the research runtime on a host did while the app was away, taken over now: agents it started become
+   * agents here (watched in their runs until their turn ends, then connected as usual), agents it started again
+   * go on here; what only the app can do (switching an agent's CLI, the lead going hands-on) is done; the lead is
+   * told what happened.
+   */
+  private async takeOver(host: string, runner: RemoteRunner): Promise<void> {
+    const { launched, inbox } = await takeRuntimeState(runner);
+    if (!launched.length && !inbox.length) return;
+    const zh = this.language() === 'zh';
+    const notes = new Map<string, string[]>();
+    const say = (researchId: string, line: string) => notes.set(researchId, [...(notes.get(researchId) ?? []), line]);
+    const taken: string[] = [];
+    for (const l of launched) {
+      const protocol = protocolOf(l.task.provider);
+      if (!protocol) continue;
+      let task = this.findTask(l.task.taskId);
+      if (task) {
+        // Started again there on its conversation: it goes on in that run, watched until its turn ends.
+        const live = this.live.get(task.taskId);
+        if (live?.turnActive) continue;
+        if (live) {
+          this.live.delete(task.taskId);
+          await live.session.close().catch(() => {});
+        }
+        const s = this.currentSession(task);
+        if (s && l.sessionId && s.nativeSessionId !== l.sessionId) s.nativeSessionId = l.sessionId;
+      } else {
+        // Started there for a node: an agent here now, under the name it was given (unless it is taken).
+        const free = !aliasProblem(l.task.alias, this.store.data.tasks, l.task.taskId);
+        task = this.addTask(
+          { taskId: l.task.taskId, alias: free ? l.task.alias : this.newTaskIds().alias },
+          {
+            projectId: l.task.projectId,
+            provider: l.task.provider,
+            host,
+            cwd: l.task.cwd,
+            ...(l.task.worktree ? { worktree: l.task.worktree } : {}),
+            name: l.task.name,
+            title: l.task.title,
+            status: 'running',
+            summary: zh ? `在 ${host} 上开始的（桌面端不在时）` : `Started on ${host} while the app was away`,
+            ...(l.sessionId ? { session: { nativeSessionId: l.sessionId, integrationMode: 'resumed' as const } } : {}),
+          },
+        );
+        task.researchAgent = true;
+        say(l.researchId, zh ? `开了 ${task.alias}（${task.name}）` : `started ${task.alias} (${task.name})`);
+      }
+      taken.push(l.runId || l.sessionId);
+      task.status = 'running';
+      if (!l.runId) {
+        // A Codex thread in its daemon there: connected again here (its turn comes along live).
+        task.onDaemon = { host, since: l.createdAt };
+        setTimeout(() => void this.backFromDaemon(task!.taskId), 0);
+        continue;
+      }
+      task.awayRun = { host, runId: l.runId, offset: 0, protocol, since: l.createdAt };
+      setTimeout(() => void this.watchAway(task!.taskId), 0);
+    }
+    for (const item of inbox) {
+      const t = this.findTask(item.taskId);
+      if (!t) continue;
+      try {
+        if (item.kind === 'switch' && item.provider) {
+          await this.researchSwitchAgent(item.researchId, item.taskId, item.provider);
+          say(item.researchId, zh ? `${t.alias} 换到了 ${providerName(item.provider)}` : `moved ${t.alias} to ${providerName(item.provider)}`);
+        } else if (item.kind === 'hands_on') {
+          this.researchHandsOn(item.taskId, !!item.on);
+          say(item.researchId, zh ? `${t.alias} ${item.on ? '开始亲自动手' : '不再亲自动手'}` : `${t.alias} ${item.on ? 'now works hands-on' : 'no longer works hands-on'}`);
+        } else if (item.kind === 'ask_user') say(item.researchId, zh ? `${t.alias} 的一个权限请求留给了用户` : `left a permission request of ${t.alias} for the user`);
+      } catch (error) {
+        this.log('research runtime inbox', item, error);
+      }
+    }
+    await clearRuntimeState(runner, taken, inbox.length);
+    for (const [researchId, lines] of notes) {
+      const lead = this.researchGet(researchId)?.leadTaskId;
+      if (lead && this.findTask(lead)) this.appendSystem(lead, (zh ? '桌面端不在时，团队在主机上：' : 'While the app was away, the team on the host: ') + lines.join(zh ? '；' : '; '));
+    }
+    this.store.save();
+    this.changed();
+  }
+
+  /** What a host's runtime looks after: its researches' agents there, with their runs and sessions. */
+  private watchFile(researches: ReturnType<Workspace['healthResearches']>): WatchFile {
+    const d = this.store.data;
+    return {
+      version: 1,
+      language: this.language() === 'zh' ? 'zh' : 'en',
+      config: this.healthConfig(),
+      ...(researches[0]?.host ? { host: researches[0].host } : {}),
+      aliases: d.tasks.map((t) => t.alias),
+      defaults: { permissionMode: d.settings.permissionMode ?? 'auto' },
+      researches: researches.map((r) => ({
+        id: r.id,
+        dir: r.dir,
+        projectId: r.projectId,
+        project: d.projects.find((p) => p.projectId === r.projectId)?.name ?? r.projectId,
+        ...(parseResearchId(r.id).dir ? { sub: parseResearchId(r.id).dir } : {}),
+        usage: (() => {
+          try {
+            return this.researchUsage(r.id);
+          } catch {
+            return undefined;
+          }
+        })(),
+        agents: [...new Set([...(r.lead ? [r.lead] : []), ...r.taskIds])].flatMap((taskId) => {
+          const t = this.findTask(taskId);
+          const protocol = t ? protocolOf(t.provider) : undefined;
+          if (!t || !protocol || t.host !== r.host) return [];
+          const runId = this.live.get(taskId)?.session.run?.()?.runId ?? t.awayRun?.runId;
+          const sessionId = this.currentSession(t)?.nativeSessionId;
+          return [{ taskId, alias: t.alias, protocol, ...(runId ? { runId } : {}), ...(sessionId ? { sessionId } : {}), ...(taskId === r.lead ? { lead: true } : {}), task: { ...t, awayRun: undefined, memorySeen: undefined, injectedMemoryIds: undefined, subtasks: undefined, usage: undefined } }];
+        }),
+      })),
+    };
+  }
+
+  /** The checks for a research on this computer, from what the app knows of its agents. */
+  private localFindings(r: { id: string; lead?: string; taskIds: string[] }, codexOnHost = false): HealthFinding[] {
+    const cfg = this.healthConfig();
+    const nowMs = Date.now();
+    const out: HealthFinding[] = [];
+    for (const taskId of r.taskIds) {
+      const t = this.findTask(taskId);
+      if (!t || taskId === r.lead) continue;
+      if (codexOnHost ? !(t.host && t.provider === 'codex') : !!t.host) continue;
+      const items = this.store.transcript(taskId);
+      const lastOutputAt = Math.max(Date.parse(t.updatedAt) || 0, Date.parse(items.at(-1)?.createdAt ?? '') || 0);
+      // (One passed to the lead is the lead's to answer, and reaches the user by itself if it does not.)
+      const asks = this.store.data.attention.filter((a) => a.taskId === taskId && a.state === 'open' && a.kind !== 'completion' && a.kind !== 'error' && !a.delegatedTo);
+      let look: AgentLook | undefined;
+      if (t.status === 'failed' && !this.retries.has(taskId) && !planLimited(t.lastError ?? '')) look = { phase: 'failed', lastOutputAt: Date.parse(t.statusSince ?? t.updatedAt) || nowMs, ...(t.lastError ? { text: clip(t.lastError, 300) } : {}) };
+      else if (asks.length) look = { phase: 'waiting', lastOutputAt: Math.min(...asks.map((a) => Date.parse(a.createdAt) || nowMs)), text: clip(asks[0].headline, 200), requestKey: asks[0].id };
+      else if ((t.status === 'running' || t.status === 'starting') && this.live.has(taskId)) look = { phase: 'working', lastOutputAt };
+      if (!look) continue;
+      const judged = judgeAgent(look, nowMs, cfg);
+      if (judged) out.push({ at: new Date(nowMs).toISOString(), researchId: r.id, taskId, alias: t.alias, kind: judged.kind, detail: judged.detail, key: judged.key, by: 'app' });
+    }
+    return out;
+  }
+
+  /**
+   * Findings for a research: each shown on its agent's node; told to the lead (one message), unless already dealt
+   * with: on a host while the app was away (the runtime told the agent to carry on, or the lead), which goes into
+   * the lead's conversation as a note instead. Each problem once.
+   */
+  private handleFindings(r: { id: string; host?: string; dir: string; lead?: string }, findings: HealthFinding[], fromHost: boolean): void {
+    const reported = (this.store.data.healthReported ??= {});
+    const fresh = findings.filter((f) => {
+      const seen = (reported[f.taskId] ??= []);
+      if (!fromHost && seen.includes(f.key)) return false;
+      if (!seen.includes(f.key)) seen.push(f.key);
+      if (seen.length > 20) seen.splice(0, seen.length - 20);
+      return true;
+    });
+    if (!fresh.length) return;
+    for (const f of fresh) if (this.findTask(f.taskId)) this.health.set(f.taskId, { kind: f.kind, detail: f.detail, at: f.at });
+    if (!fromHost && !r.host) {
+      try {
+        mkdirSync(join(r.dir, '.research'), { recursive: true });
+        appendFileSync(join(r.dir, '.research', 'health.jsonl'), fresh.map((f) => `${JSON.stringify(f)}\n`).join(''));
+      } catch {
+        /* the folder is gone */
+      }
+    }
+    this.store.save();
+    this.changed();
+    const lead = r.lead && this.findTask(r.lead) ? r.lead : undefined;
+    if (!lead) return;
+    const zh = this.language() === 'zh';
+    const handled = fresh.filter((f) => f.action);
+    if (handled.length)
+      this.appendSystem(
+        lead,
+        (zh ? '桌面端不在时的健康检查：' : 'Health checks while the app was away: ') +
+          handled.map((f) => `${f.alias} — ${f.detail}${f.action === 'continued' ? (zh ? '（已让它接着做）' : ' (told to carry on)') : zh ? '（已告诉负责人）' : ' (lead told)'}`).join('; '),
+      );
+    // What nobody has dealt with: a passing error on a connected agent is retried by the app itself.
+    const open = fresh.filter((f) => !f.action && !(f.kind === 'failed' && fromHost && transientKind(f.detail)));
+    if (open.length) void this.send(lead, leadReport(open, zh ? 'zh' : 'en', false), 'text', { keepAsks: true }).catch(() => {});
   }
 
   transcript(taskId: string): TranscriptItem[] {
@@ -1595,7 +2260,9 @@ export class Workspace {
   /** A new agent's id and alias, taken when its caller first needs them (create names a worktree after the id). */
   private newTaskIds(): { taskId: string; alias: string } {
     const d = this.store.data;
-    const alias = aliasFor(d.aliasCounter++, d.settings.language);
+    const used = new Set(d.tasks.map((t) => t.alias));
+    let alias = aliasFor(d.aliasCounter++, d.settings.language);
+    for (let i = 0; used.has(alias) && i < 1000; i++) alias = aliasFor(d.aliasCounter++, d.settings.language);
     return { taskId: `t-${randomUUID().slice(0, 8)}`, alias };
   }
 
@@ -1693,6 +2360,8 @@ export class Workspace {
     researchAgent?: boolean;
     /** Images that go with the first instruction (the main agent passing on the user's). */
     images?: ImageRef[];
+    /** Optional per-task permission mode applied before the first instruction runs. */
+    permissionMode?: PermissionMode;
   }): Promise<Task> {
     const project = this.project(args.projectId);
     if (!this.opts.adapters[args.provider]) throw new Error(`Provider ${args.provider} is not available.`);
@@ -1700,6 +2369,7 @@ export class Workspace {
     if (args.model && !(await this.modelsFor(args.provider, project.host)).some((model) => model.id === args.model)) {
       throw new Error('The selected model is no longer available.');
     }
+    if (project.archived) this.restoreArchivedProject(project);
     const ids = this.newTaskIds();
     const { taskId } = ids;
     if (args.subdir && !isResearchDir(args.subdir)) throw new Error(`Not a folder of the project: ${args.subdir}`);
@@ -1741,6 +2411,7 @@ export class Workspace {
     });
     if (args.researchManager) task.researchManager = true;
     if (args.researchAgent || args.researchManager) task.researchAgent = true;
+    if (args.permissionMode) task.permissionMode = args.permissionMode;
     this.changed();
     if (args.instruction?.trim()) {
       const r = await this.send(taskId, args.instruction, 'initial', { images: args.images });
@@ -1799,7 +2470,7 @@ export class Workspace {
       if (sourceTime && (!saved.length || sourceTime > (Date.parse(task.updatedAt) || 0))) task.updatedAt = new Date(sourceTime).toISOString();
       for (const cb of this.transcriptListeners) cb(task.taskId, null);
       const last = [...native].reverse().find((item) => item.role === 'assistant' && item.text.trim());
-      if (last) task.summary = summaryFor(last.text);
+      if (!saved.length && last) task.summary = summaryFor(last.text);
       this.changed();
     }
     return native;
@@ -2063,9 +2734,48 @@ export class Workspace {
    */
   private touched(t: Task, unarchive = true): void {
     t.lastUserActivityAt = now();
-    if (unarchive) t.setAside = undefined;
+    if (unarchive) {
+      t.setAside = undefined;
+      const p = this.store.data.projects.find((x) => x.projectId === t.projectId);
+      if (p?.archived) this.restoreArchivedProject(p);
+    }
     // An old role name: label the work now that it is in use again.
     if (t.labelStale) this.relabelFromHistory(t);
+  }
+
+  private isProjectArchived(projectId: string): boolean {
+    return !!this.store.data.projects.find((p) => p.projectId === projectId)?.archived;
+  }
+
+  private idleWindowMs(): number {
+    const idleDays = this.store.data.settings.idleAfterDays;
+    return idleDays === undefined ? IDLE_AFTER_MS : idleDays === 0 ? Infinity : idleDays * 86_400_000;
+  }
+
+  /**
+   * Clears `project.archived` and restores each non-set-aside agent's pre-archive activity clock:
+   * agents that were active before `archivedAt` keep their pre-archive recency (not folded into idle
+   * just because time passed while archived), while agents that were already inactive or individually
+   * `setAside` stay inactive / archived.
+   */
+  private restoreArchivedProject(p: Project): void {
+    const archivedAtMs = p.archivedAt ? Date.parse(p.archivedAt) || 0 : 0;
+    p.archived = undefined;
+    p.archivedAt = undefined;
+    if (!archivedAtMs) return;
+    const nowMs = Date.now();
+    if (nowMs <= archivedAtMs) return;
+    const idleMs = this.idleWindowMs();
+    for (const t of this.store.data.tasks) {
+      if (t.projectId !== p.projectId || t.setAside) continue;
+      const lastActive = Math.max(Date.parse(t.lastUserActivityAt ?? t.createdAt) || 0, Date.parse(t.updatedAt) || 0);
+      const ageBeforeArchive = Math.max(0, archivedAtMs - lastActive);
+      // Only preserve recency for agents that were active before the project was archived;
+      // agents that were already inactive (>= idleMs) stay inactive.
+      if (ageBeforeArchive < idleMs) {
+        t.lastUserActivityAt = new Date(nowMs - ageBeforeArchive).toISOString();
+      }
+    }
   }
 
   /**
@@ -2081,6 +2791,10 @@ export class Workspace {
     const t = this.task(taskId);
     if (this.store.data.mainAgent?.taskId === taskId) throw new Error('The main agent cannot be archived.');
     t.setAside = on || undefined;
+    if (!on) {
+      const p = this.store.data.projects.find((x) => x.projectId === t.projectId);
+      if (p?.archived) this.restoreArchivedProject(p);
+    }
     this.changed();
   }
 
@@ -2163,6 +2877,52 @@ export class Workspace {
     if (change.section !== undefined) {
       if (change.section && change.section !== (p.kind ?? 'chat')) p.section = change.section;
       else delete p.section;
+    }
+    this.changed();
+    return p;
+  }
+
+  /**
+   * Archive (or unarchive) an entire project: folds all its agents and teams into the sidebar's
+   * Archived section without stopping running sessions or wiping per-agent `setAside` flags.
+   * On unarchive: preserves each agent's pre-archive active/inactive/setAside state (freezing the
+   * idle clock while archived so previously active agents do not become idle while archived, while
+   * previously inactive or individually archived agents stay inactive / archived).
+   */
+  archiveProject(projectId: string, on: boolean): Project {
+    const p = this.project(projectId);
+    if (on) {
+      if (!p.archived) {
+        p.archived = true;
+        p.archivedAt = now();
+      }
+      this.changed();
+      return p;
+    }
+    if (p.chatArchived) {
+      delete p.chatArchived;
+      if (!p.archived) {
+        this.changed();
+        return p;
+      }
+    }
+    const wasManuallyArchived = !!p.archived;
+    if (wasManuallyArchived) {
+      this.restoreArchivedProject(p);
+    } else {
+      // Auto-archived project (all tasks individually set aside, or all idle past idleAfterDays):
+      // bring it back without disturbing individually set-aside agents unless every agent was set aside.
+      const mine = this.store.data.tasks.filter((t) => t.projectId === projectId);
+      if (mine.length && mine.every((t) => t.setAside)) {
+        for (const t of mine) t.setAside = undefined;
+      }
+      const activeMine = mine.filter((t) => !t.setAside);
+      const idleMs = this.idleWindowMs();
+      const nowMs = Date.now();
+      if (activeMine.length && activeMine.every((t) => nowMs - Math.max(Date.parse(t.lastUserActivityAt ?? t.createdAt) || 0, Date.parse(t.updatedAt) || 0) >= idleMs)) {
+        const latest = [...activeMine].sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))[0];
+        if (latest) latest.lastUserActivityAt = now();
+      }
     }
     this.changed();
     return p;
@@ -2312,12 +3072,16 @@ export class Workspace {
       task.status = 'starting';
       task.lastError = undefined;
     }
+    const isMain = task === this.store.data.mainAgent;
     const injected = this.memoryGiven(task);
     task.injectedMemoryIds = injected.map((m) => m.id);
     task.memorySeen = seenOf(injected);
+    // Keep per-task pins strictly append-only at the conversation tail (never injected into
+    // developerInstructions / systemPrompt) so adding, editing, unpinning, or reconnecting/resuming
+    // a session never mutates token-0 prefix bytes or invalidates the model's KV / prompt cache.
+    if (!isMain && task.pinsSeen === undefined) task.pinsSeen = {};
     this.changed();
 
-    const isMain = task === this.store.data.mainAgent;
     // Peer tools: only for agents the embedding app opted in, and only on the CLIs that take extra tools next to their own.
     const peersOn = !isMain && !!task.peers && (task.provider === 'claude' || task.provider === 'codex' || task.provider === 'mock');
     const instructions = [instructionsFor(task, injected), rewindInstructions(this.store.transcript(taskId))].filter(Boolean).join('\n\n');
@@ -2329,6 +3093,9 @@ export class Workspace {
       await Promise.all(this.researchFiles.ids(task.projectId).map((id) => withTimeout(this.researchFiles.ready(id), RESEARCH_FETCH_MS).catch(() => {})));
     }
     const inResearch = !isMain && this.researchSummaries().some((r) => r.projectId === task.projectId);
+    // On a host: the research tools are an MCP server there, through the research runtime (on that machine, with
+    // the app or without it). Without the runtime there (it could not start), they are served from here as before.
+    const researchMcp = inResearch && task.host ? await this.hostResearch(task.host).then((r) => ({ command: 'python3', args: [r.bridge], env: { AMW_TASK_ID: task.taskId } }), (error) => (this.log('research tools served from the app', task.host, error), undefined)) : undefined;
     // A research's lead and aspect agents hand work out through the research (research_try: agents the page shows
     // and the user can talk to), so they go without the CLI's own hidden sub-agents.
     // (Known from how it was started, or, for a conversation attached later, from its place in the tree.)
@@ -2336,12 +3103,16 @@ export class Workspace {
     // Its place in a research and how it works there, with every connect (an attached conversation never had a brief).
     const place = isMain ? undefined : this.researchPlace(task);
     const doc = place ? this.researchGet(place.id) : null;
+    // Files attached for an agent on a host wait in one folder there, which its CLI may read without asking.
+    const uploads = task.host && !isMain ? await this.uploadsFolderOn(task.host) : undefined;
+    const extraDirs = [...(place && doc?.policy?.extraDirs?.length ? doc.policy.extraDirs : []), ...(uploads ? [uploads] : [])];
     const roleText = place && doc ? roleInstructions(doc, place.role, task.taskId, this.language(), this.researchNotes(place.id)) : undefined;
     const history: TranscriptItem[] = [];
     let replaying = true;
     const session = adapter.createSession(
       {
         cwd: task.cwd,
+        taskId: task.taskId,
         host: task.host,
         title: task.title,
         resumeNativeSessionId: resumeId,
@@ -2352,12 +3123,14 @@ export class Workspace {
           : [roleText, instructions, peersOn ? PEER_TOOLS_NOTE : '', peersOn && task.canDispatch ? DISPATCH_NOTE : ''].filter(Boolean).join('\n\n') || undefined,
         mockScript: task.mockScript,
         model: task.model,
-        reasoningEffort: task.reasoningEffort,
+        effort: task.effort ?? task.reasoningEffort ?? undefined,
         permissionMode: isMain ? 'ask' : this.permissionModeOf(task),
-        tools: isMain ? [...workspaceTools(this), ...researchTools(this, { kind: 'main' })] : undefined,
+        tools: isMain ? [...workspaceTools(this), ...coordinatorTools(this), ...monitorTools(this, { kind: 'main', taskId: task.taskId })] : undefined,
         peerTools: peersOn ? peerTools(this, task) : undefined,
         // In a project with a research, any agent may read the tree; what it may change is decided per call (its place in it).
-        extraTools: inResearch ? researchTools(this, { kind: 'agent', taskId: task.taskId }) : undefined,
+        // Every agent can keep an eye on a long job it started (monitors), here or on its host (served the same way).
+        extraTools: [...(inResearch ? researchTools(this, { kind: 'agent', taskId: task.taskId }) : []), ...monitorTools(this, { kind: 'agent', taskId: task.taskId })],
+        ...(researchMcp ? { researchMcp } : {}),
         ...(manages ? { disallowedTools: ['Agent', 'Task'] } : {}),
         // A research's lead plans and hands work out; it edits files only when the user asked it to (research_hands_on).
         ...(place?.role === 'lead' && !task.handsOn ? { noEdits: true } : {}),
@@ -2365,7 +3138,8 @@ export class Workspace {
         // research's agents never write the CLI's own memory (kept by folder, read by every session there):
         // what holds for the research goes in its memory (research_memory).
         // Folders its research works in besides its own (scratch space on another disk).
-        ...(place && doc?.policy?.extraDirs?.length ? { additionalDirectories: doc.policy.extraDirs } : {}),
+        // and the host's uploads folder (attached files).
+        ...(extraDirs.length ? { additionalDirectories: extraDirs } : {}),
         ...(inResearch ? { denyEdit: ['**/.research/**', ...(task.researchAgent || manages || this.inAnyResearch(task.taskId) ? ['~/.claude/projects/**/memory/**', '~/.claude/**/CLAUDE.md', '~/.codex/**', '~/.gemini/**', '~/.config/opencode/**'] : [])] } : {}),
         skills,
         // As the interactive CLI has them (each use still asks first). The browser is the user's own
@@ -2554,7 +3328,7 @@ export class Workspace {
    * skips dependency and build folders; at most 50,000.
    */
   async searchFiles(taskId: string, query: string): Promise<FileMatch[]> {
-    const task = this.task(taskId);
+    const task = this.previewTarget(taskId);
     const browse = browsePath(query);
     // The main agent has no folder of its own to search; it can still be given a file by its full path (~/ or /) to pass on.
     if (task === this.store.data.mainAgent) return browse && !browse.parent.startsWith('..') ? this.browseFiles(homedir(), undefined, browse.parent, browse.prefix) : [];
@@ -2605,6 +3379,33 @@ export class Workspace {
     const home = homedir();
     const path = !other.host && (file === home || file.startsWith(home + sep)) ? `~${file.slice(home.length)}`.split(sep).join('/') : file;
     return { path, dir: false, name: agentRefName(this.store.data.tasks, other) };
+  }
+
+  /** The uploads folder on each host (chat-uploads), once known. */
+  private uploadsFolders = new Map<string, string>();
+
+  private async uploadsFolderOn(host: string): Promise<string | undefined> {
+    const known = this.uploadsFolders.get(host);
+    if (known) return known;
+    const dir = await uploadsFolder(host);
+    if (dir) this.uploadsFolders.set(host, dir);
+    return dir;
+  }
+
+  /** A file attached to a message for an agent on an SSH host: copied there (chat-uploads); its path there. */
+  async uploadFile(taskId: string, file: { name: string; path?: string; bytes?: Uint8Array }): Promise<string> {
+    const { host } = this.task(taskId);
+    if (!host) throw new Error('Files are uploaded only for agents on SSH hosts.');
+    this.requireHost(host);
+    return uploadChatDocument(host, file);
+  }
+
+  /** An uploaded file taken off a message before it was sent: removed from the host's uploads folder. */
+  async removeUpload(taskId: string, path: string): Promise<void> {
+    const { host } = this.task(taskId);
+    if (!host) return;
+    this.requireHost(host);
+    await removeChatDocument(host, path);
   }
 
   /**
@@ -3005,6 +3806,20 @@ export class Workspace {
       const last = [...carried.items].reverse().find((x) => x.role === 'assistant' && x.text.trim());
       if (last) task.summary = summaryFor(last.text);
     }
+    if (src.pins?.length) {
+      const seen: NonNullable<Task['pinsSeen']> = {};
+      task.pins = src.pins.map((p) => {
+        const nextId = `pin-${randomUUID().slice(0, 8)}`;
+        // Native forks share the parent's conversation history (and KV cache prefix), so pins
+        // already synced in the parent stay marked seen instead of being redundantly re-sent.
+        if (!asText && src.pinsSeen?.[p.id]) seen[nextId] = { ...src.pinsSeen[p.id] };
+        return { ...p, id: nextId };
+      });
+      if (!asText) {
+        task.pinsSeen = seen;
+        if (src.pinsNeedReinject) task.pinsNeedReinject = true;
+      }
+    }
     this.changed();
     if (!asText && src.provider !== 'mock') void this.previewHistory(task, src.provider, forkId);
     const instruction = opts.instruction?.trim();
@@ -3062,7 +3877,7 @@ export class Workspace {
     if (!m) return [];
     const covered = new Map<string, Set<string>>();
     return [...this.store.data.tasks, ...(this.store.data.mainAgent ? [this.store.data.mainAgent] : [])]
-      .filter((t) => !t.setAside && t.memorySeen && this.memoryGiven(t, covered).some((x) => x.id === id) && (!t.memorySeen[id] || t.memorySeen[id].at !== m.updatedAt))
+      .filter((t) => !t.setAside && !this.isProjectArchived(t.projectId) && t.memorySeen && this.memoryGiven(t, covered).some((x) => x.id === id) && (!t.memorySeen[id] || t.memorySeen[id].at !== m.updatedAt))
       .map((t) => ({ taskId: t.taskId, alias: t.alias, idle: t.status !== 'running' && t.status !== 'starting' && !this.hasOpenNative(t.taskId) }));
   }
 
@@ -3154,15 +3969,62 @@ export class Workspace {
       if (busy && live.session.canSteer === false && !opts.interrupt) {
         return { ok: false, taskId, error: 'Wait for the current turn to finish or use Stop & send.' };
       }
-      // A slash command ("/goal …") must reach the CLI as the whole message, or it is read as plain text:
-      // memory updates, `!` output, hand-overs and carried history wait for the next ordinary message.
-      const slash = isSlashCommand(text) && !images && task !== this.store.data.mainAgent;
+      // A known slash command ("/compact", "/review", "/skill-name") must reach the CLI cleanly at position 0,
+      // or the CLI reads it as ordinary text: memory updates, `!` output, open-request notes and carried history
+      // wait for the next ordinary message. Paths like "/tmp is full" match nothing and stay ordinary messages.
+      const matchedCommand =
+        !images && task !== this.store.data.mainAgent
+          ? findSlashCommand(text, commandsFor(this.store.data.commandsByAccount, task) ?? task.commands)
+          : undefined;
+      const slash = !!matchedCommand;
+      const controlCommand = !!matchedCommand && matchedCommand.kind !== 'skill';
       // Memory saved, changed or removed since the session was given its notes reaches it with this message.
       const given = this.memoryGiven(task);
       const delta = memoryDelta(given, task.memorySeen ?? seenOf(given.filter((m) => task.injectedMemoryIds?.includes(m.id))));
       const update = !slash && deltaSize(delta) ? memoryUpdateText(delta) : '';
       if (update) this.appendSystem(taskId, `Memory sent with this message: ${deltaSize(delta)}`, { memoryUpdate: [...delta.added.map((m) => m.body), ...delta.changed.map((m) => m.body), ...delta.removed.map((b) => `✕ ${b}`)] });
-      const item: TranscriptItem = { id: `u-${randomUUID()}`, taskId, role: 'user', text, ...(images ? { images } : {}), via, createdAt: now(), ...(busy ? { delivery: opts.interrupt ? 'interrupt' : 'steer' } : {}) };
+      // Per-task pinned context: re-anchored in full after compaction, or synced incrementally when edited mid-session.
+      // Never prepend harness XML ahead of slash commands (/compact, /model, etc.), and claim pinsSeen/pinsNeedReinject
+      // synchronously before awaiting send() so concurrent sends or mid-turn steers can never inject twice.
+      const isSlash = /^\/[a-zA-Z0-9_-]/.test(text.trim());
+      const activePins = task === this.store.data.mainAgent ? [] : (task.pins ?? []);
+      let pinBlock = '';
+      let pinNotice: { text: string; reason: 'compaction' | 'sync'; items: string[] } | undefined;
+      const prevPinsSeen = task.pinsSeen;
+      const prevPinsNeedReinject = task.pinsNeedReinject;
+      if (!isSlash && task.pinsNeedReinject && activePins.length) {
+        pinBlock = pinsReanchorText(activePins);
+        pinNotice = {
+          text: `Pinned context re-anchored after compaction: ${activePins.length}`,
+          reason: 'compaction',
+          items: activePins.map((p) => p.title),
+        };
+      } else if (!isSlash && task !== this.store.data.mainAgent) {
+        const pDelta = pinsDelta(activePins, task.pinsSeen ?? {});
+        if (pinsDeltaSize(pDelta)) {
+          pinBlock = pinsUpdateText(pDelta);
+          pinNotice = {
+            text: `Pinned context synced with this message: ${pinsDeltaSize(pDelta)}`,
+            reason: 'sync',
+            items: [...pDelta.added.map((p) => p.title), ...pDelta.changed.map((p) => p.title), ...pDelta.removed.map((t) => `✕ ${t}`)],
+          };
+        }
+      }
+      if (pinBlock) {
+        task.pinsSeen = pinsSeenOf(activePins);
+        task.pinsNeedReinject = false;
+      }
+      const item: TranscriptItem = {
+        id: `u-${randomUUID()}`,
+        taskId,
+        role: 'user',
+        text,
+        ...(images ? { images } : {}),
+        ...(matchedCommand ? { slashCommand: { name: matchedCommand.name, ...(matchedCommand.kind ? { kind: matchedCommand.kind } : {}) } } : {}),
+        via,
+        createdAt: now(),
+        ...(busy ? { delivery: opts.interrupt ? 'interrupt' : 'steer' } : {}),
+      };
       this.upsertTranscript(taskId, item);
       task.suggestion = undefined;
       // A new request starts a new set of sub-agents; ones still working (in the background) stay.
@@ -3171,28 +4033,55 @@ export class Workspace {
       // Commands the user ran with `!` since the last message reach the agent with this one.
       const ran = slash ? [] : this.shellOutput.get(taskId) ?? [];
       // The first message of a new chapter carries the hand-over (what is going on now) to the fresh session;
-      // then any memory update, the commands run with `!`, and the message itself.
+      // then any memory update, pinned context sync/re-anchor, commands run with `!`, and the message itself.
       const handover = task === this.store.data.mainAgent ? this.pendingHandover : undefined;
       this.pendingHandover = task === this.store.data.mainAgent ? undefined : this.pendingHandover;
       const openNote = slash ? undefined : this.openRequestNote(task, opts.openRequest);
       // An agent continuing a conversation from another CLI gets it with its first message.
       const carried = slash ? undefined : this.store.data.carried?.[taskId];
       // An agent mentioned by name (@结账页方案, dropped from the sidebar) reaches the CLI as the file its
-      // conversation is in, to read; the conversation here keeps the short name. A slash command goes alone.
+      // conversation is in, to read; the conversation here keeps the short name.
       const message = slash
-        ? text.trim()
-        : [handover, update, ...ran, openNote, await this.expandAgentMentions(task, text)].filter(Boolean).join('\n\n');
-      const delivery = await live.session.send(carried ? conversationCopy(carried, `${CARRY_NOTE}\n\n${message}`) : message, {
-        interrupt: opts.interrupt,
-        ...(images ? { images: images.map((r) => ({ path: this.attachments.path(r.id), mediaType: r.mediaType })) } : {}),
-      });
+        ? await this.expandAgentMentions(task, text.trim())
+        : [handover, update, pinBlock, ...ran, openNote, await this.expandAgentMentions(task, text)].filter(Boolean).join('\n\n');
+      live.slashCommand = controlCommand ? `/${matchedCommand.name}` : undefined;
+      live.slashPrevSummary = controlCommand ? task.summary : undefined;
+      live.slashTurnSawReply = false;
+      live.slashTurnSawFeedback = false;
+      const steerId = busy && !opts.interrupt ? randomUUID() : undefined;
+      let delivery: Delivery;
+      try {
+        delivery = await live.session.send(carried ? conversationCopy(carried, `${CARRY_NOTE}\n\n${message}`) : message, {
+          interrupt: opts.interrupt,
+          ...(steerId ? { steerId } : {}),
+          ...(images ? { images: images.map((r) => ({ path: this.attachments.path(r.id), mediaType: r.mediaType })) } : {}),
+        });
+      } catch (err) {
+        if (pinBlock) {
+          task.pinsSeen = prevPinsSeen;
+          task.pinsNeedReinject = prevPinsNeedReinject;
+        }
+        throw err;
+      }
       if (!slash) this.shellOutput.delete(taskId);
       if (carried) delete this.store.data.carried![taskId];
       if (update) {
         task.memorySeen = seenOf(given);
         task.injectedMemoryIds = given.map((m) => m.id);
       }
+      if (pinNotice) {
+        this.appendSystem(taskId, pinNotice.text, { pinUpdate: { reason: pinNotice.reason, items: pinNotice.items } });
+      }
       if (delivery === 'turn' && item.delivery) this.upsertTranscript(taskId, { ...item, delivery: undefined });
+      else if (delivery === 'steer' && steerId && live.session.cancelSteer) {
+        this.upsertTranscript(taskId, {
+          ...item,
+          delivery: 'steer',
+          steerId,
+          steerPending: true,
+          ...(live.session.flushSteer ? { steerCanFlush: true } : {}),
+        });
+      }
       // A delivered reply answers this task's heuristic asks (not native approvals, which need their own decision),
       // and takes the place of retrying a failed turn.
       for (const a of this.store.data.attention)
@@ -3202,13 +4091,13 @@ export class Workspace {
       this.untrouble(taskId);
       live.turnActive = true;
       if (!this.hasOpenNative(taskId)) task.status = 'running';
-      // Steering adds to the work in progress; the summary keeps describing it.
-      if (delivery !== 'steer') task.summary = `Working on: ${clip(about, 120)}`;
+      // Steering adds to the work in progress; the summary keeps describing it (as does a control slash command).
+      if (delivery !== 'steer' && !controlCommand) task.summary = `Working on: ${clip(about, 120)}`;
       task.updatedAt = now();
       // Everything sent here comes from the user (typed, spoken, the main agent on their behalf).
       this.touched(task);
       // Started without saying what for: this first message is what the task is, and what its label describes.
-      if (!task.title.trim() && delivery !== 'steer') {
+      if (!task.title.trim() && delivery !== 'steer' && !controlCommand) {
         task.title = clip(about.replace(/\s+/g, ' ').trim(), 80);
         if (task.nameSource !== 'user' && text.trim()) this.autoLabel(task, task.title, text);
       }
@@ -3371,15 +4260,18 @@ export class Workspace {
   async setModel(taskId: string, model: string | undefined): Promise<void> {
     const task = this.task(taskId);
     const live = this.live.get(taskId);
-    const resetEffort = task.model !== model && task.reasoningEffort != null;
-    if (resetEffort) await live?.session.setReasoningEffort?.(null);
+    const resetEffort = task.model !== model && (task.effort ?? task.reasoningEffort) != null;
+    if (resetEffort) await live?.session.setEffort?.(undefined);
     try {
       await live?.session.setModel?.(model);
       task.model = model;
       if (!model) task.activeModel = undefined;
       task.updatedAt = now();
     } finally {
-      if (resetEffort) task.reasoningEffort = null;
+      if (resetEffort) {
+        delete task.effort;
+        task.reasoningEffort = null;
+      }
       this.changed();
     }
   }
@@ -3390,10 +4282,17 @@ export class Workspace {
       const models = await this.listModels(taskId);
       const model = task.model ?? task.activeModel;
       const selected = model ? models.find((m) => m.id === model) ?? models.find((m) => m.resolves === model) : models.find((m) => m.isDefault);
-      if (!selected?.reasoningEfforts?.includes(effort)) throw new Error('The selected model does not offer this reasoning effort.');
+      if (!(selected?.efforts ?? selected?.reasoningEfforts)?.includes(effort)) throw new Error('The selected model does not offer this reasoning effort.');
     }
-    await this.live.get(taskId)?.session.setReasoningEffort?.(effort);
-    task.reasoningEffort = effort;
+    await this.setEffort(taskId, effort ?? undefined);
+  }
+
+  async setEffort(taskId: string, effort: string | undefined): Promise<void> {
+    const task = this.task(taskId);
+    const live = this.live.get(taskId);
+    await live?.session.setEffort?.(effort || undefined);
+    task.effort = effort || undefined;
+    task.reasoningEffort = task.effort ?? null;
     task.updatedAt = now();
     this.changed();
   }
@@ -3554,8 +4453,8 @@ export class Workspace {
         if (task.status === 'idle') task.status = live.warm.status;
         return this.changed();
       }
-      // Its start-up (the model, its id, history) is not activity; anything else (a turn of its own) is.
-      quiet = event.type === 'sessionStarted' || event.type === 'model' || (event.type === 'transcriptItem' && !!event.history);
+      // Its start-up (the model, its id, its slash commands, history) is not activity; anything else (a turn of its own) is.
+      quiet = event.type === 'sessionStarted' || event.type === 'model' || event.type === 'commands' || (event.type === 'transcriptItem' && !!event.history);
       if (!quiet) this.claim(taskId, live);
     }
     if (!quiet) task.updatedAt = now();
@@ -3576,14 +4475,30 @@ export class Workspace {
         const images = this.historyImages(event.images, task.host);
         this.upsertTranscript(
           taskId,
-          { id: event.itemId, taskId, role: event.role, text: event.text, ...(images ? { images } : {}), toolLabel: event.toolLabel, toolStatus: event.toolStatus, streaming: false, createdAt: now() },
+          {
+            id: event.itemId,
+            taskId,
+            role: event.role,
+            text: event.text,
+            ...(images ? { images } : {}),
+            ...(event.commandOutput ? { commandOutput: event.commandOutput } : {}),
+            toolLabel: event.toolLabel,
+            toolStatus: event.toolStatus,
+            streaming: false,
+            createdAt: now(),
+          },
           event.tool,
         );
+        if (!event.history) {
+          if (event.role === 'assistant' || event.role === 'tool') live.slashTurnSawReply = true;
+          if (event.commandOutput) live.slashTurnSawFeedback = true;
+        }
         if (event.role === 'assistant' && !event.history) task.summary = summaryFor(event.text);
         if (event.role === 'tool' && !event.history && this.watchSignIn(taskId, event.itemId)) break;
         return this.changedThrottled();
       }
       case 'outputDelta': {
+        if (event.role === 'assistant' || event.role === 'tool') live.slashTurnSawReply = true;
         const items = this.store.transcript(taskId);
         let item = items.find((i) => i.id === event.itemId);
         if (!item) {
@@ -3602,16 +4517,43 @@ export class Workspace {
       case 'model':
         task.activeModel = event.model;
         break;
-      case 'commands':
-        task.commands = event.commands.length ? event.commands : undefined;
-        if (event.commands.length) (this.store.data.commandsByAccount ??= {})[accountKey(task)] = event.commands;
+      case 'commands': {
+        // Kept once per account and project (not on each agent): every agent there lists them, even before its session starts.
+        if (!event.commands.length || task === this.store.data.mainAgent) return;
+        const known = (this.store.data.commandsByAccount ??= {});
+        if (JSON.stringify(known[commandsKey(task)]) === JSON.stringify(event.commands) && known[accountKey(task)]) return;
+        known[commandsKey(task)] = known[accountKey(task)] = event.commands;
         return this.changedThrottled();
+      }
       case 'suggestion':
         task.suggestion = clip(event.text, 500);
         break;
-      case 'usage':
+      case 'usage': {
+        const live = this.live.get(taskId);
+        // Fallback compaction detector for CLIs without explicit compacted events; ignore drops
+        // within 30s of an already-handled compaction so trailing usage ticks never double-inject.
+        const recentlyCompacted = Date.now() - (live?.lastCompactionAt ?? 0) < 30_000;
+        if (!recentlyCompacted && task.pins?.length && detectContextDrop(task.usage?.context, event.context)) {
+          if (live) live.lastCompactionAt = Date.now();
+          task.pinsNeedReinject = true;
+          if (live?.turnActive && live.session.steer) void this.reanchorPinsMidTurn(taskId, live);
+        }
         task.usage = addUsage(task.usage, event);
         return this.changedThrottled();
+      }
+      case 'compacted': {
+        const live = this.live.get(taskId);
+        const tsNow = Date.now();
+        if (event.postTokens) task.usage = addUsage(task.usage, { type: 'usage', context: event.postTokens });
+        // Deduplicate rapid duplicate compaction boundary events for the same compaction.
+        if (live && tsNow - (live.lastCompactionAt ?? 0) < 3_000) return this.changedThrottled();
+        if (live) live.lastCompactionAt = tsNow;
+        if (task.pins?.length) {
+          task.pinsNeedReinject = true;
+          if (live?.turnActive && live.session.steer) void this.reanchorPinsMidTurn(taskId, live);
+        }
+        return this.changedThrottled();
+      }
       case 'limits': {
         // Per account: the same provider signed in on another machine has limits of its own.
         this.store.data.limits = withLimits(this.store.data.limits ?? {}, task, event.windows, event.plan);
@@ -3620,9 +4562,15 @@ export class Workspace {
       case 'turnStarted':
         // (Working stays archived if archived: it comes back when it needs the user, or is messaged.)
         task.suggestion = undefined;
+        // Working again: whatever the health checks found is past.
+        if (this.health.delete(taskId)) this.changedThrottled();
         live.turnActive = true;
         if (!this.hasOpenNative(taskId)) task.status = 'running';
         break;
+      case 'steerConsumed': {
+        this.settleSteer(taskId, event.steerId);
+        return;
+      }
       case 'planUpdated':
         task.plan = event.entries.length ? { entries: event.entries, explanation: event.explanation, updatedAt: now() } : undefined;
         return this.changedThrottled();
@@ -3695,6 +4643,14 @@ export class Workspace {
       }
       case 'turnCompleted': {
         live.turnActive = false;
+        const slashCmd = live.slashCommand;
+        const prevSummary = live.slashPrevSummary;
+        const sawReply = !!live.slashTurnSawReply;
+        const sawFeedback = !!live.slashTurnSawFeedback;
+        live.slashCommand = undefined;
+        live.slashPrevSummary = undefined;
+        live.slashTurnSawReply = false;
+        live.slashTurnSawFeedback = false;
         this.endSignIns(taskId, true, 'The command ended with the turn.');
         // Stopped or failed turns take their sub-agents with them (background ones that outlive a finished turn report their own end).
         if (event.status !== 'completed') this.endSubtasks(task, event.status === 'interrupted' ? 'Stopped with the turn.' : 'Ended with the failed turn.');
@@ -3719,6 +4675,24 @@ export class Workspace {
           break;
         }
         const text = event.finalText?.trim() ?? '';
+        // Quick local/status slash commands (e.g. /usage, /compact) that emit no assistant reply finish
+        // cleanly without creating a noisy sidebar completion badge; if the CLI gave no explicit output,
+        // still append a quiet status line so the command never feels silently swallowed.
+        if (slashCmd && !sawReply && !text && task !== this.store.data.mainAgent) {
+          if (!sawFeedback) {
+            this.upsertTranscript(taskId, {
+              id: `cmd-${randomUUID()}`,
+              taskId,
+              role: 'system',
+              text: 'Command completed',
+              commandOutput: { command: slashCmd, kind: 'status' },
+              createdAt: now(),
+            });
+          }
+          if (prevSummary !== undefined) task.summary = prevSummary;
+          task.status = this.hasOpenNative(taskId) ? 'waiting_for_user' : 'idle';
+          break;
+        }
         this.reportToPeer(task, text);
         if (task === this.store.data.mainAgent) {
           task.status = 'done';
@@ -3746,6 +4720,7 @@ export class Workspace {
       }
       case 'sessionFailed':
       case 'sessionDisconnected': {
+        this.settleSteer(taskId);
         const reason = event.type === 'sessionFailed' ? event.error : event.reason;
         // Waiting on the user's answer to its question is not working: the question stays, answered in a message
         // the resumed session reads (as after a restart).
@@ -3835,6 +4810,8 @@ export class Workspace {
 
   /** The computer woke up (or the screen unlocked): try every waiting host again shortly, from the start. */
   reconnectNow(): void {
+    // The computer woke: monitors that were out of reach try again at once.
+    this.monitors.retryHost();
     for (const [host, r] of this.reconnects) {
       r.attempt = 0;
       r.since = Date.now();
@@ -3870,6 +4847,8 @@ export class Workspace {
       return;
     }
     if (status?.ssh === 'ok') {
+      // Its monitors that could not reach it read again now.
+      this.monitors.retryHost(host);
       for (const [taskId, working] of [...r.tasks]) {
         const task = this.findTask(taskId);
         if (!task || this.live.has(taskId)) {
@@ -4094,7 +5073,7 @@ export class Workspace {
     if (names('lost')) parts.push(zh ? `与 ${host} 的连接断开，${names('lost')} 的工作被打断，恢复后自动继续` : `lost the connection to ${host}; ${names('lost')} will carry on when it is back`);
     if (names('failed')) parts.push(zh ? `${names('failed')} 的会话出错` : `${names('failed')}: session failed`);
     const what = parts.join(zh ? '；' : '; ');
-    item.headline = research ? (zh ? `研究「${research}」：${what}` : `Research "${research}": ${what}`) : zh ? what : what.charAt(0).toUpperCase() + what.slice(1);
+    item.headline = research ? (zh ? `团队「${research}」：${what}` : `Team "${research}": ${what}`) : zh ? what : what.charAt(0).toUpperCase() + what.slice(1);
     item.details = members.map((m) => `${this.findTask(m.taskId)?.alias ?? m.taskId}: ${m.reason}`).join('\n');
     if (!members.some((m) => m.taskId === item.taskId) && members.length) item.taskId = members[0].taskId;
   }
@@ -4225,7 +5204,7 @@ export class Workspace {
       if (a.kind !== 'question') throw new Error(`Request ${attentionId} is a permission request: allow, deny or ask_user.`);
       clearTimeout(this.delegated.get(attentionId));
       this.delegated.delete(attentionId);
-      this.closeAttention(a, 'resolved', `Not a question (${holder?.alias ?? 'its research'})${note ? `: ${clip(note, 120)}` : ''}`);
+      this.closeAttention(a, 'resolved', `Not a question (${holder?.alias ?? 'its team'})${note ? `: ${clip(note, 120)}` : ''}`);
       this.changed();
       return 'Closed: not a question.';
     }
@@ -4247,9 +5226,13 @@ export class Workspace {
     const item: AttentionItem = { ...a, id: `a-${randomUUID().slice(0, 8)}`, state: 'open', createdAt: now() };
     this.store.data.attention.push(item);
     if ((item.kind === 'approval' || item.kind === 'question') && this.passUp(item)) return item;
-    // Anything but a finished report needs the user: an agent they archived comes back.
+    // Anything but a finished report needs the user: an agent (or project) they archived comes back.
     const target = this.findTask(a.taskId);
-    if (target && a.kind !== 'completion') target.setAside = undefined;
+    if (target && a.kind !== 'completion') {
+      target.setAside = undefined;
+      const p = this.store.data.projects.find((x) => x.projectId === target.projectId);
+      if (p?.archived) this.restoreArchivedProject(p);
+    }
     // The main agent's conversation lists what workers need from the user (a note, not a model turn).
     const main = this.store.data.mainAgent;
     const worker = this.store.data.tasks.find((t) => t.taskId === a.taskId);
@@ -4405,6 +5388,59 @@ export class Workspace {
 
   // ---------------------------------------------------------------- transcript
 
+  private settleSteer(taskId: string, steerId?: string): void {
+    const items = this.store.transcript(taskId);
+    let touched = false;
+    for (const item of items) {
+      if (!item.steerPending) continue;
+      if (steerId && item.steerId !== steerId && item.id !== steerId) continue;
+      item.steerPending = undefined;
+      item.steerCanFlush = undefined;
+      touched = true;
+      this.emitTranscript(taskId, item);
+    }
+    if (touched) this.store.touchTranscript(taskId);
+  }
+
+  /**
+   * Withdraws a pending steered/queued user message before the model consumes it.
+   * Returns `{ cancelled: true, text }` only when the provider genuinely dropped it;
+   * otherwise clears `steerPending` so the UI honestly reflects it was already consumed.
+   */
+  async cancelSteer(taskId: string, itemId: string): Promise<{ cancelled: boolean; text?: string }> {
+    const items = this.store.transcript(taskId);
+    const idx = items.findIndex((x) => x.id === itemId);
+    const item = idx >= 0 ? items[idx] : undefined;
+    if (!item || !item.steerPending) return { cancelled: false };
+    const live = this.live.get(taskId);
+    if (!live?.session.cancelSteer) {
+      this.settleSteer(taskId, item.steerId ?? item.id);
+      return { cancelled: false };
+    }
+    const ok = await live.session.cancelSteer(item.steerId ?? item.id).catch(() => false);
+    if (!ok) {
+      this.settleSteer(taskId, item.steerId ?? item.id);
+      return { cancelled: false };
+    }
+    const cur = this.store.transcript(taskId);
+    const curIdx = cur.findIndex((x) => x.id === itemId);
+    if (curIdx >= 0) {
+      cur.splice(curIdx, 1);
+      this.store.touchTranscript(taskId);
+      for (const cb of this.transcriptListeners) cb(taskId, null);
+    }
+    return { cancelled: true, text: item.text };
+  }
+
+  /** Flushes a buffered pending steer immediately (e.g. Codex grace window "Send now"). */
+  async flushSteer(taskId: string, itemId: string): Promise<boolean> {
+    const item = this.store.transcript(taskId).find((x) => x.id === itemId);
+    if (!item || !item.steerPending) return false;
+    const live = this.live.get(taskId);
+    if (!live?.session.flushSteer) return false;
+    return live.session.flushSteer(item.steerId ?? item.id).catch(() => false);
+  }
+
   private upsertTranscript(taskId: string, item: TranscriptItem, tool?: Partial<ToolCallInfo>): void {
     const items = this.store.transcript(taskId);
     const i = items.findIndex((x) => x.id === item.id);
@@ -4536,6 +5572,121 @@ export class Workspace {
     });
     if (!lines.length) return 'No tasks yet. Say "start a new Claude task for …" or use New task.';
     return `${open.length} open item(s) across ${d.tasks.length} task(s):\n${lines.join('\n')}`;
+  }
+
+  // ---------------------------------------------------------------- pinned context
+
+  addPin(taskId: string, body: string, title?: string, sourceItemId?: string): PinnedContext {
+    const task = this.task(taskId);
+    if (task === this.store.data.mainAgent) throw new Error('Pinned context is only available on worker agents.');
+    const cleaned = body.trim();
+    if (!cleaned) throw new Error('Pinned content cannot be empty.');
+    if (cleaned.length > MAX_PIN_CHARS) throw new Error(`Pinned item is too long (max ${MAX_PIN_CHARS} characters).`);
+    const list = (task.pins ??= []);
+    if (list.length >= MAX_PINS_PER_TASK) throw new Error(`At most ${MAX_PINS_PER_TASK} pinned items per agent.`);
+    const total = list.reduce((sum, p) => sum + p.body.length, 0);
+    if (total + cleaned.length > MAX_TOTAL_PIN_CHARS) throw new Error(`Total pinned context exceeds ${MAX_TOTAL_PIN_CHARS} characters.`);
+    const explicitTitle = title?.trim().slice(0, 80);
+    const ts = now();
+    const pin: PinnedContext = {
+      id: `pin-${randomUUID().slice(0, 8)}`,
+      title: explicitTitle || pinTitleFromBody(cleaned),
+      body: cleaned,
+      ...(sourceItemId ? { sourceItemId } : {}),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    list.push(pin);
+    this.changed();
+    if (!explicitTitle) void this.refinePinTitle(taskId, pin.id, pin.title, cleaned);
+    return pin;
+  }
+
+  /**
+   * Generates a concise title for an untitled pinned snippet in the background using the same
+   * lightweight model path as agent labels. If the pin was already synced before the title arrives,
+   * updates `pinsSeen` in lockstep so cosmetic title refinement never triggers a duplicate injection.
+   */
+  private async refinePinTitle(taskId: string, pinId: string, stopgap: string, body: string): Promise<void> {
+    if (!this.canLabel()) return;
+    const hasCjk = /[\u4e00-\u9fff\u3400-\u4dbf]/.test(body);
+    const lang: 'en' | 'zh' = hasCjk || this.store.data.settings.language === 'zh' ? 'zh' : 'en';
+    const label = await this.suggestLabel(body.slice(0, 1500), lang).catch(() => undefined);
+    if (!label) return;
+    const task = this.store.data.tasks.find((t) => t.taskId === taskId);
+    const pin = task?.pins?.find((p) => p.id === pinId);
+    if (!task || !pin || pin.title !== stopgap) return;
+    pin.title = label;
+    if (task.pinsSeen?.[pinId] && task.pinsSeen[pinId].title === stopgap && task.pinsSeen[pinId].body === pin.body) {
+      task.pinsSeen[pinId].title = label;
+    }
+    this.changed();
+  }
+
+  updatePin(taskId: string, pinId: string, patch: { title?: string; body?: string }): PinnedContext {
+    const task = this.task(taskId);
+    const list = task.pins ?? [];
+    const pin = list.find((p) => p.id === pinId);
+    if (!pin) throw new Error('Pinned item not found.');
+    if (patch.body !== undefined) {
+      const cleaned = patch.body.trim();
+      if (!cleaned) throw new Error('Pinned content cannot be empty.');
+      if (cleaned.length > MAX_PIN_CHARS) throw new Error(`Pinned item is too long (max ${MAX_PIN_CHARS} characters).`);
+      const otherTotal = list.filter((p) => p.id !== pinId).reduce((sum, p) => sum + p.body.length, 0);
+      if (otherTotal + cleaned.length > MAX_TOTAL_PIN_CHARS) throw new Error(`Total pinned context exceeds ${MAX_TOTAL_PIN_CHARS} characters.`);
+      pin.body = cleaned;
+    }
+    if (patch.title !== undefined) {
+      pin.title = patch.title.trim().slice(0, 80) || pinTitleFromBody(pin.body);
+    }
+    pin.updatedAt = now();
+    this.changed();
+    return pin;
+  }
+
+  removePin(taskId: string, pinId: string): void {
+    const task = this.task(taskId);
+    if (!task.pins?.length) return;
+    const next = task.pins.filter((p) => p.id !== pinId);
+    if (next.length === task.pins.length) return;
+    task.pins = next.length ? next : undefined;
+    if (!task.pins) task.pinsNeedReinject = false;
+    this.changed();
+  }
+
+  /**
+   * When auto-compaction happens mid-turn (e.g. during a long chain of tool calls), immediately
+   * steers the pinned context back into the active turn right after compaction so the remaining
+   * tool calls never lose the plan. Because compaction itself already rebuilt the prefix, this
+   * adds zero KV-cache invalidation. Falls back to next-message re-injection if the turn ended.
+   */
+  private async reanchorPinsMidTurn(taskId: string, live: LiveSession): Promise<void> {
+    if (live.reanchoringPins || !live.turnActive || !live.session.steer) return;
+    const task = this.store.data.tasks.find((t) => t.taskId === taskId);
+    const activePins = task?.pins?.length ? [...task.pins] : [];
+    if (!task || !activePins.length || !task.pinsNeedReinject) return;
+    // Claim synchronously before awaiting steer() so a concurrent send() cannot inject a duplicate.
+    const prevSeen = task.pinsSeen;
+    task.pinsNeedReinject = false;
+    task.pinsSeen = pinsSeenOf(activePins);
+    live.reanchoringPins = true;
+    try {
+      const ok = await live.session.steer(pinsReanchorText(activePins));
+      if (!ok || this.live.get(taskId) !== live) {
+        task.pinsNeedReinject = true;
+        task.pinsSeen = prevSeen;
+        return;
+      }
+      this.appendSystem(taskId, `Pinned context re-anchored after compaction: ${activePins.length}`, {
+        pinUpdate: { reason: 'compaction', items: activePins.map((p) => p.title) },
+      });
+      this.changed();
+    } catch {
+      task.pinsNeedReinject = true;
+      task.pinsSeen = prevSeen;
+    } finally {
+      live.reanchoringPins = false;
+    }
   }
 
   // ---------------------------------------------------------------- memory
@@ -4944,7 +6095,7 @@ export class Workspace {
     const d = this.store.data;
     const open = d.attention.filter((a) => a.state === 'open' && a.kind !== 'completion');
     const now = Date.now();
-    const going = d.tasks.filter((t) => !t.setAside && (t.status === 'running' || t.status === 'starting' || open.some((a) => a.taskId === t.taskId) || now - Date.parse(t.updatedAt) < IDLE_NEW));
+    const going = d.tasks.filter((t) => !t.setAside && !this.isProjectArchived(t.projectId) && (t.status === 'running' || t.status === 'starting' || open.some((a) => a.taskId === t.taskId) || now - Date.parse(t.updatedAt) < IDLE_NEW));
     const project = (id: string) => d.projects.find((p) => p.projectId === id)?.name ?? '';
     const lines = going.map((t) => `- ${t.alias} (${project(t.projectId)}, ${t.name || t.title}): ${t.status}${open.some((a) => a.taskId === t.taskId) ? ', waiting on the user' : ''}${t.summary ? ` — ${clip(t.summary, 140)}` : ''}`);
     return [
@@ -5123,7 +6274,7 @@ export class Workspace {
     const offered = wanted.model ? await this.modelsFor(args.provider, host).catch(() => []) : [];
     const chosen = offered.find((m) => m.id === wanted.model);
     const task = await this.createTask({ projectId: caller.projectId, provider: args.provider, model: chosen?.id, title: args.name, name: args.name, isolate: false });
-    if (chosen && wanted.effort && chosen.reasoningEfforts?.includes(wanted.effort)) task.reasoningEffort = wanted.effort;
+    if (chosen && wanted.effort && (chosen.efforts ?? chosen.reasoningEfforts)?.includes(wanted.effort)) task.effort = wanted.effort;
     if (task.cwd !== caller.cwd) task.cwd = caller.cwd;
     task.dispatchedBy = callerId;
     task.permissionMode = this.permissionModeOf(caller);
@@ -5266,8 +6417,28 @@ export class Workspace {
     return `${opt.label} — sent to ${task.alias}.`;
   }
 
+  /** Ready CLIs, the preferred one first (what the main agent's create_agent starts on unless told otherwise). */
   availableProviders(): AgentProvider[] {
-    return CODING_PROVIDERS.filter((p) => this.providerReady(p));
+    const ready = CODING_PROVIDERS.filter((p) => this.providerReady(p));
+    const first = this.preferredProvider();
+    return first ? [first, ...ready.filter((p) => p !== first)] : ready;
+  }
+
+  /**
+   * The CLI a new agent starts on when none is chosen for it (a team's agents, the coordinator's, the New agent
+   * dialog's first pick): the one set for new agents in Settings, else (Last used) the one the user last started
+   * an agent on, else Claude Code or Codex. Only a ready one (installed, not signed out). Apart from the
+   * coordinator's own CLI, which is a setting of its own.
+   */
+  preferredProvider(): CodingProvider | undefined {
+    const ready = (p: AgentProvider) => this.providerReady(p);
+    const chosen = this.store.data.settings.defaultProvider;
+    if (chosen && chosen !== 'auto' && ready(chosen)) return chosen;
+    const last = [...this.store.data.tasks]
+      .filter((t) => !t.researchAgent && !t.researchManager && (CODING_PROVIDERS as AgentProvider[]).includes(t.provider))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0]?.provider as CodingProvider | undefined;
+    if (last && ready(last)) return last;
+    return (['claude', 'codex'] as const).find(ready);
   }
 
   // ---------------------------------------------------------------- file preview
@@ -5282,14 +6453,120 @@ export class Workspace {
   }
 
   /** Where to look for a file an agent named, and which files it may show without asking. */
-  private previewWhere(t: Task, allowOutside?: boolean): PreviewWhere {
-    return { cwd: t.cwd, bases: workDirs(this.store.transcript(t.taskId), t.cwd, t.host ? posix : undefined), roots: this.previewRoots(t), allowOutside };
+  private previewWhere(t: Task, allowOutside?: boolean, allowSensitive?: boolean): PreviewWhere {
+    return {
+      cwd: t.cwd,
+      bases: workDirs(this.store.transcript(t.taskId), t.cwd, t.host ? posix : undefined),
+      roots: this.previewRoots(t),
+      worktreesDir: t.host ? undefined : join(this.opts.dataDir, 'worktrees'),
+      allowOutside,
+      allowSensitive,
+    };
   }
 
-  async previewFile(taskId: string, path: string, allowOutside?: boolean): Promise<FilePreview> {
-    const t = this.task(taskId);
-    const where = this.previewWhere(t, allowOutside);
-    return t.host ? readRemote(t.host, path, where) : readLocal(path, where);
+  /**
+   * Whose files a preview, tree or search is about: an agent, or a research (`research:<id>`), as an
+   * agent working in the research's folder of its project (on the project's machine).
+   */
+  private previewTarget(id: string): Task {
+    if (!id.startsWith('research:')) return this.task(id);
+    const researchId = id.slice('research:'.length);
+    const project = this.project(parseResearchId(researchId).projectId);
+    return { taskId: id, projectId: project.projectId, cwd: this.researchProject(researchId).rootPath, ...(project.host ? { host: project.host } : {}) } as unknown as Task;
+  }
+
+  /** Files previewed from a host, per agent: the only ones its live refresh may look at again. */
+  private previewedRemote = new Map<string, Set<string>>();
+
+  async previewFile(taskId: string, path: string, opts: { allowOutside?: boolean; allowSensitive?: boolean; maxBytes?: number } = {}): Promise<FilePreview> {
+    const t = this.previewTarget(taskId);
+    const where = this.previewWhere(t, opts.allowOutside, opts.allowSensitive);
+    const host = t.host;
+    if (!host) {
+      const p = readLocal(path, where, { maxBytes: opts.maxBytes });
+      // A page's own stylesheets, scripts and images, put inside it (its frame loads nothing from disk).
+      if (p.kind === 'html' && p.text) p.text = await inlineAssets(p.text, p.path, async (files) => readLocalAssets(files, dirname(p.path), ASSET_LIMITS), (await import('node:path')).default);
+      return p;
+    }
+    const p = await readRemote(host, path, where, { maxBytes: opts.maxBytes });
+    if (!p.candidates) {
+      const seen = this.previewedRemote.get(taskId) ?? new Set<string>();
+      seen.add(p.path);
+      this.previewedRemote.set(taskId, seen);
+    }
+    if (p.kind === 'html' && p.text) p.text = await inlineAssets(p.text, p.path, (files) => readRemoteAssets(host, files, posix.dirname(p.path), ASSET_LIMITS, remoteHome(host)));
+    return p;
+  }
+
+  /**
+   * One folder of the agent's tree: below its folder, worktree or project (what the preview may read),
+   * its entries with folders marked and git-ignored ones flagged; keys and credentials are left out.
+   */
+  async listDir(taskId: string, dir?: string): Promise<{ dir: string; entries: DirEntry[] }> {
+    const t = this.previewTarget(taskId);
+    const target = dir ?? t.cwd;
+    const p = t.host ? posix : (await import('node:path')).default;
+    const home = t.host ? remoteHome(t.host) : homedir();
+    const roots = this.previewRoots(t);
+    checkContained(p.resolve(target), roots, p, { home });
+    let entries: DirEntry[] | null;
+    if (t.host) {
+      const r = await sshRun(t.host, `sh -c ${shq(listDirScript(target))}`, 30_000);
+      if (r.code !== 0 && !r.stdout.includes('__AMW_LS__')) throw new Error(sshError(t.host, r.stderr));
+      entries = parseListDir(r.stdout);
+    } else entries = await listLocalDir(target);
+    if (!entries) throw new Error(`Not a folder: ${target}`);
+    return { dir: target, entries: entries.filter((e) => !isHardPrivate(p.join(target, e.name), home, p, roots)) };
+  }
+
+
+  /** Size and time of a previewed file, for its live refresh: on this computer, or a file already read from the agent's host. */
+  async statPreview(taskId: string, path: string, allowOutside?: boolean, allowSensitive?: boolean): Promise<{ mtimeMs: number; size: number } | null> {
+    const t = this.previewTarget(taskId);
+    try {
+      if (!t.host) {
+        const s = statSync(this.previewLocalPath(taskId, path, allowOutside, allowSensitive));
+        return { mtimeMs: s.mtimeMs, size: s.size };
+      }
+      if (!this.previewedRemote.get(taskId)?.has(path)) return null;
+      return await statRemote(t.host, path);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Runs a short script in the agent's folder, on this computer or its host. */
+  private runInAgentFolder(t: Task, script: string, timeoutMs = 30_000): Promise<{ code: number; stdout: string; stderr: string }> {
+    return t.host ? sshRun(t.host, `cd ${shq(t.cwd)} && sh -c ${shq(script)}`, timeoutMs) : run('sh', ['-c', script], { cwd: t.cwd, timeoutMs });
+  }
+
+  /** The repository top folder per agent, as the last look at its changes found it. */
+  private gitTops = new Map<string, string>();
+
+  /** What the agent's repository has not committed (against HEAD), for the changes panel. */
+  async gitChanges(taskId: string): Promise<{ top: string; files: GitChange[] } | { noRepo: true }> {
+    const t = this.previewTarget(taskId);
+    const r = await this.runInAgentFolder(t, gitChangesScript());
+    if (r.code !== 0 && !r.stdout.includes('__AMW_GIT__')) throw new Error(t.host ? sshError(t.host, r.stderr) : r.stderr.trim() || 'git did not answer.');
+    const parsed = parseGitChanges(r.stdout);
+    if ('top' in parsed) this.gitTops.set(taskId, parsed.top);
+    return parsed;
+  }
+
+  /** One uncommitted file's diff against HEAD, in the agent's repository. */
+  async gitDiff(taskId: string, path: string): Promise<FileDiff | null> {
+    const t = this.previewTarget(taskId);
+    let top = this.gitTops.get(taskId);
+    if (!top) {
+      const c = await this.gitChanges(taskId);
+      if (!('top' in c)) throw new Error('The agent’s folder is not a git repository.');
+      top = c.top;
+    }
+    const p = t.host ? posix : await import('node:path').then((m) => m.default);
+    checkContained(path, [top], p, { home: t.host ? '/nonexistent' : homedir() });
+    const r = await this.runInAgentFolder(t, gitDiffScript(top, p.relative(top, path)), 60_000);
+    if (r.code === 3) throw new Error(`Could not open ${top}.`);
+    return parseGitDiff(p.relative(top, path), r.stdout) ?? null;
   }
 
   /** The checked local path to hand to the default app (this computer only). */
@@ -5300,10 +6577,10 @@ export class Workspace {
     return t.cwd;
   }
 
-  previewLocalPath(taskId: string, path: string, allowOutside?: boolean): string {
-    const t = this.task(taskId);
+  previewLocalPath(taskId: string, path: string, allowOutside?: boolean, allowSensitive?: boolean): string {
+    const t = this.previewTarget(taskId);
     if (t.host) throw new Error(`The file is on ${t.host}; it can only be previewed here.`);
-    return localPath(path, this.previewWhere(t, allowOutside));
+    return localPath(path, this.previewWhere(t, allowOutside, allowSensitive));
   }
 
   // ---------------------------------------------------------------- demo
@@ -5410,17 +6687,6 @@ export function forkCut(items: Pick<TranscriptItem, 'role' | 'text'>[], points: 
   const nth = points.slice(0, at).filter((p) => same(p.prompt, prompt)).length;
   const users = items.flatMap((i, n) => (i.role === 'user' ? [n] : []));
   return users.slice(1).filter((n) => same(items[n].text, prompt))[nth];
-}
-
-/**
- * A CLI reports its "/" commands only once a session runs, so idle and resumed tasks would list none.
- * Such a task shows the latest list its provider reported on the same machine (skills differ by host);
- * older data without a cache is seeded from any task that has a live list.
- */
-export function withKnownCommands(tasks: Task[], cache: Record<string, SlashCommand[]> | undefined): Task[] {
-  const known: Record<string, SlashCommand[]> = { ...cache };
-  for (const t of tasks) if (t.commands?.length && !known[accountKey(t)]) known[accountKey(t)] = t.commands;
-  return tasks.map((t) => (t.commands?.length || !known[accountKey(t)] ? t : { ...t, commands: known[accountKey(t)] }));
 }
 
 /** The start and end of a long text (an error is at the end of a command's output, a file's gist at its start). */

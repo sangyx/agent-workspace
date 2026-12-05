@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Select } from './Select';
 import type { MemoryCandidate, MemoryRecord, WorkspaceSnapshot } from '../../shared/types';
 import { call, errorText } from '../api';
 import { t } from '../i18n';
@@ -25,7 +26,7 @@ export function describeImportKey(key: string): string {
 export function memorySourceText(m: MemoryRecord): string {
   if (m.importKeys?.length) return m.importKeys.map(describeImportKey).join(', ');
   if (m.source === 'voice') return t('Said to the coordinator');
-  if (m.source === 'main agent') return t('Saved by the main agent');
+  if (m.source === 'main agent') return t('Saved by the coordinator');
   if (m.originTaskId) return t('Kept from a conversation');
   return t('Added in the app');
 }
@@ -324,18 +325,16 @@ function ImportList({ snapshot, onClose }: { snapshot: WorkspaceSnapshot; onClos
                         <Icon name="chevron" size={11} /> <strong>{c.title}</strong>
                         <span className="muted small mono"> {c.file}</span>
                       </button>
-                      <select className="input select memory-target" value={tg} onChange={(e) => {
-                        setTarget({ ...target, [c.key]: e.target.value });
-                        if (e.target.value) setPicked({ ...picked, [c.key]: true });
-                      }} aria-label={t('Import as')}>
-                        {!tg ? <option value="">{t('Not importable')}</option> : null}
-                        <option value="global">{t('User memory')}</option>
-                        {options.map((p) => (
-                          <option key={p.projectId} value={p.projectId}>
-                            {t('Project · {name}', { name: p.name })}
-                          </option>
-                        ))}
-                      </select>
+                      <Select
+                        className="memory-target"
+                        value={tg}
+                        onChange={(v) => {
+                          setTarget({ ...target, [c.key]: v });
+                          if (v) setPicked({ ...picked, [c.key]: true });
+                        }}
+                        ariaLabel={t('Import as')}
+                        options={[...(!tg ? [{ value: '', label: t('Not importable') }] : []), { value: 'global', label: t('User memory') }, ...options.map((p) => ({ value: p.projectId, label: t('Project · {name}', { name: p.name }) }))]}
+                      />
                     </div>
                     <div className="memory-candidate-tags">
                       {c.memoryType ? <span className="badge memory-badge">{c.memoryType}</span> : null}

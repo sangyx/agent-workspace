@@ -2,8 +2,26 @@ import { recognitionSchema, liveVoiceSchema } from './voice-settings';
 import { z } from 'zod';
 import { chatAppearanceSchema } from './chat-appearance';
 import { NATIVE_PROVIDERS } from './types';
+import { maxChatUploadBytes } from './chat-uploads';
 import { CODING_PROVIDERS, type AgentProvider, type CodingProvider } from './types';
 import { ACP_IDS, type AcpProvider } from './acp-agents';
+import { BUILTIN_THEMES, MAX_THEME_BYTES, THEME_SHELLS } from './themes';
+
+const appearanceSchema = z.object({
+  theme: z.enum(BUILTIN_THEMES),
+  shell: z.enum(THEME_SHELLS).optional(),
+  customCss: z
+    .object({
+      name: z.string().min(1).max(200),
+      file: z.string().min(1).max(200).optional(),
+      kind: z.enum(['css', 'pack']).optional(),
+      enabled: z.boolean(),
+      rev: z.number().int().min(0),
+    })
+    .nullable()
+    .optional(),
+  trustedPacks: z.array(z.string().min(1).max(120)).max(200).optional(),
+});
 
 // Every renderer -> main call goes through one of these named channels. The main
 // process validates the payload with the schema before acting on it; the preload
@@ -96,6 +114,7 @@ export const ipcSchemas = {
   'project:rename': z.object({ projectId: id, name: z.string().min(1).max(200) }),
   'project:display': z.object({ projectId: id, archived: z.boolean().optional(), section: z.enum(['research', 'chat']).nullable().optional() }),
   'project:models': z.object({ projectId: id, provider }),
+  'project:archive': z.object({ projectId: id, on: z.boolean() }),
   'ssh:hosts': z.object({}),
   'ssh:setEnabled': z.object({ host, enabled: z.boolean() }),
   'ssh:check': z.object({ host, quiet: z.boolean().optional() }),
@@ -126,9 +145,12 @@ export const ipcSchemas = {
   /** An image pasted, dropped or picked in a message box (already converted and shrunk by the renderer). */
   'attachment:save': z.object({ bytes: z.instanceof(Uint8Array).refine((b) => b.length > 0 && b.length <= 4_000_000, 'The image is too large.'), name: z.string().max(500).optional() }),
   'task:interrupt': z.object({ taskId: id }),
+  'task:cancelSteer': z.object({ taskId: id, itemId: z.string().min(1) }),
+  'task:flushSteer': z.object({ taskId: id, itemId: z.string().min(1) }),
   'task:models': z.object({ taskId: id, fresh: z.boolean().optional() }),
   'task:setModel': z.object({ taskId: id, model: z.string().min(1).max(200).nullable() }),
   'task:setReasoningEffort': z.object({ taskId: id, effort: z.string().min(1).max(80).nullable() }),
+  'task:setEffort': z.object({ taskId: id, effort: z.string().min(1).max(60).nullable() }),
   'task:shell': z.object({ taskId: id, command: text.min(1) }),
   'memory:linkPreview': z.object({ host: z.union([z.literal('local'), z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,252}$/)]) }),
   'memory:link': z.object({ host: z.union([z.literal('local'), z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,252}$/)]) }),
@@ -156,6 +178,8 @@ export const ipcSchemas = {
   'task:viewed': z.object({ taskId: id }),
   'task:setPermissionMode': z.object({ taskId: id, mode: z.enum(['auto', 'edits', 'ask']) }),
   'task:remove': z.object({ taskId: id, purge: z.boolean().optional() }),
+  // A frame of the window that took long (stall-log.ts): what was on screen, kept in logs/stalls.jsonl.
+  'diag:stall': z.object({ ms: z.number().min(0).max(600_000), blockingMs: z.number().min(0).max(600_000), view: z.string().max(40), zoom: z.number().min(0).max(10), width: z.number().int().min(0).max(20_000), height: z.number().int().min(0).max(20_000), nodes: z.number().int().min(0).max(10_000_000), working: z.number().int().min(0).max(10_000), scripts: z.array(z.string().max(200)).max(5) }),
   'task:removeInfo': z.object({ taskId: id }),
   'task:deleteConversation': z.object({ taskId: id }),
   'task:archive': z.object({ taskId: id, on: z.boolean() }),
@@ -165,12 +189,26 @@ export const ipcSchemas = {
   'btw:list': z.object({ taskId: z.string() }),
   'btw:ask': z.object({ taskId: z.string(), question: z.string().min(1).max(20_000) }),
   'btw:clear': z.object({ taskId: z.string() }),
+  'pin:add': z.object({ taskId: id, body: z.string().trim().min(1).max(12_000), title: z.string().max(120).optional(), sourceItemId: id.optional() }),
+  'pin:update': z.object({ taskId: id, pinId: id, title: z.string().max(120).optional(), body: z.string().trim().min(1).max(12_000).optional() }),
+  'pin:remove': z.object({ taskId: id, pinId: id }),
   /** Files in an agent's folder matching what is typed after @ in its message box. */
   'files:search': z.object({ taskId: id, query: z.string().max(500) }),
   /** Files dropped on an agent's message box (their paths on this computer): how to mention each. */
   /** Another agent dropped on an agent's message box: the file holding its conversation. */
   'files:agent': z.object({ taskId: id, otherTaskId: id }),
   'files:dropped': z.object({ taskId: id, paths: z.array(z.string().min(1).max(4096)).max(20) }),
+  /** A file attached for an agent on an SSH host, copied there: from a file on this computer, or bytes (pasted). */
+  'files:upload': z
+    .object({
+      taskId: id,
+      name: z.string().min(1).max(255),
+      path: z.string().min(1).max(4096).optional(),
+      bytes: z.instanceof(Uint8Array).refine((bytes) => bytes.length <= maxChatUploadBytes, 'The file is too large.').optional(),
+    })
+    .refine((v) => !!v.path !== !!v.bytes, { message: 'A file path or its bytes.' }),
+  /** An uploaded file taken off a message before it was sent. */
+  'files:removeUpload': z.object({ taskId: id, path: z.string().min(1).max(4096) }),
   'fs:listDirs': z.object({ dir: z.string().min(1).max(2000), host: z.string().max(200).optional() }),
   'sessions:discoverHost': z.object({ host }),
   'task:importSession': z.object({
@@ -214,9 +252,23 @@ export const ipcSchemas = {
     typed: z.boolean().optional(),
   }),
   // A file the agent wrote, for the preview column (main checks it lies inside the task's folders).
-  'file:preview': z.object({ taskId: id, path: z.string().min(1).max(4096), allowOutside: z.boolean().optional() }),
+  'file:preview': z.object({ taskId: id, path: z.string().min(1).max(4096), allowOutside: z.boolean().optional(), allowSensitive: z.boolean().optional(), maxBytes: z.number().int().positive().max(16_000_000).optional() }),
+  'git:changes': z.object({ taskId: id }),
+  // Monitors: a command the user (or an agent, once allowed) has run on a schedule, and what it prints shown.
+  'monitor:create': z.object({ title: z.string().min(1).max(200), command: z.string().min(1).max(8000), host: host.optional(), cwd: z.string().min(1).max(4096).optional(), intervalSec: z.number().int().min(5).max(86_400).optional(), taskId: id.optional(), stallMin: z.number().int().min(0).max(10_000).optional(), wake: z.boolean().optional() }),
+  'monitor:update': z.object({
+    id,
+    patch: z.object({ title: z.string().min(1).max(200).optional(), command: z.string().min(1).max(8000).optional(), host: host.nullable().optional(), cwd: z.string().min(1).max(4096).nullable().optional(), intervalSec: z.number().int().min(5).max(86_400).optional(), paused: z.boolean().optional(), approved: z.boolean().optional(), stallMin: z.number().int().min(0).max(10_000).optional(), wake: z.boolean().optional(), pinned: z.boolean().optional(), onCard: z.boolean().optional() }),
+  }),
+  'monitor:delete': z.object({ id }),
+  'monitor:ask': z.object({ taskId: id, text: z.string().min(1).max(2000) }),
+  'monitor:reorder': z.object({ ids: z.array(id).max(500) }),
+  'monitor:run': z.object({ id }),
+  'monitor:try': z.object({ command: z.string().min(1).max(8000), host: host.optional(), cwd: z.string().min(1).max(4096).optional(), taskId: id.optional() }),
+  'files:list': z.object({ taskId: id, dir: z.string().min(1).max(4096).optional() }),
+  'git:diff': z.object({ taskId: id, path: z.string().min(1).max(4096) }),
   'file:open': z.object({ taskId: id, path: z.string().min(1).max(4096), allowOutside: z.boolean().optional() }),
-  'file:stat': z.object({ taskId: id, path: z.string().min(1).max(4096), allowOutside: z.boolean().optional() }),
+  'file:stat': z.object({ taskId: id, path: z.string().min(1).max(4096), allowOutside: z.boolean().optional(), allowSensitive: z.boolean().optional() }),
   'task:setAside': z.object({ taskId: z.string(), on: z.boolean() }),
   'task:remoteControl': z.object({ taskId: z.string(), on: z.boolean() }),
   'task:remoteControlRevoke': z.object({ taskId: z.string(), clientId: z.string().min(1).max(200) }),
@@ -246,7 +298,28 @@ export const ipcSchemas = {
   'memory:scanImports': z.object({}),
   'memory:import': z.object({ items: z.array(z.object({ key: z.string().min(1).max(5000), scope: z.enum(['global', 'project']), projectId: id.optional() })).min(1).max(1000) }),
   'memory:syncNow': z.object({}),
-  'settings:update': z.object({ recognition: recognitionSchema.optional(), liveVoice: liveVoiceSchema.optional(), chatAppearance: chatAppearanceSchema.optional(), onboarding: z.object({ started: z.boolean().optional(), dismissed: z.boolean().optional(), voiceSkipped: z.boolean().optional(), remoteSkipped: z.boolean().optional(), languageChosen: z.boolean().optional() }).optional(), overviewSlots: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(4), z.literal(6), z.literal(9)]).optional(), alwaysConfirmVoice: z.boolean().optional(), autoListen: z.boolean().optional(), language: z.enum(['en', 'zh']).optional(), permissionMode: z.enum(['auto', 'edits', 'ask']).optional(), mainAgent: z.enum(['off', ...CODING_PROVIDERS] as ['off', ...CodingProvider[]]).optional(), sttModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), routerModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), voicePauseMs: z.number().int().min(800).max(8000).optional(), micMode: z.enum(['open', 'toggle', 'hold', 'both']).optional(), micShortcut: z.string().regex(/^((Meta|Control|Alt|Shift)\+){0,4}(Space|[A-Z0-9]|F([1-9]|1[0-9])|Up|Down|Left|Right)$/).optional(), mainChapters: z.enum(['auto', 'off']).optional(), memorySync: z.boolean().optional(), openTurns: z.number().int().min(0).max(5).optional(), toolsOpen: z.enum(['folded', 'failed', 'all']).optional(), idleAfterDays: z.number().int().min(0).max(30).optional(), mainCallsPerTurn: z.number().int().min(5).max(100).optional(), mainForksPerTurn: z.number().int().min(1).max(5).optional(), commandTimeoutMin: z.number().int().min(1).max(120).optional(), keepAwake: z.boolean().optional() }),
+  'settings:update': z.object({ appearance: appearanceSchema.optional(), recognition: recognitionSchema.optional(), liveVoice: liveVoiceSchema.optional(), chatAppearance: chatAppearanceSchema.optional(), onboarding: z.object({ started: z.boolean().optional(), dismissed: z.boolean().optional(), voiceSkipped: z.boolean().optional(), remoteSkipped: z.boolean().optional(), languageChosen: z.boolean().optional() }).optional(), overviewSlots: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(4), z.literal(6), z.literal(9)]).optional(), alwaysConfirmVoice: z.boolean().optional(), autoListen: z.boolean().optional(), language: z.enum(['en', 'zh']).optional(), permissionMode: z.enum(['auto', 'edits', 'ask']).optional(), mainAgent: z.enum(['off', ...CODING_PROVIDERS] as ['off', ...CodingProvider[]]).optional(), defaultProvider: z.enum(['auto', ...CODING_PROVIDERS] as ['auto', ...CodingProvider[]]).optional(), sttModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), routerModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), voicePauseMs: z.number().int().min(800).max(8000).optional(), micMode: z.enum(['open', 'toggle', 'hold', 'both']).optional(), micShortcut: z.string().regex(/^((Meta|Control|Alt|Shift)\+){0,4}(Space|[A-Z0-9]|F([1-9]|1[0-9])|Up|Down|Left|Right)$/).optional(), mainChapters: z.enum(['auto', 'off']).optional(), memorySync: z.boolean().optional(), openTurns: z.number().int().min(0).max(5).optional(), toolsOpen: z.enum(['folded', 'failed', 'all']).optional(), idleAfterDays: z.number().int().min(0).max(30).optional(), mainCallsPerTurn: z.number().int().min(5).max(100).optional(), mainForksPerTurn: z.number().int().min(1).max(5).optional(), commandTimeoutMin: z.number().int().min(1).max(120).optional(), keepAwake: z.boolean().optional() }),
+  'theme:get': z.object({}),
+  'theme:set': z.object({ theme: z.enum(BUILTIN_THEMES) }),
+  'theme:setShell': z.object({ shell: z.enum(THEME_SHELLS) }),
+  'theme:import': z.object({ name: z.string().min(1).max(200), css: z.string().min(1).max(MAX_THEME_BYTES) }),
+  'theme:selectCustom': z.object({ file: z.string().min(1).max(200) }),
+  'theme:trustPack': z.object({ packId: z.string().min(1).max(120), trusted: z.boolean(), activate: z.boolean().optional() }),
+  'theme:createStarter': z.object({}),
+  'theme:createStarterPack': z.object({ packId: z.string().min(1).max(120).optional() }),
+  'theme:vibeStart': z.object({
+    provider: agentProvider,
+    prompt: z.string().trim().min(1).max(4000),
+    name: z.string().trim().max(80).optional(),
+    kind: z.enum(['css', 'pack']).default('css'),
+    existingFile: z.string().min(1).max(200).optional(),
+    images: z.array(imageRef).max(4).optional(),
+  }),
+  'theme:setCustomEnabled': z.object({ enabled: z.boolean() }),
+  'theme:removeCustom': z.object({ file: z.string().min(1).max(200).optional() }),
+  'theme:openFile': z.object({ file: z.string().min(1).max(200).optional(), target: z.enum(['auto', 'css', 'script']).optional() }),
+  'theme:openDir': z.object({}),
+  'theme:reset': z.object({}),
   'capabilities:refresh': z.object({ localOnly: z.boolean().optional() }),
   'provider:login': z.object({ provider: z.enum(['claude', 'codex']), method: z.enum(['claudeai', 'console', 'chatgpt', 'device']).optional() }),
   'provider:loginCancel': z.object({ provider: z.enum(['claude', 'codex']) }),
@@ -268,3 +341,7 @@ export const IPC_CHANNELS = Object.keys(ipcSchemas) as IpcChannel[];
 
 export const EVENT_WORKSPACE = 'event:workspace';
 export const EVENT_TRANSCRIPT = 'event:transcript';
+export const EVENT_THEME = 'event:theme';
+export const EVENT_APP_ACTION = 'event:app-action';
+
+export type AppActionEvent = { action: 'open-settings'; section?: string } | { action: 'reset-theme' };

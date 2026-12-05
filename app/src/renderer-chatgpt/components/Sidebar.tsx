@@ -91,15 +91,16 @@ export function Sidebar({
   const editingProject = (id: string) => !!editing && 'projectId' in editing && editing.projectId === id;
   const projectItems = (projectId: string): MenuItem[] => {
     const p = snapshot.projects.find((x) => x.projectId === projectId);
-    const display = (change: { archived?: boolean; section?: 'research' | 'chat' | null }) => void call('project:display', { projectId, ...change });
+    const archived = !!(p?.archived || p?.chatArchived);
+    const display = (section: 'research' | 'chat' | null) => void call('project:display', { projectId, section });
     const other = p && projectSection(p) === 'research' ? 'chat' : 'research';
     return [
       ...projectConversationItems(projectId, onNewTask, onResume),
       { id: 'rename-project', label: tr('Rename project…'), icon: 'pencil', onSelect: () => setEditing({ projectId }) },
       // How Chat lists the project; kept in Agent Workspace only, the host's projects are not changed.
-      ...(p?.chatArchived ? [] : [{ id: 'project-section', label: tr(other === 'research' ? 'Show under Research projects' : 'Show under Other projects'), icon: 'folder' as const, onSelect: () => display({ section: other }) }]),
-      ...(p?.section && !p.chatArchived ? [{ id: 'project-section-default', label: tr('Use default section'), onSelect: () => display({ section: null }) }] : []),
-      { id: 'archive-project', label: tr(p?.chatArchived ? 'Unarchive project' : 'Archive project'), icon: 'archive', onSelect: () => display({ archived: !p?.chatArchived }) },
+      ...(archived ? [] : [{ id: 'project-section', label: tr(other === 'research' ? 'Show under Research projects' : 'Show under Other projects'), icon: 'folder' as const, onSelect: () => display(other) }]),
+      ...(p?.section && !archived ? [{ id: 'project-section-default', label: tr('Use default section'), onSelect: () => display(null) }] : []),
+      { id: 'archive-project', label: tr(archived ? 'Unarchive project' : 'Archive project'), icon: 'archive', onSelect: () => void call('project:archive', { projectId, on: !archived }).catch((error) => setProjectError(errorText(error))) },
     ];
   };
   const projectMenu = (e: MouseEvent, projectId: string) => menu.open(menuAt(e, projectItems(projectId)));

@@ -1,5 +1,6 @@
 import { LiveVoiceControls } from '../../renderer/components/LiveVoiceControls';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactElement } from 'react';
+import { Select } from './Select';
 import { createPortal } from 'react-dom';
 import { CODING_PROVIDERS, type AgentProvider, type RouteDecision, type Task, type TranscriptItem, type WorkspaceSnapshot } from '../../shared/types';
 import { isAcpProvider } from '../../shared/acp-agents';
@@ -793,7 +794,7 @@ export function VoiceDock({
         <div className="popover main-reply" data-testid="main-reply">
           <div className="popover-head">
             <span>
-              <Icon name="spark" /> {tr('Main agent')}
+              <Icon name="hub" /> {tr('Coordinator')}
               <span className="muted small"> · {PROVIDER_LABEL[snapshot.main.provider]}</span>
             </span>
             <span className="row">
@@ -831,7 +832,7 @@ export function VoiceDock({
         <div className="popover coord-log" data-testid="coordinator-log">
           <div className="popover-head">
             <span>
-              <Icon name="spark" /> {tr('Coordinator')}
+              <Icon name="hub" /> {tr('Coordinator')}
             </span>
             <button className="icon-btn" aria-label={tr('Hide coordinator')} onClick={() => setShowLog(false)}>
               <Icon name="x" />
@@ -883,7 +884,7 @@ export function VoiceDock({
         <div className="popover main-reply" data-testid="main-reply">
           <div className="popover-head">
             <span>
-              <Icon name="spark" /> {tr('Main agent')}
+              <Icon name="hub" /> {tr('Coordinator')}
               <span className="muted small"> · {PROVIDER_LABEL[snapshot.main.provider]}</span>
             </span>
             <span className="row">
@@ -921,7 +922,7 @@ export function VoiceDock({
         <div className="popover coord-log" data-testid="coordinator-log">
           <div className="popover-head">
             <span>
-              <Icon name="spark" /> {tr('Coordinator')}
+              <Icon name="hub" /> {tr('Coordinator')}
             </span>
             <button className="icon-btn" aria-label={tr('Hide coordinator')} onClick={() => setShowLog(false)}>
               <Icon name="x" />
@@ -986,7 +987,7 @@ export function VoiceDock({
               focusedTaskId
                 ? tr('Talking to {alias} — name another agent to switch', { alias: (() => { const x = taskById(focusedTaskId); return x ? displayName(x) : ''; })() })
                 : snapshot.main
-                  ? tr('Talk to the main agent — or name an agent: “Charlie, hold the migration”')
+                  ? tr('Talk to the coordinator — or name an agent: “Charlie, hold the migration”')
                   : tr('Type to any agent — “Charlie, hold the migration”')
             }
             onChange={(e) => {
@@ -1007,12 +1008,12 @@ export function VoiceDock({
           />
         </div>
         {snapshot.main ? (
-          <button className={`btn dock-side${showMain ? ' btn-pressed' : ''}`} onClick={() => setShowMain(!showMain)} title={tr('Main agent')} data-testid="main-toggle">
-            <Icon name="spark" /> <span className="btn-text">{tr('Main agent')}</span>
+          <button className={`btn dock-side${showMain ? ' btn-pressed' : ''}`} onClick={() => setShowMain(!showMain)} title={tr('Coordinator')} data-testid="main-toggle">
+            <Icon name="hub" /> <span className="btn-text">{tr('Coordinator')}</span>
           </button>
         ) : (
           <button className={`btn dock-side${showLog ? ' btn-pressed' : ''}`} onClick={() => setShowLog(!showLog)} title={tr('Coordinator')} disabled={!snapshot.coordinator.length}>
-            <Icon name="spark" /> <span className="btn-text">{tr('Coordinator')}</span>
+            <Icon name="hub" /> <span className="btn-text">{tr('Coordinator')}</span>
           </button>
         )}
       </div>
@@ -1098,7 +1099,7 @@ function RoutePreview({
         <>
           <div className="route-line">
             <span className="route-arrow">
-              <Icon name="spark" />
+              <Icon name="hub" />
             </span>
             <strong>{tr('Coordinator')}</strong>
             <span className="muted small">{decision.reason}</span>
@@ -1122,21 +1123,15 @@ function RoutePreview({
             <strong>{tr('New task')}:</strong> <span>{decision.proposedTitle}</span>
           </div>
           <div className="route-actions">
-            <select className="input select" value={newProvider} onChange={(e) => setNewProvider(e.target.value as AgentProvider)}>
-              {[...CODING_PROVIDERS.filter((p) => !isAcpProvider(p) || snapshot.capabilities.find((c) => c.provider === p)?.available), ...(snapshot.demo ? (['mock'] as const) : [])].map((p) => (
-                <option key={p} value={p} disabled={!snapshot.capabilities.find((c) => c.provider === p)?.available} title={providerTooltip(p, snapshot.capabilities.find((c) => c.provider === p))}>
-                  {snapshot.capabilities.find((c) => c.provider === p)?.available ? PROVIDER_LABEL[p] : `${PROVIDER_LABEL[p]} — ${tr('not installed')}`}
-                </option>
-              ))}
-            </select>
-            <select className="input select" value={newProject} onChange={(e) => setNewProject(e.target.value)}>
-              <option value="">{tr('Choose project…')}</option>
-              {snapshot.projects.map((p) => (
-                <option key={p.projectId} value={p.projectId}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            <Select
+              value={newProvider}
+              onChange={(p) => setNewProvider(p as AgentProvider)}
+              options={[...CODING_PROVIDERS.filter((p) => !isAcpProvider(p) || snapshot.capabilities.find((c) => c.provider === p)?.available), ...(snapshot.demo ? (['mock'] as const) : [])].map((p) => {
+                const cap = snapshot.capabilities.find((c) => c.provider === p);
+                return { value: p, label: PROVIDER_LABEL[p], disabled: !cap?.available, title: providerTooltip(p, cap), ...(cap?.available ? {} : { hint: tr('not installed') }) };
+              })}
+            />
+            <Select value={newProject} onChange={setNewProject} placeholder={tr('Choose project…')} options={[{ value: '', label: tr('Choose project…') }, ...snapshot.projects.map((p) => ({ value: p.projectId, label: p.name }))]} />
             <button
               className="btn btn-primary"
               disabled={busy || !newProject}

@@ -69,10 +69,19 @@ const BY_EXT: Record<string, string> = {
 };
 
 /** The grammar for a file, if one ships. */
+/** Files known by their name (Dockerfile.dev, Makefile, shell dotfiles…). */
+const BY_NAME: Record<string, string> = {
+  dockerfile: 'dockerfile', containerfile: 'dockerfile', makefile: 'makefile', gnumakefile: 'makefile', justfile: 'makefile',
+  rakefile: 'ruby', gemfile: 'ruby', podfile: 'ruby', vagrantfile: 'ruby', brewfile: 'ruby', jenkinsfile: 'groovy',
+  '.bashrc': 'bash', '.bash_profile': 'bash', '.zshrc': 'bash', '.zprofile': 'bash', '.profile': 'bash', '.editorconfig': 'ini',
+};
+
 export function shikiLang(file: string): string | undefined {
-  const name = file.split('/').pop()!.toLowerCase();
+  const name = file.split(/[\\/]/).pop()!.toLowerCase();
+  if (name === '.env' || name.startsWith('.env.')) return 'ini';
+  const byName = BY_NAME[name] ?? BY_NAME[name.split('.')[0]];
   const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
-  return BY_EXT[ext];
+  return BY_EXT[ext] ?? byName;
 }
 
 let core: Promise<HighlighterCore> | undefined;
@@ -80,26 +89,27 @@ const loaded = new Map<string, Promise<void>>();
 
 function highlighter(): Promise<HighlighterCore> {
   return (core ??= (async () => {
-    const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, theme] = await Promise.all([
+    const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, light, dark] = await Promise.all([
       import('shiki/core'),
       import('shiki/engine/javascript'),
       import('@shikijs/themes/github-light'),
+      import('@shikijs/themes/github-dark'),
     ]);
-    return createHighlighterCore({ themes: [theme.default], langs: [], engine: createJavaScriptRegexEngine({ forgiving: true }) });
+    return createHighlighterCore({ themes: [light.default, dark.default], langs: [], engine: createJavaScriptRegexEngine({ forgiving: true }) });
   })());
 }
 
 export type Token = Pick<ThemedToken, 'content' | 'color' | 'fontStyle'>;
 
 /** Coloured tokens per line, or null when the language does not ship or colouring fails. */
-export async function highlightLines(code: string, lang: string): Promise<Token[][] | null> {
+export async function highlightLines(code: string, lang: string, scheme: 'light' | 'dark' = 'light'): Promise<Token[][] | null> {
   const load = LANGS[lang];
   if (!load) return null;
   try {
     const h = await highlighter();
     if (!loaded.has(lang)) loaded.set(lang, load().then((m) => h.loadLanguage((m as { default: Parameters<HighlighterCore['loadLanguage']>[0] }).default)));
     await loaded.get(lang);
-    return h.codeToTokensBase(code, { lang, theme: 'github-light' });
+    return h.codeToTokensBase(code, { lang, theme: scheme === 'dark' ? 'github-dark' : 'github-light' });
   } catch {
     return null;
   }

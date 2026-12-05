@@ -7,15 +7,15 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { acpCommandEnv, type AcpAgentSpec } from '../../shared/acp-agents';
-import type { AgentProvider, AttentionQuestion, ForkPoint, ModelOption, PermissionKind, NativeSessionInfo, PermissionMode, ProviderCapabilities } from '../../shared/types';
+import type { AgentProvider, AttentionQuestion, ForkPoint, ModelOption, PermissionKind, NativeSessionInfo, PermissionMode, ProviderCapabilities, SlashCommand } from '../../shared/types';
 import { isSlashCommand, slashCommands } from '../../shared/types';
 import { transientKind } from '../retry';
-import { detachedSpawn, leaveRun, type RemoteRunner, type RunHandle } from '../util/detached';
+import { detachedSpawn, leaveRun, type RemoteRunner, type RunHandle, runOf } from '../util/detached';
 import { childEnv, findExecutable, needsShell, run } from '../util/exec';
 import { realpathFrom, shq, sshError, sshRun, sshRunner } from '../util/ssh';
 import { SAFE_ID } from './session-file';
 import type { WorkspaceTool } from '../main-agent';
-import { MCP_TOOLS_NOTE, RESEARCH_TOOLS_NOTE, startMcpBridge, startRemoteBridge, type McpBridge } from './acp-mcp';
+import { hostToolServer, MCP_TOOLS_NOTE, startMcpBridge, toolsNote, startRemoteBridge, type McpBridge } from './acp-mcp';
 import { AcpLimitsReader, planOf } from './acp-limits';
 import { authScript, parseAuth, readAuth, splitAuthScript } from './acp-auth';
 import { acpNative, mergeEnv } from './acp-native';
@@ -77,6 +77,11 @@ export class AcpConnection {
     const run = leaveRun(this.proc);
     if (run) this.closed = true;
     return run;
+  }
+
+  /** Its run on a host (detached), while connected. */
+  run(): RunHandle | undefined {
+    return this.closed ? undefined : runOf(this.proc);
   }
 
   constructor(
@@ -217,6 +222,27 @@ function permissionModes(modes: Array<{ id: string; name: string }>): Partial<Re
   const edits = find(/^accept[ _-]?edits$/i);
   if (!ask || !edits) return undefined;
   return { ask, edits, auto: find(/^auto$/i) ?? edits };
+}
+
+/** Pulls a thinking/reasoning effort config option out of ACP configOptions, when advertised. */
+function effortOf(result: Rec): { configId: string; current: string; values: string[]; labels?: Record<string, string> } | undefined {
+  const opts = arr(result.configOptions).map(rec);
+  const cfg =
+    opts.find((o) => o.type === 'select' && (o.category === 'thought_level' || o.category === 'reasoning_effort')) ??
+    opts.find((o) => o.type === 'select' && /^(?:thought|thinking|reasoning)[_-]?(?:level|effort)?$|^effort$/i.test(str(o.id)));
+  if (!cfg) return undefined;
+  const flat = arr(cfg.options).flatMap((o) => (Array.isArray(rec(o).options) ? arr(rec(o).options) : [o])).map(rec);
+  const values: string[] = [];
+  const labels: Record<string, string> = {};
+  for (const o of flat) {
+    const v = str(o.value);
+    if (!v) continue;
+    values.push(v);
+    const name = str(o.name);
+    if (name && name !== v) labels[v] = name;
+  }
+  if (values.length < 2) return undefined;
+  return { configId: str(cfg.id), current: str(cfg.currentValue), values, ...(Object.keys(labels).length ? { labels } : {}) };
 }
 
 function effortOption(options: unknown): Rec | undefined {
@@ -541,8 +567,8 @@ export class AcpAdapter implements ProviderAdapter {
 
   /** A folder for sessions that are not about the agent's folder (side questions without session/fork). */
   /** A research's tools for an agent of this CLI: here, or on its host through a tunnel back. */
-  researchBridge(tools: WorkspaceTool[], host?: string): Promise<McpBridge> {
-    return host ? startRemoteBridge(host, tools, 'research') : startMcpBridge(tools, { name: 'research' });
+  researchBridge(tools: WorkspaceTool[], host?: string, taskId?: string): Promise<McpBridge> {
+    return host ? startRemoteBridge(host, tools, 'research', taskId) : startMcpBridge(tools, { name: 'research' });
   }
 
   scratchDir(host?: string): string {
@@ -795,11 +821,13 @@ class AcpSession implements ProviderSession {
   private working = false;
   private interruptRequested = false;
   private replaying = false;
-  private queue: Rec[][] = [];
+  private queue: Array<{ id: string; blocks: Rec[] }> = [];
   private idleWaiters: Array<() => void> = [];
   private lastAgentText = '';
   /** The app's instructions, still to go with the next prompt (an agent without ACP system prompts). */
   private instructionsDue?: string;
+  /** The slash commands the ACP agent last reported via `available_commands_update`. */
+  private commands: SlashCommand[] = [];
   private seg?: { role: 'assistant' | 'thought' | 'user'; id: string; text: string; messageId?: string; images?: HistoryImage[] };
   private tools = new Map<string, AcpTool>();
   private declined = new Set<string>();
@@ -809,7 +837,7 @@ class AcpSession implements ProviderSession {
   private model?: { kind: 'config'; configId: string; current: string; list: ModelOption[] } | { kind: 'legacy'; current: string; list: ModelOption[] };
   /** The model the session started on, before any pick: what "the CLI's default" means here. */
   private defaultModel?: string;
-  private reasoningOption?: Rec;
+  private effort?: { configId: string; current: string; values: string[]; labels?: Record<string, string> };
   private defaultEffort?: string;
   private permModes?: Partial<Record<PermissionMode, string>>;
   /** Main agent: the bridge serving its workspace tools. */
@@ -895,8 +923,17 @@ class AcpSession implements ProviderSession {
       // Main agent: the workspace tools, as an MCP server this app serves (acp-mcp.ts), and where to find them.
       if (this.args.tools?.length && !this.args.host) this.bridge = await startMcpBridge(this.args.tools);
       // A research's agent: its research tools, the same way (on its host, through a tunnel back here).
-      if (this.args.extraTools?.length && !this.bridge) this.toolBridge = await this.adapter.researchBridge(this.args.extraTools, this.args.host);
-      const instructions = [this.args.developerInstructions?.trim(), this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? RESEARCH_TOOLS_NOTE : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
+      // Any agent: its monitor tools too. Those alone are not worth failing to start over: without the bridge it goes on.
+      const own = this.args.extraTools ?? [];
+      if (own.length && !this.bridge) {
+        const essential = own.some((t) => t.name.startsWith('research_'));
+        try {
+          this.toolBridge = this.args.researchMcp ? hostToolServer(own, this.args.researchMcp) : await this.adapter.researchBridge(own, this.args.host, this.args.taskId);
+        } catch (error) {
+          if (essential) throw error;
+        }
+      }
+      const instructions = [this.args.developerInstructions?.trim(), this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? toolsNote(own.map((t) => t.name)) : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
       // System prompts: ACP's own field, or Antigravity's `_meta.antigravity.systemPrompt.append`; else with the first prompt.
       const agyAppend = rec(rec(rec(this.agentCaps._meta).antigravity).systemPrompt).append === true;
       const systemPrompt = !instructions
@@ -961,6 +998,8 @@ class AcpSession implements ProviderSession {
       // A mode the agent refused must show: otherwise Auto silently behaves like Ask.
       await this.applyPermissionMode().catch((e: Error) => this.emit({ type: 'progress', text: `Permission mode not applied: ${e.message}` }));
       if (this.args.model && this.model && this.args.model !== this.model.current) await this.setModel(this.args.model).catch((e: Error) => this.emit({ type: 'progress', text: `Model not changed: ${e.message}` }));
+      const effort = this.args.effort ?? this.args.reasoningEffort ?? undefined;
+      if (effort && this.effort) await this.setEffort(effort).catch((error: Error) => this.emit({ type: 'progress', text: `Reasoning effort not applied: ${error.message}` }));
       this.plan = planOf(result ?? {});
       this.emit({ type: 'sessionStarted', nativeSessionId: this.sessionId!, resumed });
       this.refreshLimits();
@@ -1006,16 +1045,31 @@ class AcpSession implements ProviderSession {
   }
 
   private readModels(result: Rec, atStart = false): void {
-    if (Array.isArray(result.configOptions)) {
-      this.reasoningOption = effortOption(result.configOptions);
-      if (atStart) this.defaultEffort = str(this.reasoningOption?.currentValue) || undefined;
+    const e = effortOf(result);
+    if (e) {
+      this.effort = e;
+      if (atStart || this.defaultEffort === undefined || !e.values.includes(this.defaultEffort)) this.defaultEffort = e.current;
+    } else if (Array.isArray(result.configOptions)) {
+      this.effort = undefined;
+      this.defaultEffort = undefined;
     }
     const m = modelsOf(result);
     if (!m) return;
     const before = this.model?.current;
     this.model = m;
     if (atStart && this.defaultModel === undefined) this.defaultModel = m.current;
-    const list = m.list.map((o) => ({ ...o, isDefault: o.id === this.defaultModel }));
+    const eff = this.effort;
+    const list = m.list.map((o) => ({
+      ...o,
+      isDefault: o.id === this.defaultModel,
+      ...(eff
+        ? {
+            efforts: o.reasoningEfforts ?? eff.values,
+            ...(eff.labels ? { effortLabels: eff.labels } : {}),
+            ...(this.defaultEffort ? { defaultEffort: this.defaultEffort } : {}),
+          }
+        : {}),
+    }));
     this.adapter.models.set(this.args.host ?? '', list);
     if (m.current && m.current !== before) this.emit({ type: 'model', model: m.current });
   }
@@ -1042,24 +1096,24 @@ class AcpSession implements ProviderSession {
     }
   }
 
-  async setReasoningEffort(effort: string | null): Promise<void> {
-    const value = effort === null ? this.defaultEffort : effort;
-    if (value && (!this.reasoningOption || !choiceValues(this.reasoningOption).some(choice => choice.value === value))) throw new Error(`${this.label} does not offer reasoning effort: ${value}.`);
-    const previous = this.args.reasoningEffort;
-    this.args.reasoningEffort = effort;
-    try { if (!this.working) await this.applyReasoningEffort(); }
-    catch (error) { this.args.reasoningEffort = previous; throw error; }
+  async setEffort(effort: string | undefined): Promise<void> {
+    if (effort && !this.effort?.values.includes(effort)) throw new Error(`${this.label} does not offer reasoning effort: ${effort}.`);
+    if (!this.working) await this.applyEffort(effort);
+    this.args.effort = effort;
+    this.args.reasoningEffort = undefined;
   }
 
-  private async applyReasoningEffort(): Promise<void> {
-    const option = this.reasoningOption;
-    const value = this.args.reasoningEffort === null ? this.defaultEffort : this.args.reasoningEffort;
-    if (!value || !this.conn || !this.sessionId) return;
-    if (!option || !choiceValues(option).some(choice => choice.value === value)) throw new Error(`${this.label} does not offer reasoning effort: ${value}.`);
-    if (option.currentValue === value) return;
-    const result = rec(await this.conn.rpc('session/set_config_option', { sessionId: this.sessionId, configId: str(option.id), value }));
-    if (Array.isArray(result.configOptions)) this.readModels(result);
-    else option.currentValue = value;
+  setReasoningEffort(effort: string | null): Promise<void> {
+    return this.setEffort(effort ?? undefined);
+  }
+
+  private async applyEffort(effort: string | undefined): Promise<void> {
+    if (!this.conn || this.conn.closed || !this.sessionId || !this.effort) return;
+    const target = effort ?? this.defaultEffort;
+    if (!target || target === this.effort.current) return;
+    const r = rec(await this.conn.rpc('session/set_config_option', { sessionId: this.sessionId, configId: this.effort.configId, value: target }));
+    if (Array.isArray(r.configOptions)) this.readModels(r);
+    else this.effort = { ...this.effort, current: target };
   }
 
   private setCurrentModel(id: string): void {
@@ -1082,23 +1136,32 @@ class AcpSession implements ProviderSession {
     return blocks;
   }
 
-  async send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[] }): Promise<Delivery> {
+  async send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[]; steerId?: string }): Promise<Delivery> {
     if (!this.conn || this.conn.closed || !this.sessionId) throw new Error(`${this.label} session is not connected.`);
     const blocks = await this.promptBlocks(text, opts?.images ?? []);
     // A round the agent started by itself has no prompt to wait for: it ends here, and this one goes.
     if (this.working && this.background) this.finishTurn({ stopReason: 'end_turn' });
     if (this.working && opts?.interrupt) {
       await this.waitForIdle(() => this.cancel());
-      this.startTurn([...this.queue.splice(0).flat(), ...blocks]);
+      const drained = this.queue.splice(0);
+      for (const q of drained) this.emit({ type: 'steerConsumed', steerId: q.id });
+      this.startTurn([...drained.flatMap((q) => q.blocks), ...blocks]);
       return 'interrupt';
     }
     if (this.working) {
       // ACP has no steering: kept, and sent as the next prompt the moment this turn ends.
-      this.queue.push(blocks);
+      this.queue.push({ id: opts?.steerId ?? randomUUID(), blocks });
       return 'steer';
     }
     this.startTurn(blocks);
     return 'turn';
+  }
+
+  async cancelSteer(steerId: string): Promise<boolean> {
+    const idx = this.queue.findIndex((q) => q.id === steerId);
+    if (idx < 0) return false;
+    this.queue.splice(idx, 1);
+    return true;
   }
 
   private startTurn(blocks: Rec[]): void {
@@ -1113,12 +1176,12 @@ class AcpSession implements ProviderSession {
     const said = blocks.filter((b) => b.type === 'text').map((b) => str(b.text)).join('\n').trim();
     if (said) this.said.push({ role: 'user', text: said });
     // A slash command must be the whole prompt for the agent to run it; first-prompt instructions wait.
-    const slash = blocks.length === 1 && blocks[0].type === 'text' && isSlashCommand(str(blocks[0].text));
+    const slash = blocks.length === 1 && blocks[0].type === 'text' && isSlashCommand(str(blocks[0].text), this.commands);
     const due = slash ? undefined : this.instructionsDue;
     const prompt = due ? [{ type: 'text', text: `<system-reminder>\n${due}\n</system-reminder>` }, ...blocks] : blocks;
     if (due) this.instructionsDue = undefined;
-    const request = async () => { await this.applyReasoningEffort(); return conn.rpc('session/prompt', { sessionId: this.sessionId, prompt }, 0); };
-    request().then(
+    this.applyEffort(this.args.effort ?? this.args.reasoningEffort ?? undefined)
+      .then(() => conn.rpc('session/prompt', { sessionId: this.sessionId, prompt }, 0)).then(
       (r) => this.finishTurn(rec(r)),
       (error: unknown) => this.finishTurn(undefined, error),
     );
@@ -1229,7 +1292,11 @@ class AcpSession implements ProviderSession {
     this.refreshLimits();
     for (const resolve of this.idleWaiters.splice(0)) resolve();
     // Messages sent while it worked go next.
-    if (this.queue.length && !this.closed) this.startTurn(this.queue.splice(0).flat());
+    if (this.queue.length && !this.closed) {
+      const drained = this.queue.splice(0);
+      for (const q of drained) this.emit({ type: 'steerConsumed', steerId: q.id });
+      this.startTurn(drained.flatMap((q) => q.blocks));
+    }
   }
 
   /** The account's limits, for a CLI that prints them: after the start and after turns (at most once a minute per machine). */
@@ -1356,6 +1423,10 @@ class AcpSession implements ProviderSession {
         else if (caps.close) await conn.rpc('session/close', { sessionId: sideId }, 15_000).catch(() => undefined);
       }
     }
+  }
+
+  run(): RunHandle | undefined {
+    return this.conn?.run();
   }
 
   leave(): RunHandle | undefined {
@@ -1509,9 +1580,11 @@ class AcpSession implements ProviderSession {
     }
     switch (kind) {
       case 'available_commands_update':
-        this.adapter.commands.set(this.args.host ?? '', new Set(arr(u.availableCommands).map(rec).map(command => str(command.name).replace(/^\//, ''))));
+        if (this.replaying) return;
+        this.commands = slashCommands(arr(u.availableCommands).map(rec).map((c) => ({ name: c.name, description: c.description, hint: rec(c.input).hint })));
+        this.adapter.commands.set(this.args.host ?? '', new Set(this.commands.map((command) => command.name)));
         if (this.sessionId) this.refreshLimits();
-        if (!this.replaying) this.emit({ type: 'commands', commands: slashCommands(arr(u.availableCommands).map(rec).map((c) => ({ name: c.name, description: c.description, hint: rec(c.input).hint }))) });
+        this.emit({ type: 'commands', commands: this.commands });
         return;
       case 'agent_message_chunk':
         return this.chunk('assistant', u);

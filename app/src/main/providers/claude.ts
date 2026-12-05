@@ -10,8 +10,8 @@ import type {
   Query,
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AttentionQuestion, ForkPoint, ModelOption, NativeSessionInfo, PermissionMode, ProviderCapabilities, ReasoningEffort, TransientKind } from '../../shared/types';
-import { slashCommands } from '../../shared/types';
+import type { AttentionQuestion, ForkPoint, ModelOption, NativeSessionInfo, PermissionMode, ProviderCapabilities, TransientKind } from '../../shared/types';
+import { slashCommandName, slashCommands } from '../../shared/types';
 import { transientKind } from '../retry';
 import { childEnv, findExecutable, run } from '../util/exec';
 import { sshError, sshRun } from '../util/ssh';
@@ -20,7 +20,7 @@ import { checkRemoteStart, entrypointOf, remoteRealpath, isSubAgentEntrypoint, r
 import { ClaudePlanTracker, claudeToolCall, claudeToolResult } from './claude-content';
 import { ClaudeSubtasks } from './subtasks';
 import { findSessionFile, removeIfNoFiles, removePaths, SAFE_ID } from './session-file';
-import { leaveRun, type RunHandle } from '../util/detached';
+import { leaveRun, type RunHandle, runOf } from '../util/detached';
 import { cleanUserText } from './user-text';
 import type { WorkspaceTool } from '../main-agent';
 import type { ApprovalResponse, Delivery, ForkSessionOpts, HistoryImage, ImageInput, ProviderAdapter, ProviderEvent, ProviderSession, StartArgs } from './types';
@@ -34,7 +34,7 @@ type SDK = typeof import('@anthropic-ai/claude-agent-sdk');
 let sdkPromise: Promise<SDK> | undefined;
 const loadSdk = () => (sdkPromise ??= import('@anthropic-ai/claude-agent-sdk'));
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-const claudeEffort = (effort: StartArgs['reasoningEffort']) => CLAUDE_EFFORTS.find((level) => level === effort);
+const claudeEffort = (effort: string | undefined) => CLAUDE_EFFORTS.find((level) => level === effort);
 
 const rec = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
@@ -211,7 +211,18 @@ export class ClaudeAdapter implements ProviderAdapter {
     });
     try {
       const models = await q.supportedModels();
-      return models.map((m) => ({ id: m.value, label: m.displayName || m.value, description: m.description, resolves: m.resolvedModel, isDefault: m.value === 'default', reasoningEfforts: m.supportedEffortLevels }));
+      return models.map((m) => {
+        const efforts = m.supportsEffort && Array.isArray(m.supportedEffortLevels) && m.supportedEffortLevels.length ? [...m.supportedEffortLevels] : undefined;
+        const defaultEffort = efforts ? (efforts.includes('high') ? 'high' : efforts[Math.floor(efforts.length / 2)]) : undefined;
+        return {
+          id: m.value,
+          label: m.displayName || m.value,
+          description: m.description,
+          resolves: m.resolvedModel,
+          isDefault: m.value === 'default',
+          ...(efforts ? { efforts, defaultEffort } : {}),
+        };
+      });
     } finally {
       release();
       q.close();
@@ -407,6 +418,7 @@ class ClaudeSession implements ProviderSession {
   private query?: Query;
   private sessionId?: string;
   private queue: SDKUserMessage[] = [];
+  private pendingSteers = new Set<string>();
   private wake?: () => void;
   private closed = false;
   /** On an SSH host: how its CLI process last ended, to explain a failure. */
@@ -432,6 +444,12 @@ class ClaudeSession implements ProviderSession {
   private plans = new ClaudePlanTracker();
   /** Sub-agents started by the Agent tool, for the sidebar's sub-agent marks. */
   private subtasks = new ClaudeSubtasks();
+  /** Terminal-only commands reported in init (e.g. exit, statusline); filtered out from chat menus. */
+  private terminalCommands = new Set<string>();
+  /** Skill names reported in init, so supportedCommands() entries can be tagged as kind 'skill'. */
+  private knownSkills = new Set<string>();
+  /** Leading slash command sent in the active turn (labels local_command_output / status cards). */
+  private activeSlashCommand?: string;
 
   constructor(
     private args: StartArgs,
@@ -475,7 +493,9 @@ class ClaudeSession implements ProviderSession {
     this.sessionId = resumeId ?? randomUUID();
     // Artifacts (pages published to claude.ai), as in the interactive CLI: the SDK leaves them off unless asked.
     // A CLAUDE_ variable, so it reaches a session on an SSH host too.
-    const env = { ...childEnv(), ...(this.args.artifacts ? { CLAUDE_CODE_ARTIFACT: '1' } : {}) };
+    const base = childEnv();
+    const appEnv: Record<string, string> = this.args.artifacts ? { CLAUDE_CODE_ARTIFACT: '1' } : {};
+    const env = { ...base, ...appEnv };
     const privateDeny = host ? [] : privateFolders(this.args.cwd);
     this.query = sdk.query({
       prompt: this.prompts(),
@@ -483,7 +503,8 @@ class ClaudeSession implements ProviderSession {
         cwd: this.args.cwd,
         env,
         pathToClaudeCodeExecutable: executable,
-        ...(host ? { spawnClaudeCodeProcess: remoteSpawn(host, this.args.cwd, env, (exit) => (this.remoteExit = exit), { onSpawn: (p) => (this.remoteProc = p) }) } : {}),
+        // The host gets the SDK's variables and, always, the app's own.
+        ...(host ? { spawnClaudeCodeProcess: remoteSpawn(host, this.args.cwd, base, (exit) => (this.remoteExit = exit), { onSpawn: (p) => (this.remoteProc = p), appEnv }) } : {}),
         ...(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }),
         systemPrompt: {
           type: 'preset',
@@ -509,7 +530,7 @@ class ClaudeSession implements ProviderSession {
         permissionMode: CLAUDE_MODE[this.args.permissionMode ?? 'auto'],
         ...(this.args.additionalDirectories?.length ? { additionalDirectories: this.args.additionalDirectories } : {}),
         ...(this.args.model ? { model: this.args.model } : {}),
-        effort: claudeEffort(this.args.reasoningEffort),
+        effort: claudeEffort(this.args.effort ?? this.args.reasoningEffort ?? undefined),
         // Claude in Chrome, as `claude --chrome`: its browser tools (deferred until used) drive the user's Chrome.
         ...(this.args.chrome ? { extraArgs: { chrome: null } } : {}),
         canUseTool: this.canUseTool,
@@ -519,7 +540,7 @@ class ClaudeSession implements ProviderSession {
         ...(!this.args.tools?.length && (this.args.extraTools?.length || this.args.peerTools?.length)
           ? {
               mcpServers: {
-                ...(this.args.extraTools?.length ? { research: toolServer(sdk, 'research', this.args.extraTools) } : {}),
+                ...(this.args.extraTools?.length ? { research: (this.args.researchMcp ? { type: 'stdio' as const, ...this.args.researchMcp } : toolServer(sdk, 'research', this.args.extraTools)) } : {}),
                 ...(this.args.peerTools?.length ? peerToolOptions(sdk, this.args.peerTools).mcpServers : {}),
               },
               ...(this.args.extraTools?.length ? { allowedTools: this.args.extraTools.map((t) => `mcp__research__${t.name}`) } : {}),
@@ -546,11 +567,14 @@ class ClaudeSession implements ProviderSession {
     }
   }
 
-  async send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[] }): Promise<Delivery> {
+  async send(text: string, opts?: { interrupt?: boolean; images?: ImageInput[]; steerId?: string }): Promise<Delivery> {
     if (this.closed || !this.query) throw new Error('Claude session is not connected.');
     // Read before anything changes, so an image that cannot be read leaves the turn as it was.
     const content = opts?.images?.length ? await claudeUserContent(text, opts.images) : text;
+    const cmd = !opts?.images?.length ? slashCommandName(text) : undefined;
+    this.activeSlashCommand = cmd ? `/${cmd}` : undefined;
     let delivery: Delivery = 'turn';
+    let steerUuid: string | undefined;
     if (this.active && opts?.interrupt) {
       // Stop now; the message below then starts the next turn.
       this.interruptRequested = true;
@@ -558,17 +582,52 @@ class ClaudeSession implements ProviderSession {
       delivery = 'interrupt';
     } else if (this.active) {
       // Claude Code folds a queued message into the running turn at the next tool boundary.
+      // Stamp a UUID so cancel_async_message can withdraw it while it is still queued.
       delivery = 'steer';
+      steerUuid = opts?.steerId ?? randomUUID();
+      this.pendingSteers.add(steerUuid);
     } else {
       this.beginTurn();
     }
     this.queue.push({
       type: 'user',
+      ...(steerUuid ? { uuid: steerUuid } : {}),
       message: { role: 'user', content },
       parent_tool_use_id: null,
     } as SDKUserMessage);
     this.wake?.();
     return delivery;
+  }
+
+  async cancelSteer(steerId: string): Promise<boolean> {
+    const idx = this.queue.findIndex((m) => m.uuid === steerId);
+    if (idx >= 0) {
+      this.queue.splice(idx, 1);
+      this.pendingSteers.delete(steerId);
+      return true;
+    }
+    if (!this.query || this.closed || !this.pendingSteers.has(steerId)) return false;
+    try {
+      const fn = (this.query as unknown as { cancelAsyncMessage?: (uuid: string) => Promise<boolean> }).cancelAsyncMessage;
+      if (!fn) return false;
+      const cancelled = await fn.call(this.query, steerId);
+      this.pendingSteers.delete(steerId);
+      if (!cancelled) this.emit({ type: 'steerConsumed', steerId });
+      return !!cancelled;
+    } catch {
+      return false;
+    }
+  }
+
+  async steer(text: string): Promise<boolean> {
+    if (this.closed || !this.query || !this.active) return false;
+    this.queue.push({
+      type: 'user',
+      message: { role: 'user', content: text },
+      parent_tool_use_id: null,
+    } as SDKUserMessage);
+    this.wake?.();
+    return true;
   }
 
   private beginTurn(): void {
@@ -613,11 +672,13 @@ class ClaudeSession implements ProviderSession {
     if (model) this.emit({ type: 'model', model });
   }
 
-  async setReasoningEffort(effort: ReasoningEffort | null): Promise<void> {
+  /** Applies thinking/reasoning effort mid-session via Claude Code's flag settings layer. */
+  async setEffort(effort: string | undefined): Promise<void> {
     const level = claudeEffort(effort);
-    if (effort !== null && !level) throw new Error('Claude Code does not support this reasoning effort.');
+    if (effort && !level) throw new Error('Claude Code does not support this reasoning effort.');
     await this.query?.applyFlagSettings({ effortLevel: level ?? null });
-    this.args.reasoningEffort = effort;
+    this.args.effort = effort;
+    this.args.reasoningEffort = undefined;
   }
 
   async setRemoteControl(on: boolean, name?: string): Promise<{ url?: string }> {
@@ -648,6 +709,44 @@ class ClaudeSession implements ProviderSession {
 
   async reloadSkills(): Promise<void> {
     await this.query?.reloadPlugins().catch((e: Error) => console.warn('[claude] skills', e.message));
+    void this.refreshCommands();
+  }
+
+  /** Fetches full command metadata (descriptions & argument hints) via the SDK control channel. */
+  private async refreshCommands(): Promise<void> {
+    if (this.closed || !this.query) return;
+    const q = this.query as unknown as { supportedCommands?: () => Promise<Array<{ name?: unknown; description?: unknown; argumentHint?: unknown }>> };
+    if (typeof q.supportedCommands !== 'function') return;
+    try {
+      const list = await q.supportedCommands();
+      if (this.closed || !Array.isArray(list) || !list.length) return;
+      this.emitClaudeCommands(list);
+    } catch {
+      // Older CLIs without supportedCommands still have the names from init.slash_commands.
+    }
+  }
+
+  private emitClaudeCommands(items: Array<{ name?: unknown; description?: unknown; argumentHint?: unknown; hint?: unknown }>): void {
+    const filtered = items
+      .filter((c) => {
+        const name = typeof c.name === 'string' ? c.name.trim().replace(/^\//, '') : '';
+        return !!name && !this.terminalCommands.has(name);
+      })
+      .map((c) => {
+        const name = typeof c.name === 'string' ? c.name.trim().replace(/^\//, '') : '';
+        return {
+          name,
+          description: c.description,
+          hint: c.argumentHint ?? c.hint,
+          kind: this.knownSkills.has(name) ? ('skill' as const) : ('command' as const),
+        };
+      });
+    const normalized = slashCommands(filtered);
+    if (normalized.length) this.emit({ type: 'commands', commands: normalized });
+  }
+
+  run(): RunHandle | undefined {
+    return this.closed ? undefined : runOf(this.remoteProc);
   }
 
   leave(): RunHandle | undefined {
@@ -785,11 +884,82 @@ class ClaudeSession implements ProviderSession {
         this.emit({ type: 'sessionStarted', nativeSessionId: id, resumed: !!this.args.resumeNativeSessionId });
       }
       if (str(m.model) && !history) this.emit({ type: 'model', model: str(m.model) });
-      // Names only in init; commands bound to the terminal (exit, statusline…) mean nothing in a chat window.
-      if (!history && Array.isArray(m.slash_commands)) {
-        const terminal = new Set(Array.isArray(m.terminal_slash_commands) ? m.terminal_slash_commands.map(String) : []);
-        this.emit({ type: 'commands', commands: slashCommands(m.slash_commands.map(String).filter((n: string) => !terminal.has(n)).map((name: string) => ({ name }))) });
+      if (!history) {
+        this.terminalCommands = new Set(Array.isArray(m.terminal_slash_commands) ? m.terminal_slash_commands.map(String) : []);
+        this.knownSkills = new Set(Array.isArray(m.skills) ? m.skills.map(String) : []);
+        if (Array.isArray(m.slash_commands)) {
+          this.emitClaudeCommands(m.slash_commands.map((name) => ({ name: String(name) })));
+        }
+        // Upgrade with descriptions & argument hints from supportedCommands() asynchronously.
+        void this.refreshCommands();
       }
+      return;
+    }
+    if (type === 'system' && m.subtype === 'commands_changed') {
+      if (!history && Array.isArray(m.commands)) {
+        this.emitClaudeCommands(m.commands.map(rec));
+      }
+      return;
+    }
+    if (type === 'system' && m.subtype === 'local_command_output') {
+      if (history) return;
+      const out = stripAnsi(str(m.content)).trim();
+      if (out) {
+        this.emit({
+          type: 'transcriptItem',
+          itemId: str(m.uuid) || `cmd-out-${randomUUID()}`,
+          role: 'system',
+          text: out,
+          commandOutput: { command: this.activeSlashCommand, kind: 'output' },
+        });
+      }
+      return;
+    }
+    if (type === 'system' && m.subtype === 'informational') {
+      if (history) return;
+      const out = stripAnsi(str(m.content)).trim();
+      const level = str(m.level);
+      if (out && (level !== 'info' || !!this.activeSlashCommand)) {
+        this.emit({
+          type: 'transcriptItem',
+          itemId: str(m.uuid) || `cmd-info-${randomUUID()}`,
+          role: 'system',
+          text: out,
+          commandOutput: { command: this.activeSlashCommand, kind: level === 'warning' ? 'error' : 'status' },
+        });
+      }
+      return;
+    }
+    if (type === 'system' && m.subtype === 'status') {
+      if (history) return;
+      if (m.status === 'compacting') this.emit({ type: 'progress', text: 'Compacting context…' });
+      if (m.compact_result === 'failed') {
+        const err = stripAnsi(str(m.compact_error)).trim();
+        this.emit({
+          type: 'transcriptItem',
+          itemId: str(m.uuid) || `compact-err-${randomUUID()}`,
+          role: 'system',
+          text: err || 'Context compaction failed.',
+          commandOutput: { command: '/compact', kind: 'error' },
+        });
+      }
+      return;
+    }
+    if (type === 'system' && m.subtype === 'compact_boundary') {
+      if (history) return;
+      const meta = rec(m.compact_metadata);
+      const preTokens = typeof meta.pre_tokens === 'number' && meta.pre_tokens > 0 ? meta.pre_tokens : undefined;
+      const postTokens = typeof meta.post_tokens === 'number' && meta.post_tokens > 0 ? meta.post_tokens : undefined;
+      this.emit({
+        type: 'transcriptItem',
+        itemId: str(m.uuid) || `compact-${randomUUID()}`,
+        role: 'system',
+        text: 'Compacted context',
+        commandOutput: { command: '/compact', kind: 'status', ...(preTokens ? { preTokens } : {}), ...(postTokens ? { postTokens } : {}) },
+      });
+      // Pinned context is anchored again after it (workspace: 'compacted').
+      this.emit({ type: 'compacted', ...(preTokens ? { preTokens } : {}), ...(postTokens ? { postTokens } : {}) });
+      if (postTokens) this.emit({ type: 'usage', context: postTokens });
       return;
     }
     if (type === 'system' && m.subtype === 'api_retry') {
@@ -868,9 +1038,26 @@ class ClaudeSession implements ProviderSession {
       return;
     }
     if (type === 'user') {
+      const uuid = str(m.uuid);
+      if (!history && uuid && this.pendingSteers.delete(uuid)) {
+        this.emit({ type: 'steerConsumed', steerId: uuid });
+      }
       const content = rec(m.message).content;
       if (typeof content === 'string') {
-        const text = history ? cleanUserText(content) : '';
+        if (!history) {
+          const local = extractLocalCommandOutput(content);
+          if (local) {
+            this.emit({
+              type: 'transcriptItem',
+              itemId: str(m.uuid) || `cmd-local-${randomUUID()}`,
+              role: 'system',
+              text: local.text,
+              commandOutput: { command: this.activeSlashCommand, kind: local.kind },
+            });
+          }
+          return;
+        }
+        const text = cleanUserText(content);
         if (text) this.emit({ type: 'transcriptItem', itemId: str(m.uuid), role: 'user', text, history });
         return;
       }
@@ -918,6 +1105,7 @@ class ClaudeSession implements ProviderSession {
       if (history) return;
       // One result per turn, however many messages were folded into it.
       this.active = false;
+      this.activeSlashCommand = undefined;
       const success = m.subtype === 'success' && m.is_error !== true;
       const status = this.interruptRequested ? 'interrupted' : success ? 'completed' : 'failed';
       this.interruptRequested = false;
@@ -935,4 +1123,26 @@ class ClaudeSession implements ProviderSession {
       this.lastAssistantText = '';
     }
   }
+}
+
+/** Removes terminal ANSI CSI/OSC color and cursor escape codes from local slash-command output. */
+export function stripAnsi(text: string): string {
+  return text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+/** Extracts `<local-command-stdout>` / `<local-command-stderr>` emitted by older Claude CLIs during live turns. */
+export function extractLocalCommandOutput(raw: string): { kind: 'output' | 'error'; text: string } | undefined {
+  const err = [...raw.matchAll(/<local-command-stderr>([\s\S]*?)<\/local-command-stderr>/g)]
+    .map((m) => stripAnsi(m[1]).trim())
+    .filter(Boolean)
+    .join('\n');
+  if (err) return { kind: 'error', text: err };
+  const out = [...raw.matchAll(/<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/g)]
+    .map((m) => stripAnsi(m[1]).trim())
+    .filter(Boolean)
+    .join('\n');
+  if (out) return { kind: 'output', text: out };
+  return undefined;
 }

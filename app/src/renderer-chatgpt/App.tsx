@@ -11,7 +11,8 @@ import { savePreview } from './preview-store';
 import { SideSlot } from './side-slot';
 import { Icon } from './components/bits';
 import { ImportDialog, NewTaskDialog } from './components/Dialogs';
-import { readiness, ReadinessBadge, SettingsPage } from './components/Settings';
+import { readiness, ReadinessBadge, resolveSettingsTab, SettingsPage, type SettingsTabId } from './components/Settings';
+import { useThemeHost } from '../renderer/theme-host';
 import { PROVIDER_LABEL } from './components/bits';
 import { FocusView } from './components/FocusView';
 import { SubtaskView } from './components/SubtaskView';
@@ -145,6 +146,11 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(() => sessionStorage.getItem('amw.appearanceReturn') === '1');
   // Opened from elsewhere (e.g. an agent's memory chip) at a given section.
   const [settingsSection, setSettingsSection] = useState<string | undefined>(() => sessionStorage.getItem('amw.appearanceReturn') ? 'appearance' : undefined);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>(() => resolveSettingsTab(settingsSection));
+  const { payload: theme } = useThemeHost(settingsOpen, !!snapshot);
+  useEffect(() => {
+    if (settingsSection) setSettingsTab(resolveSettingsTab(settingsSection));
+  }, [settingsSection]);
   useEffect(() => { sessionStorage.removeItem('amw.appearanceReturn'); }, []);
   useChatAppearance(snapshot?.settings, settingsOpen, focusId, 'chatgpt');
   useEffect(() => {
@@ -393,7 +399,15 @@ export function App() {
             }}
           />
         ) : settingsOpen ? (
-          <SettingsPage snapshot={snapshot} section={settingsSection} onClose={() => (setSettingsOpen(false), setSettingsSection(undefined))} />
+          <SettingsPage
+            snapshot={snapshot}
+            theme={theme}
+            activeTab={settingsTab}
+            onSelectTab={(tab) => { setSettingsTab(tab); setSettingsSection(undefined); }}
+            section={settingsSection}
+            onClose={() => (setSettingsOpen(false), setSettingsSection(undefined))}
+            onOpenTask={(taskId) => { setSettingsOpen(false); setFocusId(taskId); }}
+          />
         ) : focusTask ? (
           <FocusView
             onVoiceSlot={setVoiceSlot}

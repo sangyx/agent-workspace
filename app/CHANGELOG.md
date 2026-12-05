@@ -2,6 +2,67 @@
 
 Entries from v0.16.2 on are written by release-please from the Conventional Commit titles of merged pull requests (see CONTRIBUTING.md). Earlier releases: [GitHub releases](https://github.com/Flitternie/agent-workspace/releases).
 
+## [0.23.0](https://github.com/Flitternie/agent-workspace/compare/v0.22.1...v0.23.0) (2026-12-04)
+
+### Features
+- **Monitors.** Keep an eye on anything that runs for a long time: how many of 50,000 queries are done, GPU memory, a disk, a log. Tell an agent what to watch in a sentence and it writes the command; the reading updates live above its reply box and in its Monitors tab, with rate and time left for progress. Pin any monitor to the sidebar or to its agent's card in the Overview, and drag the cards into the order you want. It works on SSH hosts too, carries on through sleep and lost connections, and tells you (or the agent) when a job finishes, stalls or fails. ([#156](https://github.com/Flitternie/agent-workspace/pull/156))
+- **Slash commands and skills in every agent.** Type `/` in an agent's box for the commands and skills its CLI offers, in Claude Code, Codex, OpenCode and Antigravity alike. Commands such as `/compact`, `/usage` and `/review` run in the CLI and show their result in the conversation. ([#152](https://github.com/Flitternie/agent-workspace/pull/152))
+- **Pinned context.** Pin a plan, a constraint or any passage you select to one agent's context. It stays with that agent through long detours and is given back to it after the CLI compacts the conversation; pins are kept per task, apart from your memory. ([#154](https://github.com/Flitternie/agent-workspace/pull/154))
+- **Make a skin by describing it.** Settings › Appearance has Vibe create and Vibe edit: describe a mood or paste a screenshot, and an agent writes the skin while the app restyles itself as you watch. ([#153](https://github.com/Flitternie/agent-workspace/pull/153))
+- **Archive a whole project.** Right-click a project in the sidebar to archive it: its agents and teams move to Archived and out of the Overview without stopping. A new request or a message brings it back. ([#155](https://github.com/Flitternie/agent-workspace/pull/155))
+
+### Improvements
+- **Take back a message sent mid-turn.** A message you send while an agent is working can be withdrawn before the agent picks it up, and its text goes back to your box; on Codex, Send now delivers it at once. ([#155](https://github.com/Flitternie/agent-workspace/pull/155))
+
+## [0.22.1](https://github.com/Flitternie/agent-workspace/compare/v0.22.0...v0.22.1) (2026-12-03)
+
+
+### Features
+
+* one dropdown and menu look across skins; header info shown once ([#148](https://github.com/Flitternie/agent-workspace/issues/148)) ([96d7365](https://github.com/Flitternie/agent-workspace/commit/96d736517d181e2a2ccc7033757fafb83f81e66f))
+
+
+### Bug Fixes
+
+* **preview:** worktree previews, dark code highlighting, and unified control tokens ([#149](https://github.com/Flitternie/agent-workspace/issues/149)) ([a318a27](https://github.com/Flitternie/agent-workspace/commit/a318a2715e15278f06ec82093c95697f24156b41))
+* **ui:** finished agents rise to the top; tool row actions stay on one line ([#151](https://github.com/Flitternie/agent-workspace/issues/151)) ([4b7601b](https://github.com/Flitternie/agent-workspace/commit/4b7601be39545b3aca877b4b9aafd31158001407))
+
+## [0.22.0](https://github.com/Flitternie/agent-workspace/compare/v0.21.0...v0.22.0) (2026-12-03)
+
+### Features
+- **Files beside every agent.** A Files button in the agent's header opens its folder as a tree, on an SSH host too. Files the agent changed are marked as editors mark them (M, A, U, D, with line counts), and a filter shows only what changed this turn, in this conversation or not yet committed; a changed file opens with its diff. ⌘P opens any file by name. ([#141](https://github.com/Flitternie/agent-workspace/pull/141))
+- **The side column as tabs.** Files, the task map, side questions, memory and every file you open sit in one row of tabs, each closable, with + to open more; scroll the row with the mouse wheel when it is full. Each agent keeps its own tabs. ([#141](https://github.com/Flitternie/agent-workspace/pull/141))
+- **Files for teams.** A team's page has the same tabs: browse the team's folder, see what is not committed, and open the tables, plots and notebooks its agents write, including files named in a node's view or a conversation. ([#142](https://github.com/Flitternie/agent-workspace/pull/142))
+- **Research is now Teams.** The app and the README call a research a team: agents on any CLI and any machine, led by one that takes their questions. The team chart shows which CLI each agent works on. ([#140](https://github.com/Flitternie/agent-workspace/pull/140))
+- **Skins.** Settings › Appearance offers six skins: Standard, Studio and Editorial, each light or dark. You can also drop your own CSS or skin pack into the themes folder and see it reload as you edit. ([#143](https://github.com/Flitternie/agent-workspace/pull/143))
+
+### Improvements
+- **Previews of files on SSH hosts keep up.** A file is read only as far as it is shown and only again when it changed, and an open preview refreshes when the file changes by any means. Long files show their start with Load more, binary files say so, a name found in several folders asks which one, HTML pages load their own styles, scripts and images, and notebooks show their cells and outputs. ([#141](https://github.com/Flitternie/agent-workspace/pull/141))
+- **A smoother window.** Resizing, zooming and moving the window to another display stay responsive with long conversations and large previews open, and the app no longer repaints all the time while agents work. ([#139](https://github.com/Flitternie/agent-workspace/pull/139))
+
+### Bug Fixes
+- **Forking from the sidebar opens the fork.** Forking from an agent's right-click menu went back to the Overview; it now opens the new agent. Forking lives in the right-click menus of the sidebar and of messages. ([#141](https://github.com/Flitternie/agent-workspace/pull/141))
+
+## [0.21.0](https://github.com/Flitternie/agent-workspace/compare/v0.20.3...v0.21.0) (2026-12-01)
+
+### Features
+- **Research goes on without the app.** A research on an SSH host now lives on that machine. Its agents keep their research tools there, as an MCP server their own CLI runs, so the tools work whether a session is driven from the app, from Remote Control or from a terminal. Quit the app and the research carries on:
+  - an agent that stops on a passing model error is told to carry on;
+  - any other problem is reported to the lead, which is started again if needed;
+  - permission requests go to the lead;
+  - messages between agents are delivered;
+  - the lead can start new agents.
+
+  When you open the app again, it picks up everything that happened meanwhile and tells the lead. ([#137](https://github.com/Flitternie/agent-workspace/pull/137))
+- **Agents that fail quietly are caught.** Every few minutes each research agent is checked: a CLI that ended, a turn that stopped on an error, an agent silent for 20 minutes while working, or one waiting 30 minutes for an answer. The agent's node gets a red mark, and the lead is told what nobody has dealt with yet. ([#137](https://github.com/Flitternie/agent-workspace/pull/137))
+
+### Improvements
+- **Codex on SSH hosts runs in Codex's own daemon.** A Codex agent on a host keeps working through dropped connections and the app closing. When you reconnect, its turn continues live, and any approval it was waiting for is asked again. ([#137](https://github.com/Flitternie/agent-workspace/pull/137))
+
+### Bug Fixes
+- **Artifacts on SSH hosts.** Claude Code agents on an SSH host can publish pages and slide decks to claude.ai again. ([#136](https://github.com/Flitternie/agent-workspace/pull/136))
+- **Deleting an OpenCode agent deletes its conversation.** Its saved conversation was left behind before. ([#137](https://github.com/Flitternie/agent-workspace/pull/137))
+
 ## [0.20.3](https://github.com/Flitternie/agent-workspace/compare/v0.20.2...v0.20.3) (2026-11-30)
 
 ### Features

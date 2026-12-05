@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createElectronWorkspaceHost } from "./electron-host";
 import { Updater } from "./updater";
+import { parseThemeSwatch, type ThemePayload } from "../shared/themes";
 const appRoot = app.getAppPath();
 const demoMode = process.env.AMW_MODE === "demo";
 const userBase = app.isPackaged
@@ -78,6 +79,14 @@ app.on("second-instance", () => {
   win.focus();
 });
 let host: ReturnType<typeof createElectronWorkspaceHost> | undefined;
+function syncWindowTheme(payload: ThemePayload): void {
+  if (!win || win.isDestroyed()) return;
+  const swatch = payload.customCss?.enabled ? parseThemeSwatch(payload.css) : undefined;
+  const bg = swatch?.sidebar?.startsWith('#') ? swatch.sidebar : payload.skin?.scheme === 'dark' ? '#111317' : '#f4f5f7';
+  const vibrant = process.platform === 'darwin' && payload.skin?.vibrancy === 'sidebar';
+  if (process.platform === 'darwin') win.setVibrancy(vibrant ? 'sidebar' : null);
+  win.setBackgroundColor(vibrant ? '#00000000' : bg);
+}
 /**
  * Automated tests run the app in the background (AMW_BACKGROUND=1): no window on screen, no Dock icon,
  * never the frontmost app, so a test run does not take the keyboard from whoever is typing. The page
@@ -162,12 +171,14 @@ app.whenReady().then(() => {
       join(userBase, app.isPackaged ? "Models" : ".models"),
     demo: demoMode,
     updater,
+    onTheme: syncWindowTheme,
     memorySync: !demoMode || process.env.AMW_MEMORY_SYNC === "1",
     afterInvoke: (channel, input, _result, workspace) => {
       if (channel === 'settings:update' && (input as {chatAppearance?: unknown}).chatAppearance && !devUrl)
         setTimeout(() => renderInterface(workspace.snapshot().settings.chatAppearance?.interfaceStyle), 0);
     },
   });
+  syncWindowTheme(host.theme());
   if (updater) {
     host.workspace.setUpdate(updater.snapshot);
     if (!demoMode) updater.start(updateApi ? 500 : 15_000);

@@ -55,18 +55,39 @@ describe('changed this turn', () => {
     await expect.poll(() => row.count(), { timeout: 30_000 }).toBe(1);
     await row.getByTestId('preview-file').click();
     await expect.poll(() => page.getByTestId('file-preview').getAttribute('data-path')).toContain('orders.ts');
+    // With the preview open the conversation is narrower; a row's own actions still sit on one line each.
+    await page.setViewportSize({ width: 1000, height: 900 });
+    const wrapped = await page.evaluate(() => {
+      // A long title (a long command or description) gives way; the actions beside it do not.
+      for (const label of document.querySelectorAll<HTMLElement>('[data-testid="tool-call"] .tool-label')) label.textContent = `Edit ${'src/components/orders/'.repeat(8)}OrderList.tsx`;
+      return [...document.querySelectorAll<HTMLElement>('[data-testid="preview-file"], .tool-more')].filter((el) => el.offsetParent && el.getBoundingClientRect().height > parseFloat(getComputedStyle(el).lineHeight || '16') * 1.5 + 4).map((el) => el.textContent);
+    });
+    expect(wrapped).toEqual([]);
+    await page.screenshot({ path: join(shots, 'changes-00-narrow-row.png') });
+    await page.setViewportSize({ width: 1440, height: 900 });
     // It changed in this turn: its diff is a tab away.
     await page.getByTestId('show-diff').click();
     await expect.poll(() => page.getByTestId('preview-diffs').innerText()).toContain('api.get');
     await page.screenshot({ path: join(shots, 'changes-01-diff.png') });
     await page.getByTestId('show-file').click();
     await expect.poll(() => page.getByTestId('file-preview').innerText()).toContain('listOrders');
-    await page.getByRole('button', { name: 'Close preview' }).click();
+    await page.getByTestId('preview-close').click();
 
     // Forking back to before a message: no instruction box; that message waits in the fork's reply box.
     await invoke(page, 'task:send', { taskId: a.taskId, text: 'Now the refunds.', via: 'text' });
     await expect.poll(async () => !['running', 'starting'].includes((await invoke<{ tasks: Task[] }>(page, 'workspace:snapshot', {})).tasks.find((t) => t.taskId === a.taskId)!.status), { timeout: 30_000 }).toBe(true);
-    await page.getByTestId('fork-task').click();
+    // Forked from the agent's row in the sidebar (its menu), as the header has no fork button.
+    // (Offered once the CLIs are detected, a moment after launch.)
+    const agentRow = page.locator(`[data-testid="rail-item"][data-alias="${a.alias}"]`);
+    await expect
+      .poll(async () => {
+        await agentRow.click({ button: 'right' });
+        const n = await page.getByTestId('menu-fork').count();
+        if (!n) await agentRow.click(); // closes the menu (Esc would go to the Overview)
+        return n;
+      }, { timeout: 30_000 })
+      .toBe(1);
+    await page.getByTestId('menu-fork').click();
     expect(await page.getByTestId('fork-instruction').count()).toBe(0);
     await page.getByTestId('fork-points').getByText('Now the refunds.').click();
     // (Same folder: this test's repository has no commit to start a worktree from.)

@@ -79,7 +79,7 @@ export function ModelPicker({ task, session }: { task: Task; session?: SessionRe
   const pending = task.provider === 'codex' && !!task.model && !!task.activeModel && task.model !== task.activeModel && !models?.find((o) => o.id === task.model && o.resolves === task.activeModel) && (task.status === 'running' || task.status === 'starting');
   const selectedId = task.model ?? task.activeModel;
   const selected = selectedId ? models?.find((m) => m.id === selectedId) ?? models?.find((m) => m.resolves === selectedId) : models?.find((m) => m.isDefault);
-  const efforts = selected?.reasoningEfforts ?? [];
+  const efforts = selected?.efforts ?? selected?.reasoningEfforts ?? [];
   const save = async (change: () => Promise<void>, close = false) => {
     setError('');
     setSaving(true);

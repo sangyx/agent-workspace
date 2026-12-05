@@ -53,12 +53,13 @@ describe('research page (demo)', () => {
     await expect.poll(() => panel.innerText()).toContain('Which aspects move the end result?');
     expect(await page.getByTestId('research-contrib').innerText()).toMatch(/Architecture[\s\S]*1 ablation\n[\s\S]*Data[\s\S]*2 ablations/);
     // What the panel shows is a view: its level's template until one is put in place or written for it.
-    expect(await page.getByTestId('research-view-pick').inputValue()).toBe('overview');
+    expect(await page.getByTestId('research-view-pick').getAttribute('data-value')).toBe('overview');
     // The summary the main agent keeps (markdown in .research/summary.md), with how fresh it is.
     expect(await page.getByTestId('research-summary').innerText()).toMatch(/Summary[\s\S]*updated[\s\S]*Where things stand[\s\S]*Which aspects matter/);
     expect(await panel.locator('input, textarea').count()).toBe(0);
     // Another template: a live table of every method's results, kept in .research/views/goal.md.
-    await page.getByTestId('research-view-pick').selectOption('tracker');
+    await page.getByTestId('research-view-pick').click();
+    await page.getByTestId('research-view-pick-menu').locator('[data-value="tracker"]').click();
     await expect.poll(() => page.getByTestId('research-live-table').count()).toBe(1);
     expect(await page.getByTestId('research-live-table').innerText()).toMatch(/Method[\s\S]*quality/);
     expect((await invoke<{ views?: Record<string, { text: string }> }>(page, 'research:notes', { researchId: projectId })).views?.goal.text).toMatch(/research:table/);
@@ -69,9 +70,10 @@ describe('research page (demo)', () => {
       .poll(async () => {
         const f = page.frames().find((x) => x.url().startsWith('amw-preview://'));
         return f ? f.evaluate(() => document.getElementById('out')?.textContent ?? '').catch(() => '') : '';
-      })
+      }, { timeout: 20_000 }) // (a frame of its own, loaded and run: slower on a busy machine)
       .toBe('drawn by script');
-    await page.getByTestId('research-view-pick').selectOption('overview');
+    await page.getByTestId('research-view-pick').click();
+    await page.getByTestId('research-view-pick-menu').locator('[data-value="overview"]').click();
     await expect.poll(() => page.getByTestId('research-live-table').count()).toBe(0);
     // Maximized, the panel takes the graph's place; Esc puts it back at the side (still on the research page).
     await panel.getByTestId('side-maximize').click();
@@ -204,7 +206,7 @@ describe('research page (demo)', () => {
     await node('method', 'Optimizer').dispatchEvent('click');
     await node('method', 'Activation').dispatchEvent('click', { shiftKey: true });
     // Across aspects: the research's own lead (none yet: the first message starts it).
-    await expect.poll(() => page.getByTestId('research-to').innerText()).toMatch(/To: a new research lead/);
+    await expect.poll(() => page.getByTestId('research-to').innerText()).toMatch(/To: a new team lead/);
     expect(await page.getByTestId('composer-about').innerText()).toMatch(/Optimizer and 1 more/);
     expect(await page.getByTestId('composer-input').isDisabled()).toBe(false);
     await page.screenshot({ path: join(shots, 'research-03-multi.png') });
@@ -227,9 +229,9 @@ describe('research page (demo)', () => {
     expect(await page.getByTestId('research-total').count()).toBe(0);
 
     // The goal's agent is the research's lead: the first message starts it; a double-click on the goal opens it.
-    await page.getByTestId('research-panel').locator('.side-head').click();
+    await page.getByTestId('research-panel').locator('.side-toolbar').click();
     await page.locator('[data-testid="research-node"][data-kind="goal"]').click();
-    await expect.poll(() => panel.innerText()).toMatch(/No research lead yet/);
+    await expect.poll(() => panel.innerText()).toMatch(/No team lead yet/);
     await page.getByTestId('composer-input').fill('Help me lay out the next aspect.');
     await page.getByTestId('composer-send').click();
     await expect.poll(async () => (await doc()).leadTaskId ?? '', { timeout: 20_000 }).not.toBe('');
@@ -246,9 +248,9 @@ describe('research page (demo)', () => {
     // Back to the node's view; the choice is kept.
     await page.getByTestId('research-tab-view').click();
     await expect.poll(() => panel.innerText()).toMatch(/Which aspects move the end result\?/);
-    await expect.poll(() => page.getByTestId('research-to').innerText()).toMatch(/research lead/);
+    await expect.poll(() => page.getByTestId('research-to').innerText()).toMatch(/team lead/);
     // The page has it too once the tree is read again: the goal's panel names the lead.
-    await expect.poll(() => panel.innerText(), { timeout: 10_000 }).toMatch(/research lead/);
+    await expect.poll(() => panel.innerText(), { timeout: 10_000 }).toMatch(/team lead/);
     await page.locator('[data-testid="research-node"][data-kind="goal"]').dblclick();
     await expect.poll(() => page.getByTestId('research').count()).toBe(0);
     await page.keyboard.press('Escape');
@@ -300,9 +302,9 @@ describe('research page (demo)', () => {
     await expect.poll(() => rows.count()).toBe(2);
     await rows.nth(0).click({ modifiers: ['Meta'] });
     await rows.nth(1).click({ modifiers: ['Meta'] });
-    expect(await team.locator('.agent-row.picked').count()).toBe(2);
+    await expect.poll(() => team.locator('.agent-row.picked').count()).toBe(2);
     await rows.nth(1).click({ button: 'right' });
-    expect(await page.getByTestId('menu-merge').innerText()).toMatch(/Merge 2 conversations into a research/);
+    expect(await page.getByTestId('menu-merge').innerText()).toMatch(/Merge 2 conversations into a team/);
     await page.getByTestId('menu-merge').click();
     await page.getByTestId('research-merge-title').fill('Notes study');
     await page.getByTestId('research-merge-ok').click();
@@ -310,7 +312,7 @@ describe('research page (demo)', () => {
     const merged = await invoke<ResearchDoc>(page, 'research:get', { researchId: p2.projectId });
     expect((await invoke<Array<{ role: string; text: string }>>(page, 'transcript:get', { taskId: merged.leadTaskId! })).find((i) => i.role === 'user')!.text).toMatch(/Bring these existing conversations into this research[\s\S]*research_read/);
     // The lead on the goal node: its menu opens its conversation, or takes it out of the research.
-    await expect.poll(() => page.getByTestId('research-panel').innerText(), { timeout: 10_000 }).toMatch(/research lead/);
+    await expect.poll(() => page.getByTestId('research-panel').innerText(), { timeout: 10_000 }).toMatch(/team lead/);
     await page.locator('[data-testid="research-node"][data-kind="goal"]').click({ button: 'right' });
     // Which CLI new agents start on: one item, its choices in a submenu beside it (the current one ticked).
     await page.getByTestId('menu-cli').hover();
