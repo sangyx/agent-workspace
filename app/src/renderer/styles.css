@@ -11,6 +11,7 @@
 
 @import './styles/tokens.css' layer(base);
 @import './styles/app.css' layer(components);
+@import './styles/file-tree-actions.css' layer(components);
 @import './styles/themes/standard-dark.css' layer(theme);
 @import './styles/themes/studio.css' layer(theme);
 @import './styles/themes/studio-dark.css' layer(theme);

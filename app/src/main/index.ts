@@ -171,6 +171,16 @@ app.whenReady().then(() => {
       join(userBase, app.isPackaged ? "Models" : ".models"),
     demo: demoMode,
     updater,
+    workspaceOptions: allowTestEnv && process.env.AMW_TEST_TRASH
+      ? {
+          trashItem: async (path) => {
+            const trash = process.env.AMW_TEST_TRASH!;
+            const { mkdirSync, renameSync } = await import('node:fs');
+            mkdirSync(trash, { recursive: true });
+            renameSync(path, join(trash, `${Date.now()}-${path.split(/[\\/]/).pop()}`));
+          },
+        }
+      : undefined,
     onTheme: syncWindowTheme,
     memorySync: !demoMode || process.env.AMW_MEMORY_SYNC === "1",
     afterInvoke: (channel, input, _result, workspace) => {

@@ -169,6 +169,7 @@ export function createElectronWorkspaceHost(
   const acpOf = (provider: string): AcpAdapter => { const adapter = acpAdapters[provider]; if (!adapter) throw new Error(`${provider} is not a coding agent reached through ACP.`); return adapter; };
   const workspace = new Workspace({
     dataDir,
+    trashItem: (path) => shell.trashItem(path),
     adapters: {
       claude: new ClaudeAdapter(),
       codex: new CodexAdapter(),
@@ -357,6 +358,23 @@ export function createElectronWorkspaceHost(
     'pin:remove': (i: { taskId: string; pinId: string }) => workspace.removePin(i.taskId, i.pinId),
     'files:upload': (i: { taskId: string; name: string; path?: string; bytes?: Uint8Array }) => workspace.uploadFile(i.taskId, i),
     'files:removeUpload': (i: { taskId: string; path: string }) => workspace.removeUpload(i.taskId, i.path),
+    'files:existing': (i: { taskId: string; dir: string; names: string[] }) => workspace.existingNames(i.taskId, i.dir, i.names),
+    'files:uploadTo': (i: { taskId: string; dir: string; name: string; path?: string; bytes?: Uint8Array; replace: boolean }) => workspace.uploadToFolder(i.taskId, i.dir, i, i.replace),
+    /** A file or folder of an agent on a host, saved where the user picks (a folder as .zip); false when they cancel. */
+    'files:download': async (i: { taskId: string; path: string; dir: boolean }) => {
+      const name = i.path.replace(/\/+$/, '').split('/').pop() || 'download';
+      const r = await dialog.showSaveDialog(win(), { defaultPath: join(app.getPath('downloads'), i.dir ? `${name}.zip` : name) });
+      if (r.canceled || !r.filePath) return false;
+      await workspace.downloadFromHost(i.taskId, i.path, i.dir, r.filePath);
+      shell.showItemInFolder(r.filePath);
+      return true;
+    },
+    'files:move': (i: { taskId: string; from: string; toDir: string; name: string; onConflict: 'fail' | 'replace' | 'keep' }) => workspace.moveEntry(i.taskId, i.from, i.toDir, i.name, i.onConflict),
+    'files:mkdir': (i: { taskId: string; dir: string; name: string }) => workspace.makeFolder(i.taskId, i.dir, i.name),
+    'files:delete': (i: { taskId: string; path: string }) => workspace.deleteEntry(i.taskId, i.path),
+    'files:restore': (i: { taskId: string; trashed: string; path: string }) => workspace.restoreEntry(i.taskId, i.trashed, i.path),
+    /** A file or folder of an agent on this computer, shown in Finder. */
+    'files:reveal': (i: { taskId: string; path: string }) => shell.showItemInFolder(workspace.previewLocalPath(i.taskId, i.path)),
     'git:changes': (i: { taskId: string }) => workspace.gitChanges(i.taskId),
     'monitor:create': (i: Parameters<Workspace['monitorCreate']>[0]) => workspace.monitorCreate({ ...i, by: 'user' }),
     'monitor:delete': (i: { id: string }) => workspace.monitorDelete(i.id),

@@ -42,8 +42,9 @@ import { resolvePosix } from '../../shared/preview';
 import { t, language } from '../i18n';
 import { OpenInApp } from './OpenInApp';
 import { AttachButton, MessageImages } from './Attachments';
-import { AttachmentStrip, removeFileCard, useAttachments, withFiles } from '../../renderer/components/Attachments';
+import { AttachmentStrip, mentionPath, removeFileCard, useAttachments, withFiles } from '../../renderer/components/Attachments';
 import { fileCards } from '../../renderer/components/Mentions';
+import { mentionText } from '../../shared/file-match';
 import { MentionHighlight, MentionMenu, useMentions } from './Mentions';
 import { CommandMenu, CommandOutputView, useCommandMenu } from '../../renderer/components/CommandMenu';
 import { commandsHint, composerCommands } from '../../shared/commandMenu';
@@ -1302,7 +1303,10 @@ function Composer({
   const commandList = useMemo(() => composerCommands(commands, { btw: !!onBtw }), [commands, onBtw]);
   const command = useCommandMenu(commandList, box, draft, setDraft, commandsHint(task.provider, commands));
   const attach = useAttachments((files, add) =>
-    fileCards(task.taskId, task.host, files, add).finally(() => box.current?.focus()), task.taskId);
+    fileCards(task.taskId, task.host, files, add).finally(() => box.current?.focus()), task.taskId, undefined, (path, dir) => {
+    mention.insert(mentionText({ path: mentionPath(path, task.cwd, dir), dir }));
+    box.current?.focus();
+  });
   // While the agent works, Enter adds to what it is doing (read at its next step);
   // ⌘Enter stops the current turn and starts over with this message.
   const working = task.status === 'running' || task.status === 'starting';
