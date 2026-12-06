@@ -147,7 +147,7 @@ export function VoiceDock({
     if (box) return voiceToBox(box, text, phase);
     const join = (a: string, b: string) => (a.trim() && b ? `${a.trimEnd()} ${b}` : a || b);
     if (!dockVoice.current) {
-      if (phase !== 'listening') return;
+      if (phase === 'drop') return;
       dockVoice.current = { base: textRef.current };
     }
     const base = dockVoice.current.base;
@@ -300,9 +300,18 @@ export function VoiceDock({
     clearTimeout(d.timer);
     draft.current = null;
     const said = draftText(d);
-    if (!said) {
-      if (d.failed) patch(d.id, { phase: 'error', error: d.failed, holdUntil: undefined });
-      else setEntries((list) => list.filter((x) => x.id !== d.id));
+    if (d.failed) {
+      // Keep what was recovered for the user to finish. Never send it as a complete instruction.
+      if (said) {
+        kept.current.add(d.id);
+        toBox(said, 'keep');
+      }
+      patch(d.id, { text: said, phase: 'error', inBox: false, error: d.failed, holdUntil: undefined });
+      return;
+    }
+    // Filter stock phrases only for a whole hands-free message, never within one.
+    if (!said || (modeRef.current === 'open' && isLikelyNoise(said))) {
+      setEntries((list) => list.filter((x) => x.id !== d.id));
       return;
     }
     const { stop, rest } = stopIntent(said);
@@ -406,14 +415,15 @@ export function VoiceDock({
       }
       const current = d;
       partialGen.current++;
+      const preview = current.partial;
       current.partial = undefined;
       const index = current.parts.push(null) - 1;
       call('voice:transcribe', { audio: wav, mimeType: 'audio/wav', taskId: focusRef.current ?? undefined })
         .then(({ text: heard }) => {
-          current.parts[index] = heard && !isLikelyNoise(heard) ? heard : '';
+          current.parts[index] = heard;
         })
         .catch((e) => {
-          current.parts[index] = '';
+          current.parts[index] = preview ?? '';
           current.failed = errorText(e);
         })
         .finally(() => {
@@ -498,7 +508,7 @@ export function VoiceDock({
           onPartial: (wav) => onPartialRef.current(wav),
         });
       listener.current = l;
-      await l.start();
+      await l.start(modeRef.current !== 'open');
       // Let go while the microphone was still opening.
       if (!wantMic.current) {
         l.stop();
@@ -525,6 +535,21 @@ export function VoiceDock({
     }
   }, [scheduleCommit]);
 
+  /** A quick tap in hold-to-talk mode cancels the capture without flushing or sending partial audio. */
+  const cancelMic = useCallback(() => {
+    wantMic.current = false;
+    listener.current?.stop(false);
+    speaking.current = false;
+    setMic('off');
+    setLevel(0);
+    const d = draft.current;
+    if (d) {
+      clearTimeout(d.timer);
+      draft.current = null;
+      setEntries((list) => list.filter((x) => x.id !== d.id));
+    }
+  }, []);
+
   const live = mic === 'listening' || mic === 'speaking';
   const toggleMic = useCallback(() => (wantMic.current ? stopMic() : void startMic()), [startMic, stopMic]);
 
@@ -545,7 +570,7 @@ export function VoiceDock({
       if (a === 'start') void startMic();
       else if (a === 'stop') stopMic();
       else if (a === 'cancel') {
-        stopMic();
+        cancelMic();
         clearTimeout(flash.current);
         setHint(tr('Hold {keys} while you talk', { keys: shortcutLabel(shortcut) }));
         flash.current = setTimeout(() => setHint(''), 2500);
@@ -579,7 +604,7 @@ export function VoiceDock({
       window.removeEventListener('keyup', onUp, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [mode, shortcut, startMic, stopMic, stt]);
+  }, [cancelMic, mode, shortcut, startMic, stopMic, stt]);
   useEffect(() => () => gesture.current.reset(), [mode, shortcut]);
 
   const submitTyped = (interrupt = false) => {

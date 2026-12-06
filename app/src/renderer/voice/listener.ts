@@ -2,10 +2,9 @@
  * Microphone with on-device voice activity detection: always on (meeting-style),
  * or open only while push to talk is pressed.
  *
- * Audio is analysed locally frame by frame; only segments that contain speech
- * are encoded (16-bit mono WAV) and handed to `onUtterance`. Silence and
- * background noise never leave the machine. Muting stops the stream entirely,
- * so the OS microphone indicator turns off too.
+ * Hands-free listening encodes only detected speech segments. Manual dictation
+ * keeps every frame from start to stop, including quiet speech and pauses.
+ * Both hand 16-bit mono WAV clips to `onUtterance`. Muting closes the microphone.
  */
 
 export interface ListenerHandlers {
@@ -46,6 +45,7 @@ export class ContinuousListener {
   private voicedFrames = 0;
   private levelTick = 0;
   private sincePartialMs = 0;
+  private recordAll = false;
 
   constructor(private h: ListenerHandlers) {}
 
@@ -53,7 +53,7 @@ export class ContinuousListener {
     return !!this.stream;
   }
 
-  async start(): Promise<void> {
+  async start(recordAll = false): Promise<void> {
     if (this.stream) return;
     if (this.starting) return this.starting;
     const gen = ++this.epoch;
@@ -74,10 +74,12 @@ export class ContinuousListener {
         // Ask for 16 kHz so clips are small; Chromium resamples the device for us.
         ctx = new AudioContext({ sampleRate: 16_000 });
         source = ctx.createMediaStreamSource(stream);
+        this.reset();
+        this.recordAll = recordAll;
         // ScriptProcessor is deprecated but needs no extra module file (the CSP forbids blob: workers).
         node = ctx.createScriptProcessor(FRAME, 1, 1);
         node.onaudioprocess = (e) => {
-          this.frame(new Float32Array(e.inputBuffer.getChannelData(0)));
+          if (this.epoch === gen) this.frame(new Float32Array(e.inputBuffer.getChannelData(0)));
           e.outputBuffer.getChannelData(0).fill(0);
         };
         source.connect(node);
@@ -95,7 +97,6 @@ export class ContinuousListener {
         this.ctx = ctx;
         this.source = source;
         this.node = node;
-        this.reset();
       } catch (err) {
         node?.disconnect();
         source?.disconnect();
@@ -114,6 +115,7 @@ export class ContinuousListener {
   /** `flush`: speech still in progress is finished as an utterance (push to talk released mid-word). */
   stop(flush = false): void {
     this.epoch++;
+    this.starting = undefined;
     if (flush && this.segment) this.finish(this.segment, 0);
     this.node?.disconnect();
     this.source?.disconnect();
@@ -148,6 +150,10 @@ export class ContinuousListener {
 
     if (++this.levelTick % 2 === 0) this.h.onLevel?.(Math.min(1, rms / 0.12));
 
+    if (!this.segment && this.recordAll) {
+      this.segment = [];
+      this.h.onSpeechStart?.();
+    }
     if (!this.segment) {
       // Track background noise only while nobody is talking.
       this.noiseFloor = Math.min(0.05, Math.max(0.002, this.noiseFloor * 0.96 + rms * 0.04));
@@ -171,7 +177,7 @@ export class ContinuousListener {
     } else this.silentFrames++;
 
     const total = this.segment.length * frameMs;
-    if (this.silentFrames * frameMs >= END_SILENCE_MS || total >= MAX_UTTERANCE_MS) {
+    if ((!this.recordAll && this.silentFrames * frameMs >= END_SILENCE_MS) || total >= MAX_UTTERANCE_MS) {
       this.finish(this.segment, frameMs);
       return;
     }
@@ -188,13 +194,13 @@ export class ContinuousListener {
     frameMs ||= ((segment[0]?.length ?? FRAME) / rate) * 1000;
     const voicedMs = this.voicedFrames * frameMs;
     // Keep ~250 ms of the trailing pause; drop the rest.
-    const keep = segment.length - Math.max(0, this.silentFrames - Math.ceil(250 / frameMs));
+    const keep = this.recordAll ? segment.length : segment.length - Math.max(0, this.silentFrames - Math.ceil(250 / frameMs));
     const frames = segment.slice(0, keep);
     this.segment = null;
     this.loudRun = 0;
     this.silentFrames = 0;
     this.voicedFrames = 0;
-    if (voicedMs < MIN_VOICED_MS) {
+    if (!frames.length || (!this.recordAll && voicedMs < MIN_VOICED_MS)) {
       this.h.onDiscard?.();
       return;
     }
