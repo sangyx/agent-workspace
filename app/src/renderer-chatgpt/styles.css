@@ -1538,6 +1538,14 @@ body.resizing .sidebar-resizer {
   flex-direction: column;
   gap: 22px;
 }
+/* As in the Claude-style interface (renderer/styles/app.css): messages off screen are not laid out or
+   painted until they come near, so opening a long conversation (and following it to the end) lays out
+   what is on screen, not every message. The size last shown stands in meanwhile, so scrolling stays put. */
+.transcript-inner > .msg,
+.transcript-inner > .turn-fold {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
 .msg {
   min-width: 0;
   word-break: break-word;
