@@ -95,9 +95,11 @@ export function shouldWarm(last: { taskId: string; at: number } | undefined, tas
 }
 
 /**
- * Refresh the visible conversation when it is opened, on app focus and while it remains open. Warming
- * can wake a session (on an SSH host too), so returning to the same conversation, or the page being
- * shown again, warms it only once the refresh interval has passed; opening another one warms at once.
+ * Refresh the visible conversation when it is opened, on app focus and when it is shown again: that
+ * is when a conversation continued in a terminal comes back into view. There is no timer: re-reading
+ * a finished conversation (for Codex and ACP agents, starting their CLI) every few seconds while it
+ * sits open kept the computer busy. Warming can wake a session (on an SSH host too), so returning to
+ * the same conversation warms it only once the interval has passed; opening another one warms at once.
  */
 export function useHistoryRefresh(taskId: string, host?: string): void {
   useEffect(() => {
@@ -111,11 +113,9 @@ export function useHistoryRefresh(taskId: string, host?: string): void {
       void call('task:warm', { taskId }).catch(() => {}).finally(() => { pending = false; });
     };
     refresh();
-    const timer = setInterval(refresh, every);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
-      clearInterval(timer);
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };

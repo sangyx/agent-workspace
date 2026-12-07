@@ -2529,7 +2529,9 @@ export class Workspace {
       if (sourceTime && (!saved.length || sourceTime > (Date.parse(task.updatedAt) || 0))) task.updatedAt = new Date(sourceTime).toISOString();
       for (const cb of this.transcriptListeners) cb(task.taskId, null);
       const last = [...native].reverse().find((item) => item.role === 'assistant' && item.text.trim());
-      if (!saved.length && last) task.summary = summaryFor(last.text);
+      // A new last answer (e.g. the conversation was continued in a terminal) becomes the summary;
+      // other refreshes keep status summaries such as "Interrupted".
+      if (last && previous.get(last.id)?.text !== last.text) task.summary = summaryFor(last.text);
       this.changed();
     }
     return native;
