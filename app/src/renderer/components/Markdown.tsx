@@ -12,6 +12,7 @@ import { t } from '../i18n';
 import { Icon } from './bits';
 import { AGENT_SCHEME, FILE_SCHEME, MENTION_SCHEME, parseFileHref, PreviewContext, remarkFilePaths, remarkMentions, remarkStripInternalSchemes, safeDecode } from './filePaths';
 import { previewKind } from '../../shared/preview';
+import { splitMentions } from '../../shared/file-match';
 
 // Agent text is untrusted Markdown (GFM: tables, task lists, strikethrough).
 // Safety rules follow Parallel Code's chat renderer (MIT): raw HTML stays text
@@ -169,19 +170,24 @@ function useThrottled(text: string, streaming: boolean): string {
  */
 // Parsing (Markdown, math, code highlighting) is most of the cost of opening a long conversation, and
 // it is redone on every open. A finished agent message's text never changes, so the rendered tree of
-// recent texts is kept and reused: going back to a conversation skips the parse. User text is left out
-// (its agent mentions depend on the current names), as is streaming text and custom image rendering.
+// recent texts is kept and reused: going back to a conversation skips the parse. User text depends
+// also on which of its @-mentions name an agent, so those names are part of its key. Streaming text
+// and custom image rendering are left out.
 const RENDERED_LIMIT = 3000;
 const rendered = new Map<string, ReactElement>();
-function renderedTree(markdown: string): ReactElement {
-  const hit = rendered.get(markdown);
+function renderedTree(markdown: string, isAgent?: (ref: string) => boolean): ReactElement {
+  const key = isAgent
+    ? `user\u0000${splitMentions(markdown, isAgent).flatMap((p) => (p.agent ? [p.agent] : [])).join('\u0001')}\u0000${markdown}`
+    : markdown;
+  const hit = rendered.get(key);
   if (hit) {
-    rendered.delete(markdown);
-    rendered.set(markdown, hit);
+    rendered.delete(key);
+    rendered.set(key, hit);
     return hit;
   }
-  const tree = ReactMarkdown({ remarkPlugins, rehypePlugins, components, urlTransform, children: markdown });
-  rendered.set(markdown, tree);
+  const plugins = isAgent ? userRemarkPlugins(isAgent) : remarkPlugins;
+  const tree = ReactMarkdown({ remarkPlugins: plugins, rehypePlugins, components, urlTransform, children: markdown });
+  rendered.set(key, tree);
   if (rendered.size > RENDERED_LIMIT) rendered.delete(rendered.keys().next().value!);
   return tree;
 }
@@ -193,7 +199,7 @@ export const Markdown = memo(function Markdown({ text, streaming = false, childr
   const ctx = useContext(PreviewContext);
   const named = useRef(ctx?.agentNamed);
   named.current = ctx?.agentNamed;
-  const userPlugins = useMemo(() => userRemarkPlugins((ref) => !!named.current?.(ref)), []);
+  const isAgent = useMemo(() => (ref: string) => !!named.current?.(ref), []);
   const [comps, transform] = useMemo(
     () =>
       image
@@ -201,11 +207,11 @@ export const Markdown = memo(function Markdown({ text, streaming = false, childr
         : [components, urlTransform],
     [image],
   );
-  const cached = !streaming && !mentions && !image;
-  const tree = useMemo(() => (cached ? renderedTree(markdown) : null), [cached, markdown]);
+  const cached = !streaming && !image;
+  const tree = cached ? renderedTree(markdown, mentions ? isAgent : undefined) : null;
   return (
     <div className="md">
-      {tree ?? <ReactMarkdown remarkPlugins={mentions ? userPlugins : remarkPlugins} rehypePlugins={streaming ? mathRehypePlugins : rehypePlugins} components={comps} urlTransform={transform}>
+      {tree ?? <ReactMarkdown remarkPlugins={mentions ? userRemarkPlugins(isAgent) : remarkPlugins} rehypePlugins={streaming ? mathRehypePlugins : rehypePlugins} components={comps} urlTransform={transform}>
         {markdown}
       </ReactMarkdown>}
       {children}
