@@ -937,6 +937,7 @@ function TaskName({ task, tasks, onFork, onControls }: { task: Task; tasks: Task
 
 // Memoized: resizing the window (or the side column) re-renders the view on every frame; the
 // conversation itself only when what it shows changes.
+const RECENT_TURNS = 20;
 const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom, onPinned }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void; onPinned?: () => void }) {
   // A fork starts before one of the user's prompts after the first (the first is a new agent).
   const firstPrompt = items.find((x) => x.role === 'user')?.id;
@@ -984,6 +985,30 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     const shown = items.filter((i) => i.tool?.name !== 'ToolSearch').map(presentTranscriptItem);
     return { order: new Map(shown.map((x, n) => [x.id, n])), turns: splitTurns(shown) };
   }, [items]);
+  // A long conversation opens on its latest turns; earlier ones are drawn when scrolled up to (or when
+  // finding). Drawing every turn of a long conversation took about a second on each open.
+  const [earlier, setEarlier] = useState({ taskId: task.taskId, count: RECENT_TURNS });
+  const count = earlier.taskId === task.taskId ? earlier.count : RECENT_TURNS;
+  const start = finding ? 0 : Math.max(0, turns.length - count);
+  const keepPlace = useRef<number | null>(null);
+  const showEarlier = useCallback(() => {
+    const el = scroll.ref.current;
+    keepPlace.current = el ? el.scrollHeight - el.scrollTop : null;
+    setEarlier({ taskId: task.taskId, count: count + RECENT_TURNS });
+  }, [scroll.ref, task.taskId, count]);
+  useLayoutEffect(() => {
+    const el = scroll.ref.current;
+    if (el && keepPlace.current !== null) el.scrollTop = el.scrollHeight - keepPlace.current;
+    keepPlace.current = null;
+  }, [count]);
+  const earlierRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const button = earlierRef.current;
+    if (!button) return;
+    const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && showEarlier(), { root: scroll.ref.current });
+    seen.observe(button);
+    return () => seen.disconnect();
+  }, [start, showEarlier, scroll.ref]);
   const renderEntry = (entry: TranscriptItem | TranscriptItem[] | { notices: TranscriptItem[] }) => {
           if (Array.isArray(entry)) return <ToolGroup key={entry[0].id} items={entry} main={main} />;
           if ('notices' in entry) return <NoticeGroup key={entry.notices[0].id} notices={entry.notices} />;
@@ -1097,7 +1122,13 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     >
       <div className="transcript-inner" ref={inner}>
         {items.length === 0 ? <div className="muted pad">{t('No messages yet.')}</div> : null}
+        {start > 0 ? (
+          <button type="button" ref={earlierRef} className="transcript-earlier" onClick={showEarlier} data-testid="transcript-earlier">
+            {t('Show earlier messages')}
+          </button>
+        ) : null}
         {turns.map((turn, i) => {
+          if (i < start) return null;
           const entries = (list: TranscriptItem[]) => groupNotices(groupTranscript(list, main), main).map(renderEntry);
           const visibleStep = (item: TranscriptItem) => item.role === 'assistant' || item.role === 'user'
             || (item.role === 'system' && !item.memoryUpdate?.length)

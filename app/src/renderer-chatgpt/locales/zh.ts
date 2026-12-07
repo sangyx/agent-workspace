@@ -1092,6 +1092,7 @@ export const zh: Record<string, string> = {
   'Switch model': '切换模型',
   'No file changes yet.': '还没有文件改动。',
   'No messages yet.': '还没有消息。',
+  'Show earlier messages': '显示更早的消息',
   'Set up a speech model to talk to your agents': '设置语音识别模型，就能和 agent 说话',
   'Listening': '正在听',
   'Let go to send': '松开发送',
