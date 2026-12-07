@@ -1,7 +1,7 @@
 import { normalizeMathMarkdown, mathRemarkPlugins, mathRehypePlugins } from '../../../../packages/embedded-chat/src/math';
 import 'katex/dist/katex.min.css';
 import '../../../../packages/embedded-chat/src/math.css';
-import { memo, useContext, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
+import { memo, useContext, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactElement, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import remarkBreaks from 'remark-breaks';
@@ -150,6 +150,26 @@ function useThrottled(text: string, streaming: boolean): string {
  * `image`: a file preview shows its own images (the caller loads them through the
  * checked file reader); chat text keeps images as links.
  */
+// Parsing (Markdown, math, code highlighting) is most of the cost of opening a long conversation, and
+// it is redone on every open. A finished message's text never changes, so the rendered tree of recent
+// texts is kept and reused: going back to a conversation skips the parse. Streaming text and custom
+// image rendering are left out.
+const RENDERED_LIMIT = 3000;
+const rendered = new Map<string, ReactElement>();
+function renderedTree(markdown: string, mentions: boolean): ReactElement {
+  const key = (mentions ? 'u' : 'a') + markdown;
+  const hit = rendered.get(key);
+  if (hit) {
+    rendered.delete(key);
+    rendered.set(key, hit);
+    return hit;
+  }
+  const tree = ReactMarkdown({ remarkPlugins: mentions ? userRemarkPlugins : remarkPlugins, rehypePlugins, components, urlTransform, children: markdown });
+  rendered.set(key, tree);
+  if (rendered.size > RENDERED_LIMIT) rendered.delete(rendered.keys().next().value!);
+  return tree;
+}
+
 export const Markdown = memo(function Markdown({ text, streaming = false, children, image, mentions = false }: { text: string; streaming?: boolean; children?: ReactNode; image?: (src: string, alt: string) => ReactNode; mentions?: boolean }) {
   const shown = useThrottled(text, streaming);
   const markdown = useMemo(() => normalizeMathMarkdown(shown), [shown]);
@@ -160,11 +180,13 @@ export const Markdown = memo(function Markdown({ text, streaming = false, childr
         : [components, urlTransform],
     [image],
   );
+  const cached = !streaming && !image;
+  const tree = useMemo(() => (cached ? renderedTree(markdown, mentions) : null), [cached, markdown, mentions]);
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={mentions ? userRemarkPlugins : remarkPlugins} rehypePlugins={streaming ? mathRehypePlugins : rehypePlugins} components={comps} urlTransform={transform}>
+      {tree ?? <ReactMarkdown remarkPlugins={mentions ? userRemarkPlugins : remarkPlugins} rehypePlugins={streaming ? mathRehypePlugins : rehypePlugins} components={comps} urlTransform={transform}>
         {markdown}
-      </ReactMarkdown>
+      </ReactMarkdown>}
       {children}
     </div>
   );
