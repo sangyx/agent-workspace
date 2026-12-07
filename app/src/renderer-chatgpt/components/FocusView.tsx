@@ -205,11 +205,19 @@ export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot
     // The task jumped to is the one being read, whether or not the conversation can scroll to it.
     jumpedAt.current = Date.now();
     setCurrentTask(mapTasks.find((x) => x.turnIds.includes(turnId))?.startItemId ?? null);
-    const el = threadRef.current?.querySelector<HTMLElement>(`.msg.user[data-item-id="${turnId}"]`);
-    if (el) {
+    const find = () => threadRef.current?.querySelector<HTMLElement>(`.msg.user[data-item-id="${turnId}"]`);
+    const go = (el: HTMLElement) => {
       window.dispatchEvent(new Event('amw:transcript-leave-end'));
       el.scrollIntoView({ block: 'start', behavior: 'smooth' });
-    }
+    };
+    const el = find();
+    if (el) return go(el);
+    // An earlier turn not drawn yet (a long conversation opens on its latest turns): draw them all, then go.
+    window.dispatchEvent(new CustomEvent('amw:transcript-show-all', { detail: task.taskId }));
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const drawn = find();
+      if (drawn) go(drawn);
+    }));
   };
   // A file preview takes the Memory column while open; closing it brings Memory back if it was on.
   // Kept per agent: back on this agent, its file is shown again. `nonce` marks each request, so
@@ -1001,6 +1009,13 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     if (el && keepPlace.current !== null) el.scrollTop = el.scrollHeight - keepPlace.current;
     keepPlace.current = null;
   }, [count]);
+  useEffect(() => {
+    const all = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === task.taskId) setEarlier({ taskId: task.taskId, count: Number.MAX_SAFE_INTEGER });
+    };
+    window.addEventListener('amw:transcript-show-all', all);
+    return () => window.removeEventListener('amw:transcript-show-all', all);
+  }, [task.taskId]);
   const earlierRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const button = earlierRef.current;
