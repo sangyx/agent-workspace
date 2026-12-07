@@ -2,6 +2,7 @@ import { ACP_AGENTS } from '../shared/acp-agents';
 import { AcpAdapter } from './providers/acp';
 import { AcpLogins } from './providers/acp-login';
 import { LiveVoiceService } from './live-voice';
+import { RemoteAccess, type RemoteAccessOptions } from './remote-access';
 import { ThemeService } from './themes';
 import { buildVibeSkinPrompt } from './vibe-skin';
 import type { BuiltinThemeId, ThemePayload, ThemeShellId } from '../shared/themes';
@@ -121,6 +122,8 @@ export interface ElectronWorkspaceHostOptions {
   /** Updating the app from inside it: only the standalone app has one (an embedding host updates itself). */
   updater?: { check(): unknown; install(): unknown; readonly snapshot: import("../shared/types").UpdateState; start(delayMs: number): void };
   onTheme?: (payload: ThemePayload) => void;
+  /** Remote access (beta, remote-access.ts): only hosts that opt in link this computer to the phone relay. */
+  remoteAccess?: Omit<RemoteAccessOptions, "file" | "workspace" | "onStatus" | "log">;
 }
 export function createElectronWorkspaceHost(
   options: ElectronWorkspaceHostOptions,
@@ -348,6 +351,11 @@ export function createElectronWorkspaceHost(
 
   type Handler = (input: never) => unknown;
   const liveVoice = new LiveVoiceService(workspace);
+  let remote: RemoteAccess | null = null;
+  const remoteOn = () => {
+    if (!remote) throw new Error("Remote access is not available here.");
+    return remote;
+  };
   const handlers: { [C in IpcChannel]: Handler } = {
     'diag:stall': (i: Record<string, unknown>) => noteStall({ where: 'window', ...i }),
     'project:archive': (i: { projectId: string; on: boolean }) => workspace.archiveProject(i.projectId, i.on),
@@ -487,6 +495,12 @@ export function createElectronWorkspaceHost(
       addPreviewDoc(i.html, undefined, undefined, `v-${createHash("sha256").update(i.html).digest("hex").slice(0, 32)}`),
     "research:view": (i: { researchId: string; key: string; text: string }) => workspace.researchSetView(i.researchId, i.key, i.text),
     "update:check": () => options.updater?.check(),
+    "remote:status": () => remote?.status() ?? null,
+    "remote:register": (i: { invite: string }) => remoteOn().register(i.invite),
+    "remote:setEnabled": (i: { on: boolean }) => remoteOn().setEnabled(i.on),
+    "remote:pair": () => remoteOn().pair(),
+    "remote:revoke": (i: { phoneId: string }) => remoteOn().revoke(i.phoneId),
+    "remote:forget": () => remoteOn().forget(),
     "update:install": () => options.updater?.install(),
     "attention:openLink": async (i: { attentionId: string }) => {
       const url = workspace.signInUrl(i.attentionId);
@@ -934,6 +948,14 @@ export function createElectronWorkspaceHost(
   if (options.memorySync) workspace.startMemorySync();
   if (demoMode && workspace.snapshot().tasks.length === 0)
     void workspace.seedDemo(ensureDemoRepo());
+  if (options.remoteAccess)
+    remote = new RemoteAccess({
+      ...options.remoteAccess,
+      file: join(dataDir, "remote-access.json"),
+      workspace,
+      onStatus: () => options.sender()?.send(EVENT_WORKSPACE, workspace.snapshot()),
+      log: (...a: unknown[]) => console.warn(...a),
+    });
   return {
     workspace,
     theme: () => themeService.current(),
@@ -958,7 +980,9 @@ export function createElectronWorkspaceHost(
       ++keyRevision;
       liveVoice.shutdown();
       themeService.close();
-      await workspace.shutdown();
+      // Phones keep what they last saw while the app is away: left with the relay before going.
+      const flushed = remote ? remote.flush().finally(() => remote?.stop()) : Promise.resolve();
+      await Promise.all([flushed, workspace.shutdown()]);
       for (const channel of Object.keys(ipcSchemas))
         ipcMain.removeHandler(channel);
     },

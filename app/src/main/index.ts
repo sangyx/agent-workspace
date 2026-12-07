@@ -1,5 +1,6 @@
-import { app, BrowserWindow, net, session, shell } from "electron";
+import { app, BrowserWindow, net, safeStorage, session, shell } from "electron";
 import { join } from "node:path";
+import { hostname } from "node:os";
 import { mkdirSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createElectronWorkspaceHost } from "./electron-host";
@@ -182,7 +183,9 @@ app.whenReady().then(() => {
         }
       : undefined,
     onTheme: syncWindowTheme,
-    memorySync: !demoMode || process.env.AMW_MEMORY_SYNC === "1",
+    // A test app on a copy of real records (AMW_MEMORY_SYNC=0) leaves the machines' memory to the app in daily use.
+    memorySync: (!demoMode && !(allowTestEnv && process.env.AMW_MEMORY_SYNC === "0")) || process.env.AMW_MEMORY_SYNC === "1",
+    remoteAccess: demoMode ? undefined : remoteAccessOptions(),
     afterInvoke: (channel, input, _result, workspace) => {
       if (channel === 'settings:update' && (input as {chatAppearance?: unknown}).chatAppearance && !devUrl)
         setTimeout(() => renderInterface(workspace.snapshot().settings.chatAppearance?.interfaceStyle), 0);
@@ -195,6 +198,24 @@ app.whenReady().then(() => {
   }
   if (!devUrl) renderInterface(host.workspace.snapshot().settings.chatAppearance?.interfaceStyle);
 });
+/** Remote access (beta): this computer's link to the relay for its paired phones (remote-access.ts). */
+function remoteAccessOptions() {
+  const testRelay = allowTestEnv ? process.env.AMW_RELAY_URL : undefined;
+  // The keychain is touched only once there is something to keep (an invite code entered), never at startup.
+  return {
+    host: hostname().replace(/\.local$/, ""),
+    version: app.getVersion(),
+    ...(testRelay ? { relay: testRelay, phoneUrl: process.env.AMW_PHONE_URL ?? testRelay } : {}),
+    ...(testRelay
+      ? {}
+      : {
+          protect: {
+            encrypt: (t: string) => (safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(t) : Buffer.from(t, "utf8")),
+            decrypt: (b: Buffer) => safeStorage.decryptString(b),
+          },
+        }),
+  };
+}
 let quitting = false;
 app.on("before-quit", (e) => {
   if (quitting) return;
