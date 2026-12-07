@@ -945,7 +945,9 @@ function TaskName({ task, tasks, onFork, onControls }: { task: Task; tasks: Task
 
 // Memoized: resizing the window (or the side column) re-renders the view on every frame; the
 // conversation itself only when what it shows changes.
-const RECENT_TURNS = 20;
+// Turns drawn on opening, and added each time the top is reached. Laying out a conversation costs by
+// what is drawn: 20 turns of a math-heavy chat (500+ equations, 25k elements) took ~650 ms per open.
+const RECENT_TURNS = 6;
 const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom, onPinned }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void; onPinned?: () => void }) {
   // A fork starts before one of the user's prompts after the first (the first is a new agent).
   const firstPrompt = items.find((x) => x.role === 'user')?.id;
