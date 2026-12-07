@@ -1818,6 +1818,18 @@ body.resizing .sidebar-resizer {
     margin-right: auto;
   }
 }
+/* A very narrow reply box (a side chat): the model and permission controls take a row of their own. */
+@container composer (max-width: 420px) {
+  .composer-foot {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .composer-foot .composer-controls {
+    order: 1;
+    flex-basis: 100%;
+    margin-right: 0;
+  }
+}
 .memory {
   width: 300px;
   flex: none;
