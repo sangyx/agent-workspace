@@ -244,11 +244,19 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
     // The task jumped to is the one being read, whether or not the conversation can scroll to it.
     jumpedAt.current = Date.now();
     setCurrentTask(mapTasks.find((x) => x.turnIds.includes(turnId))?.startItemId ?? null);
-    const el = threadRef.current?.querySelector<HTMLElement>(`.msg.user[data-item-id="${CSS.escape(turnId)}"]`);
-    if (el) {
+    const find = () => threadRef.current?.querySelector<HTMLElement>(`.msg.user[data-item-id="${CSS.escape(turnId)}"]`);
+    const go = (el: HTMLElement) => {
       window.dispatchEvent(new Event('amw:transcript-leave-end'));
       el.scrollIntoView({ block: 'start', behavior: 'smooth' });
-    }
+    };
+    const el = find();
+    if (el) return go(el);
+    // An earlier turn not drawn yet (a long conversation opens on its latest turns): draw them all, then go.
+    window.dispatchEvent(new CustomEvent('amw:transcript-show-all', { detail: task.taskId }));
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const drawn = find();
+      if (drawn) go(drawn);
+    }));
   };
   /**
    * Beside the conversation when the pane can give the map its room and still keep a readable column
@@ -1128,6 +1136,8 @@ function TaskName({ task, tasks, snapshot }: { task: Task; tasks: Task[]; snapsh
 
 // Memoized: resizing the window (or the side column) re-renders the view on every frame; the
 // conversation itself only when what it shows changes.
+// Turns drawn on opening, and added each time the top is reached.
+const RECENT_TURNS = 6;
 const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom, onPinned }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void; onPinned?: () => void }) {
   const commands = useMemo(() => commandsFor(snapshot.commands, task), [snapshot.commands, task]);
   // A fork starts before one of the user's prompts after the first (the first is a new agent).
@@ -1295,6 +1305,37 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     const shown = items.filter((i) => i.tool?.name !== 'ToolSearch').map(presentTranscriptItem);
     return { order: new Map(shown.map((x, n) => [x.id, n])), turns: splitTurns(shown) };
   }, [items]);
+  // A long conversation opens on its latest turns; earlier ones are drawn when scrolled up to (or when
+  // finding). Layout costs by what is drawn: every turn of a long, math-heavy chat took ~0.7 s per open.
+  const [earlier, setEarlier] = useState({ taskId: task.taskId, count: RECENT_TURNS });
+  const count = earlier.taskId === task.taskId ? earlier.count : RECENT_TURNS;
+  const start = finding ? 0 : Math.max(0, turns.length - count);
+  const keepPlace = useRef<number | null>(null);
+  const showEarlier = useCallback(() => {
+    const el = scroll.ref.current;
+    keepPlace.current = el ? el.scrollHeight - el.scrollTop : null;
+    setEarlier({ taskId: task.taskId, count: count + RECENT_TURNS });
+  }, [scroll.ref, task.taskId, count]);
+  useLayoutEffect(() => {
+    const el = scroll.ref.current;
+    if (el && keepPlace.current !== null) el.scrollTop = el.scrollHeight - keepPlace.current;
+    keepPlace.current = null;
+  }, [count]);
+  useEffect(() => {
+    const all = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === task.taskId) setEarlier({ taskId: task.taskId, count: Number.MAX_SAFE_INTEGER });
+    };
+    window.addEventListener('amw:transcript-show-all', all);
+    return () => window.removeEventListener('amw:transcript-show-all', all);
+  }, [task.taskId]);
+  const earlierRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const button = earlierRef.current;
+    if (!button) return;
+    const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && showEarlier(), { root: scroll.ref.current });
+    seen.observe(button);
+    return () => seen.disconnect();
+  }, [start, showEarlier, scroll.ref]);
   const renderEntry = (entry: TranscriptItem | TranscriptItem[] | { notices: TranscriptItem[] }) => {
           if (Array.isArray(entry)) return <ToolGroup key={entry[0].id} items={entry} main={main} />;
           if ('notices' in entry) return <NoticeGroup key={entry.notices[0].id} notices={entry.notices} />;
@@ -1467,7 +1508,13 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     >
       <div className="transcript-inner" ref={inner}>
         {items.length === 0 ? <div className="muted pad">{t('No messages yet.')}</div> : null}
+        {start > 0 ? (
+          <button type="button" ref={earlierRef} className="transcript-earlier" onClick={showEarlier} data-testid="transcript-earlier">
+            {t('Show earlier messages')}
+          </button>
+        ) : null}
         {turns.map((turn, i) => {
+          if (i < start) return null;
           const entries = (list: TranscriptItem[]) => groupNotices(groupTranscript(list, main), main).map(renderEntry);
           if (!foldsTurn(turn, i, turns.length, snapshot.settings.openTurns ?? OPEN_TURNS)) return <Fragment key={turn.user?.id ?? `t${i}`}>{entries([...(turn.user ? [turn.user] : []), ...turn.steps, ...(turn.final ? [turn.final] : [])].sort((x, y) => order.get(x.id)! - order.get(y.id)!))}</Fragment>;
           // An earlier turn: the message, what the agent did folded into one line, and its answer.

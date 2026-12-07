@@ -128,6 +128,18 @@ export function verifyProtectedShell(doc: Document = document, win: Window = win
   return null;
 }
 
+/** The protected-shell problem with the custom CSS switched off for a moment (null: none without it). */
+function verifyWithoutCustomCss(doc: Document = document): string | null {
+  const style = doc.getElementById(STYLE_ID) as HTMLStyleElement | null;
+  if (!style?.sheet) return verifyProtectedShell(doc);
+  style.sheet.disabled = true;
+  try {
+    return verifyProtectedShell(doc);
+  } finally {
+    style.sheet.disabled = false;
+  }
+}
+
 const INITIAL_PAYLOAD: ThemePayload = {
   theme: DEFAULT_APPEARANCE.theme,
   layout: 'standard',
@@ -248,6 +260,9 @@ export function useThemeHost(settingsOpen: boolean, mounted: boolean): {
       if (cancelled) return;
       const problem = verifyProtectedShell();
       if (!problem) return;
+      // A CSS skin is to blame only when the controls show without it: an app embedding Workspace
+      // may hide them itself (offering Settings elsewhere), and pausing the skin would not bring them back.
+      if (!activeScript && problem === verifyWithoutCustomCss()) return;
       rollbackCustom(problem);
     });
     return () => {

@@ -1547,6 +1547,21 @@ body.resizing .sidebar-resizer {
   flex-direction: column;
   gap: var(--msg-gap);
 }
+/* A long conversation opens on its latest turns: the way to the earlier ones, at the top. */
+.transcript-earlier {
+  align-self: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.transcript-earlier:hover {
+  background: var(--hover);
+  color: var(--text-2);
+}
 .msg {
   word-break: break-word;
   font-size: var(--msg-font-size);
