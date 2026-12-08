@@ -3,7 +3,7 @@ import { useConversationActions } from './ConversationActions';
 import { ProjectConversationActions, projectConversationItems } from '../../renderer/components/ProjectConversationActions';
 import { useEffect, useState, type MouseEvent } from 'react';
 import { AGENT_DRAG } from './Attachments';
-import { archivedProjectIds, needsYou, recentConversations, visibleOrder, type Team } from '../../shared/agent-order';
+import { archivedProjectIds, needsYou, projectSection, recentConversations, visibleOrder, type Team } from '../../shared/agent-order';
 import type { Task, WorkspaceSnapshot } from '../../shared/types';
 import { Alias, displayName, Icon, Kbd, liveSubtasks, PROVIDER_LABEL, STATUS_LABEL, SubtaskDots, SubtaskThread } from './bits';
 import { AccountLimits } from './SessionUsage';
@@ -111,6 +111,8 @@ export function Sidebar({
     return [
       ...projectConversationItems(projectId, onNewTask, onResume),
       { id: 'rename-project', label: tr('Rename project…'), icon: 'pencil', onSelect: () => setEditing({ projectId }) },
+      // Deimos: the section the project is listed under (research or other); kept in Agent Workspace only.
+      ...(project && !archivedHere ? [{ id: 'project-section', label: tr(projectSection(project) === 'research' ? 'Show under Other projects' : 'Show under Research projects'), icon: 'folder' as const, onSelect: () => void call('project:display', { projectId, section: projectSection(project) === 'research' ? 'chat' : 'research' }).catch(() => {}) }] : []),
       // Kept in Agent Workspace only; the host's projects are not changed.
       { id: 'archive-project', label: tr(archivedHere ? 'Unarchive project' : 'Archive project'), icon: 'archive', onSelect: () => void call('project:archive', { projectId, on: !archivedHere }).catch(() => {}) },
     ];
@@ -219,6 +221,11 @@ export function Sidebar({
   const teamlessLive = teamless.filter((id) => !archivedProjects.has(id));
   const teamlessArchived = teamless.filter((id) => archivedProjects.has(id));
   const live = teamList.filter((team) => team.active && !team.project.chatArchived);
+  const sectionOf = (id: string) => {
+    const p = snapshot.projects.find((x) => x.projectId === id);
+    return p ? projectSection(p) : 'chat';
+  };
+  const grouped = new Set([...live.map((team) => projectSection(team.project)), ...teamlessLive.map(sectionOf)]).size > 1;
   // The Archived section, by project: projects archived by the user, projects with nothing going on
   // (all their agents), and agents archived one by one from projects still in use.
   const archived = teamList.filter((team) => !team.active || !!team.project.chatArchived || team.archived.length);
@@ -517,16 +524,27 @@ export function Sidebar({
       </div>
       <nav className="agent-list" aria-label={tr('Projects')} onScroll={showScrollbarAWhile} data-testid="agent-list">
         {snapshot.tasks.length === 0 ? <div className="muted small pad-x">{tr('No agents yet.')}</div> : null}
-        {live.map(renderTeam)}
-        <ArchivedConversations tasks={snapshot.tasks} projects={snapshot.projects} renderRow={row} />
-        {teamlessLive.map((projectId) => (
-          <div key={projectId} className="team open" data-testid="team" data-project={snapshot.projects.find((p) => p.projectId === projectId)?.name}>
-            <div className="team-head archived-head" data-testid="team-head" onContextMenu={(e) => projectMenu(e, projectId)}>
-              <span className="team-name truncate">{snapshot.projects.find((p) => p.projectId === projectId)?.name}</span>
+        {/* Deimos: research projects and other projects in two sections (headers only when both kinds exist). */}
+        {(['research', 'chat'] as const).map((kind) => {
+          const teams = live.filter((team) => projectSection(team.project) === kind);
+          const bare = teamlessLive.filter((id) => sectionOf(id) === kind);
+          if (!teams.length && !bare.length) return null;
+          return (
+            <div key={kind} data-project-kind={kind}>
+              {grouped ? <div className="sidebar-section"><span>{tr(kind === 'research' ? 'Research projects' : 'Other projects')}</span></div> : null}
+              {teams.map(renderTeam)}
+              {bare.map((projectId) => (
+                <div key={projectId} className="team open" data-testid="team" data-project={snapshot.projects.find((p) => p.projectId === projectId)?.name}>
+                  <div className="team-head archived-head" data-testid="team-head" onContextMenu={(e) => projectMenu(e, projectId)}>
+                    <span className="team-name truncate">{snapshot.projects.find((p) => p.projectId === projectId)?.name}</span>
+                  </div>
+                  {researchRows(projectId)}
+                </div>
+              ))}
             </div>
-            {researchRows(projectId)}
-          </div>
-        ))}
+          );
+        })}
+        <ArchivedConversations tasks={snapshot.tasks} projects={snapshot.projects} renderRow={row} />
         {archived.length || teamlessArchived.length ? (
           <div className="team-archive" data-testid="team-archive">
             <button className="team-head team-archive-head" onClick={() => setArchiveOpen(!archiveShown)} aria-expanded={archiveShown} data-testid="team-archive-head" title={tr('Agents you archived, and projects with nothing going on for 3 days. They come back when they need you or you message them.')}>

@@ -1598,6 +1598,8 @@ export const zh: Record<string, string> = {
   'Research projects': '研究项目',
   'Sign in to Antigravity by running agy on {host}, then click Recheck.': '请在 {host} 上运行 agy 登录 Antigravity，然后点击重新检查。',
   'Other projects': '其他项目',
+  'Show under Research projects': '归入研究项目',
+  'Show under Other projects': '归入其他项目',
   'Import into project': '导入到项目',
   'Use the session’s original folder': '使用会话原来的文件夹',
   'The session keeps its original working folder and machine. An imported session opens in its existing project.': '会话保留原来的工作目录和机器。已导入的会话会在其现有项目中打开。',
