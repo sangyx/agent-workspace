@@ -524,14 +524,14 @@ export function Sidebar({
       </div>
       <nav className="agent-list" aria-label={tr('Projects')} onScroll={showScrollbarAWhile} data-testid="agent-list">
         {snapshot.tasks.length === 0 ? <div className="muted small pad-x">{tr('No agents yet.')}</div> : null}
-        {/* Deimos: research projects and other projects in two sections (headers only when both kinds exist). */}
+        {/* Deimos: research projects first, right under Projects; other projects after them under their own header. */}
         {(['research', 'chat'] as const).map((kind) => {
           const teams = live.filter((team) => projectSection(team.project) === kind);
           const bare = teamlessLive.filter((id) => sectionOf(id) === kind);
           if (!teams.length && !bare.length) return null;
           return (
             <div key={kind} data-project-kind={kind}>
-              {grouped ? <div className="sidebar-section"><span>{tr(kind === 'research' ? 'Research projects' : 'Other projects')}</span></div> : null}
+              {grouped && kind === 'chat' ? <div className="sidebar-section"><span>{tr('Other projects')}</span></div> : null}
               {teams.map(renderTeam)}
               {bare.map((projectId) => (
                 <div key={projectId} className="team open" data-testid="team" data-project={snapshot.projects.find((p) => p.projectId === projectId)?.name}>
