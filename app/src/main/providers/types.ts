@@ -125,6 +125,8 @@ export interface StartArgs {
   host?: string;
   /** Resume this provider-native session instead of creating one. */
   resumeNativeSessionId?: string;
+  /** No such session to resume (it was never saved): start a new one instead of failing. */
+  resumeOptional?: boolean;
   /** Replay saved history on resume when there is no local transcript cache. */
   loadHistory?: boolean;
   /** App-owned scoped memory, injected through the provider's instruction channel. */

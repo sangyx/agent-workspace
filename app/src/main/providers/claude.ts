@@ -480,7 +480,7 @@ class ClaudeSession implements ProviderSession {
   private announce(id: string): void {
     if (id === this.announced) return;
     this.announced = id;
-    this.emit({ type: 'sessionStarted', nativeSessionId: id, resumed: !!this.args.resumeNativeSessionId });
+    this.emit({ type: 'sessionStarted', nativeSessionId: id, resumed: id === this.args.resumeNativeSessionId });
   }
 
   async start(): Promise<void> {
@@ -494,11 +494,12 @@ class ClaudeSession implements ProviderSession {
     let resume = false;
     if (resumeId) {
       const info = await sdk.getSessionInfo(resumeId, { dir: this.sessionDir ?? this.args.cwd, ...this.store() });
-      if (!info) throw new Error(`Claude session ${resumeId} was not found for ${this.args.cwd}${host ? ` on ${host}` : ''}.`);
-      resume = true;
-      await this.replayHistory(resumeId);
+      if (info) {
+        resume = true;
+        await this.replayHistory(resumeId);
+      } else if (!this.args.resumeOptional) throw new Error(`Claude session ${resumeId} was not found for ${this.args.cwd}${host ? ` on ${host}` : ''}.`);
     }
-    this.sessionId = resumeId ?? randomUUID();
+    this.sessionId = resume && resumeId ? resumeId : randomUUID();
     // Artifacts (pages published to claude.ai), as in the interactive CLI: the SDK leaves them off unless asked.
     // A CLAUDE_ variable, so it reaches a session on an SSH host too.
     const base = childEnv();

@@ -3125,6 +3125,9 @@ export class Workspace {
     // What a background connect leaves as it found it, whatever start-up does.
     const before = background ? { status: task.status, summary: task.summary, lastError: task.lastError, updatedAt: task.updatedAt } : undefined;
     const resumeId = prev?.nativeSessionId || undefined;
+    // A conversation started here that never got a reply may have nothing saved (its first start failed): if the CLI
+    // has no such session, it starts afresh. (One attached from elsewhere has no replies here until it connects.)
+    const resumeOptional = !!resumeId && this.store.data.sessions.find((s) => s.taskId === taskId)?.integrationMode === 'managed' && !this.store.transcript(taskId).some((i) => i.role === 'assistant');
     const record: SessionRecord = {
       localId: `s-${randomUUID().slice(0, 8)}`,
       taskId,
@@ -3186,6 +3189,7 @@ export class Workspace {
         title: task.title,
         resumeNativeSessionId: resumeId,
         loadHistory: !!resumeId,
+        ...(resumeOptional ? { resumeOptional } : {}),
         // The main agent gets its role and the workspace tools; it never edits code itself.
         developerInstructions: isMain
           ? [MAIN_AGENT_PROMPT, instructions].filter(Boolean).join('\n\n')
