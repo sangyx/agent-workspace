@@ -103,15 +103,22 @@ function startScript(id: string, command: string, leaseMin: number): string {
   // The run itself, written to a file (quoted heredoc: taken literally) and started with nohup.
   const run = [
     'D="$1"',
-    'echo $$ > "$D/runner"',
     // The keeper: holds the pipe open for writing; and the lease: nobody connected for leaseMin minutes, the CLI stops.
     `( exec 3>"$D/in"; while :; do sleep 60 3>&-; if [ -n "$(find "$D/alive" -mmin +${leaseMin} 2>/dev/null)" ]; then kill "$(cat "$D/pid" 2>/dev/null)" 2>/dev/null; break; fi; done ) &`,
     'echo $! > "$D/keeper"',
-    `( ${command} ) < "$D/in" > "$D/out" 2> "$D/err" &`,
-    'echo $! > "$D/pid"',
-    'wait $!',
-    'echo $? > "$D/exit.tmp" && mv "$D/exit.tmp" "$D/exit"',
-    'kill "$(cat "$D/keeper")" 2>/dev/null',
+    // The CLI reads through cat, not from the pipe file itself: Claude Code on macOS can miss a long first line that
+    // reaches a FIFO in pieces (as input over ssh does), and then waits forever. Waited for on its own (cat lasts
+    // until the keeper goes), its exit code kept, then the keeper let go.
+    'cat "$D/in" | {',
+    // This shell (the one that records the exit code) is the run's runner.
+    `  sh -c 'echo $PPID' > "$D/runner"`,
+    '  exec 3<&0',
+    `  ( ${command} ) <&3 > "$D/out" 2> "$D/err" &`,
+    '  echo $! > "$D/pid"',
+    '  wait $!',
+    '  echo $? > "$D/exit.tmp" && mv "$D/exit.tmp" "$D/exit"',
+    '  kill "$(cat "$D/keeper")" 2>/dev/null',
+    '}',
   ].join('\n');
   const eof = `AMW_RUN_${randomBytes(8).toString('hex')}`;
   return [
