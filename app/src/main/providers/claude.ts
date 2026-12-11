@@ -475,6 +475,14 @@ class ClaudeSession implements ProviderSession {
     return this.args.host ? { sessionStore: remoteSessionStore(this.args.host) } : {};
   }
 
+  /** The conversation id last reported to the workspace (which keeps it to resume later). */
+  private announced?: string;
+  private announce(id: string): void {
+    if (id === this.announced) return;
+    this.announced = id;
+    this.emit({ type: 'sessionStarted', nativeSessionId: id, resumed: !!this.args.resumeNativeSessionId });
+  }
+
   async start(): Promise<void> {
     const sdk = await loadSdk();
     const host = this.args.host;
@@ -552,7 +560,9 @@ class ClaudeSession implements ProviderSession {
       },
     });
     void this.read();
-    this.emit({ type: 'sessionStarted', nativeSessionId: this.sessionId, resumed: resume });
+    // A new conversation is announced only when the CLI says it started (init, below): one that fails
+    // before then has saved nothing, and the next message must start afresh, not resume an id that was never saved.
+    if (resume) this.announce(this.sessionId);
   }
 
   private async *prompts(): AsyncGenerator<SDKUserMessage> {
@@ -879,9 +889,9 @@ class ClaudeSession implements ProviderSession {
     }
     if (type === 'system' && m.subtype === 'init') {
       const id = str(m.session_id);
-      if (id && id !== this.sessionId) {
+      if (id) {
         this.sessionId = id;
-        this.emit({ type: 'sessionStarted', nativeSessionId: id, resumed: !!this.args.resumeNativeSessionId });
+        this.announce(id);
       }
       if (str(m.model) && !history) this.emit({ type: 'model', model: str(m.model) });
       if (!history) {
