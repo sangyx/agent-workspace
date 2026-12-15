@@ -50,7 +50,7 @@ import { CommandMenu, CommandOutputView, useCommandMenu } from '../../renderer/c
 import { commandsHint, composerCommands } from '../../shared/commandMenu';
 import { savedPreview, savePreview, type PreviewState } from '../preview-store';
 import { draftText, useDraft, setDraftText, setDraftImages } from '../drafts';
-import { nextListItem } from '../numbered-list';
+import { nextListItem } from '../../renderer/numbered-list';
 
 export function FocusView({ snapshot, task, transcript, now, onOpen, onVoiceSlot }: { snapshot: WorkspaceSnapshot; task: Task; transcript: TranscriptItem[]; now: number; onOpen?: (taskId: string) => void; onVoiceSlot: (slot: HTMLSpanElement | null) => void }) {
   const directoryWarning = warningText(task.sharedCwdWarning || '');

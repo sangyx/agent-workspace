@@ -1,5 +1,6 @@
 import { useTranscriptScroll } from '../../renderer/useTranscriptScroll';
 import { useHostPresentation } from '../embedding';
+import { nextListItem } from '../numbered-list';
 import { QuestionReplyMessage } from '../../renderer/QuestionReplyMessage';
 import { useHistoryRefresh } from '../../renderer/state';
 import {presentTranscriptItem} from '../../shared/presentation';
@@ -1986,6 +1987,15 @@ export function Composer({
             }
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
+              const field = e.currentTarget;
+              if (!shell && !e.metaKey && !e.ctrlKey && !e.altKey && field.selectionStart === field.selectionEnd) {
+                const insert = nextListItem(field.value, field.selectionStart);
+                if (insert !== null) {
+                  // Use the editor's normal input path so this is one undoable edit.
+                  document.execCommand('insertText', false, insert);
+                  return;
+                }
+              }
               void send(e.metaKey || e.ctrlKey);
             }
           }}

@@ -3,7 +3,7 @@ export function nextListItem(text: string, caret: number): string | null {
   if (caret < text.length && text[caret] !== '\n') return null;
   const lineStart = text.lastIndexOf('\n', caret - 1) + 1;
   const line = text.slice(lineStart, caret);
-  const match = /^([\t ]*)(\d{1,9})([.)])(?:[\t ].*)?$/.exec(line);
+  const match = /^([\t ]*)(\d{1,9})([.)、。．）])(?:(?:[\t ]|(?=[\p{Script=Han}])).*)?$/u.exec(line);
   if (!match) return null;
   const [, indent, number, delimiter] = match;
   const next = Number(number) + 1;
