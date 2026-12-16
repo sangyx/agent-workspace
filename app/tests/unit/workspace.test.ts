@@ -1957,6 +1957,9 @@ describe('active agent messaging', () => {
     expect(await tools.ask_agent.run({ agent: b.alias, message: 'Check this.' })).toContain('replied:');
     const request = ws.transcript(b.taskId).find((i) => i.role === 'user' && i.text.includes('Check this.'))!;
     expect(request).toBeDefined();
+    target.status = 'failed';
+    await expect(ws.waitForTurn(b.taskId, 10_000, request.id)).rejects.toThrow('No reply is available');
+    target.status = 'done';
     expect(await ws.send(b.taskId, 'A different user question.', 'text')).toMatchObject({ ok: true });
     expect(await ws.waitForTurn(b.taskId, 10_000, request.id)).toBe('');
     gate.mockRejectedValueOnce(Error('Needs approval'));

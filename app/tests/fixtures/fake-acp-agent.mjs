@@ -186,6 +186,12 @@ async function prompt(s, text) {
   }
   if (/\bfail\b/.test(user)) throw { code: -32603, message: 'Model exploded' };
   if (/\bauth\b/.test(user)) throw { code: -32000, message: 'Authentication required' };
+  if (user.includes('agy-limit')) {
+    const warning = '⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
+    if (user.includes('rpc')) throw { code: -32603, message: warning };
+    await stream(s, 'agent_message_chunk', user.includes('explain') ? warning + '\nThis was the earlier error.' : warning);
+    return 'end_turn';
+  }
   if (/\bquota\b/.test(user)) throw { code: -32603, message: 'RESOURCE_EXHAUSTED: You have exhausted your capacity on this model.' };
   if (/\bsilent\b/.test(user)) {
     await sleep(1500);

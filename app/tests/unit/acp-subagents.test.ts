@@ -140,6 +140,19 @@ describe('retries, quota and silence', () => {
     expect(of('turnCompleted')[0]).toMatchObject({ status: 'completed', finalText: 'Done after a retry.' });
   });
 
+  it.each(['agy-limit', 'agy-limit rpc'])('reports %s as a failed turn without another retry loop', async (prompt) => {
+    const { session, of } = open('antigravity');
+    await session.start();
+    await session.send(prompt);
+    await until(() => of('turnCompleted').length > 0);
+    expect(of('turnCompleted')[0]).toMatchObject({
+      status: 'failed', finalText: '', transient: 'rate_limit', retried: true, error: expect.stringContaining('HTTP 429'),
+    });
+    await session.send('explain agy-limit');
+    await until(() => of('turnCompleted').length === 2);
+    expect(of('turnCompleted')[1]).toMatchObject({ status: 'completed', finalText: expect.stringContaining('earlier error') });
+  });
+
   it("Antigravity's quota error says so, and is not retried as if the model were busy", async () => {
     const { session, of } = open('antigravity');
     await session.start();

@@ -50,8 +50,9 @@ const RETRY_META = 'opencode/retry';
 const GONE = /not found/i;
 /** Updates by which the agent speaks or acts (a round of its own when no prompt is under way). */
 const ACTIVE = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
-/** An account limit rather than a passing failure (Antigravity: RESOURCE_EXHAUSTED). */
-const QUOTA = /resource[_ ]exhausted|quota|usage limit|exhausted your/i;
+// agy can stream this exact diagnostic as a successful end_turn. Ignore quoted errors in real answers.
+const AGY_LIMIT = /^(?:⚠️?\s*)?RESOURCE_EXHAUSTED \(code 429\):\s*Resource has been exhausted(?: \(e\.g\. check quota\))?\.?$/i;
+const QUOTA = /quota|usage limit|exhausted your/i;
 
 class RpcError extends Error {
   constructor(
@@ -894,6 +895,8 @@ class AcpSession implements ProviderSession {
       return this.args.host
         ? `${this.label} on ${this.args.host} is not signed in. Sign in from Settings › Remote machines (or run ${this.adapter.spec.login} there), then try again.`
         : `${this.label} is not signed in. Sign in from Settings › Coding agents (or run ${this.adapter.spec.login} in a terminal), then try again.`;
+    if (this.provider === 'antigravity' && AGY_LIMIT.test((e.message ?? '').trim()))
+      return 'Antigravity returned HTTP 429 (RESOURCE_EXHAUSTED). Check /usage. Retry later or choose another model.';
     if (QUOTA.test(e.message ?? '')) return `${this.label} is out of quota for this model (${(e.message ?? '').slice(0, 300)}). Switch to another model, or wait until the limit resets.`;
     return e.message || String(error);
   }
@@ -1282,6 +1285,10 @@ class AcpSession implements ProviderSession {
     const retried = this.retried || !!rec(rec(result?._meta)[RETRY_META]).attempt;
     const stopped = str(result?.stopReason) === 'cancelled' || this.interruptRequested;
     if (stopped) this.stoppedAt = Date.now();
+    // The CLI already retried the request. Keep manual Retry available without a second retry loop.
+    const diagnostic = error instanceof Error ? error.message : this.lastAgentText;
+    const limited = !stopped && this.provider === 'antigravity' && AGY_LIMIT.test(diagnostic.trim());
+    if (limited && !error) error = new Error(diagnostic);
     for (const e of this.subtasks.turnEnded(error ? 'failed' : stopped ? 'interrupted' : 'completed')) this.emit(e);
     if (error && this.conn?.closed) {
       // The process went: reported once, by exited().
@@ -1295,7 +1302,10 @@ class AcpSession implements ProviderSession {
       this.emit({ type: 'usage', add: { input: n('inputTokens'), output: n('outputTokens'), cacheRead: n('cachedReadTokens'), cacheWrite: n('cachedWriteTokens'), reasoning: n('thoughtTokens') } });
     if (error) {
       const message = this.errorText(error);
-      this.emit({ type: 'turnCompleted', status: 'failed', finalText: this.lastAgentText, error: message, transient: transientKind(message), ...(retried ? { retried } : {}) });
+      this.emit({
+        type: 'turnCompleted', status: 'failed', finalText: limited ? '' : this.lastAgentText,
+        error: message, transient: transientKind(message), ...(retried || limited ? { retried: true } : {}),
+      });
     } else if (stop === 'cancelled' || this.interruptRequested) this.emit({ type: 'turnCompleted', status: 'interrupted', finalText: this.lastAgentText });
     else if (stop === 'refusal') this.emit({ type: 'turnCompleted', status: 'failed', finalText: this.lastAgentText, error: `${this.label} refused to continue.` });
     else {

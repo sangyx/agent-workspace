@@ -6432,12 +6432,15 @@ export class Workspace {
       if (busy()) started = true;
       else if (started || Date.now() - since > 5000) {
         const t = this.findTask(taskId);
+        // A failed turn can still have streamed progress or a provider warning. Keep error details private.
+        if (t?.status === 'failed') throw new Error('The agent failed to finish the request. No reply is available.');
         if (messageId) {
           const items = this.store.transcript(taskId);
           const index = items.findIndex((item) => item.id === messageId);
           if (index < 0 || !t || !this.activeAgent(t)) return '';
           const after = items.slice(index + 1);
           if (after.some((item) => item.role === 'user')) return '';
+          if (t.status !== 'done') return '';
           const last = after.filter((item) => item.role === 'assistant').pop();
           return clip(last?.text || '', 8000);
         }
