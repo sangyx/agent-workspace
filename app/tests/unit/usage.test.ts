@@ -164,3 +164,13 @@ describe('limit windows beyond the plan', () => {
     expect(shownWindows(windows).map((w) => windowLabel(w)).join(' ')).not.toMatch(/omelette|_/);
   });
 });
+
+it('offers context estimates even before the provider reports a window size', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { UsageChips } = await import('../../src/renderer/components/SessionUsage');
+  const task = { contextEstimate: { rules: 60, project: 10, task: 0, tools: 5, conversation: 5, added: 0 } } as import('../../src/shared/types').Task;
+  const html = renderToStaticMarkup(createElement(UsageChips, { task, now: 0, only: ['context'] }));
+  expect(html).toContain('data-testid="usage-context"');
+  expect(html).not.toContain('NaN');
+});
