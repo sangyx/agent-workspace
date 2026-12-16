@@ -1,6 +1,6 @@
 // The main agent on a CLI reached through ACP: the workspace tools served as an MCP server (stdio
 // bridge → this process), passed in session/new; its own tool calls allowed, edits and commands
-// refused without asking the user; instructions through Antigravity's system-prompt field.
+// refused without asking the user; instructions delivered once per connection.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -70,13 +70,13 @@ async function until(pred: () => boolean, ms = 10_000, what = 'condition'): Prom
 const received = (): Array<{ method?: string; params?: Record<string, unknown> }> =>
   existsSync(logFile) ? readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
 
-function open(withTools = true) {
+function open(withTools = true, resumeNativeSessionId?: string) {
   const adapter = new AcpAdapter(acpAgent('antigravity')!, { command: ['node', FAKE] });
   const events: ProviderEvent[] = [];
   const work = mkdtempSync(join(tmpdir(), 'amw-acp-main-work-'));
   tempDirs.push(work);
   const session = adapter.createSession(
-    { cwd: work, title: 'Main agent', permissionMode: 'ask', developerInstructions: 'You are the main agent.', ...(withTools ? { tools } : {}) },
+    { cwd: work, resumeNativeSessionId, title: 'Main agent', permissionMode: 'ask', developerInstructions: 'You are the main agent.', ...(withTools ? { tools } : {}) },
     (e) => events.push(e),
   );
   sessions.push(session);
@@ -156,24 +156,29 @@ describe('main agent on an ACP CLI', () => {
     expect(answers.map((m) => (m as { result: { outcome: { optionId: string } } }).result.outcome.optionId)).toEqual(['once', 'reject']);
   }, 40_000);
 
-  it('delivers the instructions in session/new where the agent takes a system prompt (Antigravity), else with the first prompt', async () => {
+  it('keeps Antigravity instructions out of session metadata on start and resume', async () => {
     process.env.FAKE_ACP_AGY_SYSPROMPT = '1';
     const a = open(false);
     await a.session.start();
-    expect(received().find((m) => m.method === 'session/new')!.params!._meta).toEqual({ antigravity: { systemPrompt: { append: 'You are the main agent.' } } });
+    const id = a.session.nativeSessionId()!;
+    expect(id).toBeTruthy();
+    expect(received().find((m) => m.method === 'session/new')!.params!._meta).toBeUndefined();
     await a.session.send('hello');
-    await until(() => a.of('turnCompleted').length >= 1, 10_000, 'turn');
-    const prompt = received().filter((m) => m.method === 'session/prompt').pop()!.params!.prompt as Array<{ text: string }>;
-    expect(prompt.map((b) => b.text).join('')).not.toContain('system-reminder');
+    await until(() => a.of('turnCompleted').length === 1, 10_000, 'first turn');
+    await a.session.send('next');
+    await until(() => a.of('turnCompleted').length === 2, 10_000, 'second turn');
+    await a.session.close();
+    sessions.splice(sessions.indexOf(a.session), 1);
 
-    delete process.env.FAKE_ACP_AGY_SYSPROMPT;
-    const b = open(false);
+    const b = open(false, id);
     await b.session.start();
-    expect(received().filter((m) => m.method === 'session/new').pop()!.params!._meta).toBeUndefined();
-    await b.session.send('hello');
-    await until(() => b.of('turnCompleted').length >= 1, 10_000, 'turn');
-    const first = received().filter((m) => m.method === 'session/prompt').pop()!.params!.prompt as Array<{ text: string }>;
-    expect(first[0].text).toContain('<system-reminder>\nYou are the main agent.');
+    expect(received().find((m) => m.method === 'session/load')!.params!._meta).toBeUndefined();
+    await b.session.send('continue');
+    await until(() => b.of('turnCompleted').length === 1, 10_000, 'resumed turn');
+    const prompts = received().filter((m) => m.method === 'session/prompt').map((m) =>
+      (m.params!.prompt as Array<{ text: string }>).map((block) => block.text));
+    const reminder = '<system-reminder>\nYou are the main agent.\n</system-reminder>';
+    expect(prompts).toEqual([[reminder, 'hello'], ['next'], [reminder, 'continue']]);
   }, 30_000);
 
   it("sets an agent with its own permission modes to asking (what it asks is decided here)", async () => {

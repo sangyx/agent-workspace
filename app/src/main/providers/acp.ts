@@ -947,15 +947,11 @@ class AcpSession implements ProviderSession {
         });
       }
       const instructions = [this.args.developerInstructions?.trim(), this.peerBridge ? 'Peer tools are on the agents MCP server.' : '', this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? toolsNote(own.map((t) => t.name)) : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
-      // System prompts: ACP's own field, or Antigravity's `_meta.antigravity.systemPrompt.append`; else with the first prompt.
-      const agyAppend = rec(rec(rec(this.agentCaps._meta).antigravity).systemPrompt).append === true;
-      const systemPrompt = !instructions
-        ? {}
-        : sessionCaps.systemPrompt
-          ? { systemPrompt: { mode: 'append', content: [{ type: 'text', text: instructions }] } }
-          : agyAppend
-            ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } }
-            : {};
+      // A nonempty Antigravity systemPrompt.append can trigger HTTP 429 even for a tiny prompt.
+      // Use standard ACP instructions when supported, otherwise the existing first-turn reminder.
+      const systemPrompt = instructions && sessionCaps.systemPrompt
+        ? { systemPrompt: { mode: 'append', content: [{ type: 'text', text: instructions }] } }
+        : {};
       // Symlinks resolved here too, as the agent sees its folder.
       const extra = await Promise.all([...native.additionalDirectories, ...(this.args.additionalDirectories ?? [])].map((d) => this.adapter.physicalCwd(d, this.args.host)));
       const dirs = sessionCaps.additionalDirectories && extra.length ? { additionalDirectories: [...new Set(extra)] } : {};
@@ -1005,7 +1001,7 @@ class AcpSession implements ProviderSession {
         if (!this.sessionId) throw new Error(`${this.label} did not return a session id.`);
       }
       // Without ACP system prompts: with the first prompt (again after a resume, as they may have changed).
-      if (instructions && !sessionCaps.systemPrompt && !agyAppend) this.instructionsDue = instructions;
+      if (instructions && !sessionCaps.systemPrompt) this.instructionsDue = instructions;
       this.readModes(result ?? {});
       this.readModels(result ?? {}, true);
       // A mode the agent refused must show: otherwise Auto silently behaves like Ask.
