@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { acpAgent } from '../../src/shared/acp-agents';
 import { AcpAdapter } from '../../src/main/providers/acp';
@@ -191,4 +191,25 @@ describe('main agent on an ACP CLI', () => {
     expect(pickMainProvider('antigravity', (p) => p !== 'antigravity')).toBeUndefined();
     expect(pickMainProvider('off', ready)).toBeUndefined();
   });
+});
+
+it('offers an Antigravity peer server alongside research without taking over the session', async () => {
+  const bridge = await import('../../src/main/providers/acp-mcp');
+  const close = vi.fn();
+  const peer = vi.spyOn(bridge, 'startPeerBridge').mockResolvedValue({
+    server: { name: 'agents', command: 'node', args: [], env: [] }, owns: () => true, close,
+  });
+  const adapter = new AcpAdapter(acpAgent('antigravity')!, { command: ['node', FAKE] });
+  const session = adapter.createSession({
+    cwd: dir, title: 'Worker', permissionMode: 'ask', peerTools: [tools[0]], extraTools: [tools[1]],
+    researchMcp: { command: 'python3', args: [], env: {} },
+  }, () => {});
+  try {
+    await session.start();
+    expect(received().find((m) => m.method === 'session/new')?.params?.mcpServers).toMatchObject([{ name: 'research' }, { name: 'agents' }]);
+  } finally {
+    await session.close();
+    peer.mockRestore();
+  }
+  expect(close).toHaveBeenCalled();
 });

@@ -15,7 +15,7 @@ import { childEnv, findExecutable, needsShell, run } from '../util/exec';
 import { realpathFrom, shq, sshError, sshRun, sshRunner } from '../util/ssh';
 import { SAFE_ID } from './session-file';
 import type { WorkspaceTool } from '../main-agent';
-import { hostToolServer, MCP_TOOLS_NOTE, startMcpBridge, toolsNote, startRemoteBridge, type McpBridge } from './acp-mcp';
+import { startPeerBridge, hostToolServer, MCP_TOOLS_NOTE, startMcpBridge, toolsNote, startRemoteBridge, type McpBridge } from './acp-mcp';
 import { AcpLimitsReader, planOf } from './acp-limits';
 import { authScript, parseAuth, readAuth, splitAuthScript } from './acp-auth';
 import { acpNative, mergeEnv } from './acp-native';
@@ -844,6 +844,7 @@ class AcpSession implements ProviderSession {
   private bridge?: McpBridge;
   /** A research's agent: its research tools (served here, on its host through a tunnel). */
   private toolBridge?: McpBridge;
+  private peerBridge?: McpBridge;
   private lastCost?: number;
   /** The account's plan, as the CLI named it at the start (Antigravity's tier). */
   private plan?: string;
@@ -933,7 +934,16 @@ class AcpSession implements ProviderSession {
           if (essential) throw error;
         }
       }
-      const instructions = [this.args.developerInstructions?.trim(), this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? toolsNote(own.map((t) => t.name)) : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
+      // The app owns peer messaging even when a host's research runtime serves its other tools.
+      // Keep this separate from trusted research tools so the CLI still reviews peer calls.
+      const peers = this.args.peerTools;
+      if (peers?.length && !this.bridge) {
+        this.peerBridge = await startPeerBridge(peers, this.args.host).catch((error) => {
+          this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
+          return undefined;
+        });
+      }
+      const instructions = [this.args.developerInstructions?.trim(), this.peerBridge ? 'Peer tools are on the agents MCP server.' : '', this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? toolsNote(own.map((t) => t.name)) : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
       // System prompts: ACP's own field, or Antigravity's `_meta.antigravity.systemPrompt.append`; else with the first prompt.
       const agyAppend = rec(rec(rec(this.agentCaps._meta).antigravity).systemPrompt).append === true;
       const systemPrompt = !instructions
@@ -948,7 +958,7 @@ class AcpSession implements ProviderSession {
       const dirs = sessionCaps.additionalDirectories && extra.length ? { additionalDirectories: [...new Set(extra)] } : {};
       const cwd = await this.adapter.physicalCwd(this.args.cwd, this.args.host);
       this.realCwd = cwd;
-      const base = { cwd, mcpServers: [this.bridge?.server, this.toolBridge?.server].filter((x): x is NonNullable<typeof x> => !!x), ...systemPrompt, ...dirs };
+      const base = { cwd, mcpServers: [this.bridge?.server, this.toolBridge?.server, this.peerBridge?.server].filter((x): x is NonNullable<typeof x> => !!x), ...systemPrompt, ...dirs };
       const resumeId = this.args.resumeNativeSessionId;
       let result: Rec | undefined;
       let resumed = false;
@@ -1006,6 +1016,7 @@ class AcpSession implements ProviderSession {
     } catch (error) {
       conn.kill();
       this.bridge?.close();
+      this.peerBridge?.close();
       this.toolBridge?.close();
       throw new Error(this.errorText(error));
     }
@@ -1019,8 +1030,10 @@ class AcpSession implements ProviderSession {
     this.stopTimers();
     this.bridge?.close();
     this.bridge = undefined;
+    this.peerBridge?.close();
     this.toolBridge?.close();
     this.toolBridge = undefined;
+    this.peerBridge = undefined;
     for (const resolve of this.idleWaiters.splice(0)) resolve();
     if (this.closed || reason === 'stopped') return;
     // The connection to its host (not the agent) went: the workspace reconnects by itself.
@@ -1436,6 +1449,7 @@ class AcpSession implements ProviderSession {
     this.stopTimers();
     // The research / workspace tools it was given were served from here: gone with the app.
     this.bridge?.close();
+    this.peerBridge?.close();
     this.toolBridge?.close();
     return run;
   }
@@ -1445,6 +1459,7 @@ class AcpSession implements ProviderSession {
     this.stopTimers();
     this.conn?.kill();
     this.bridge?.close();
+    this.peerBridge?.close();
     this.toolBridge?.close();
   }
 

@@ -285,3 +285,8 @@ export function toolsNote(names: string[]): string {
   if (names.some((n) => n.startsWith('research_'))) return RESEARCH_TOOLS_NOTE;
   return `Your tools (${names.join(', ')}) are on the MCP server "research"; your CLI may show them prefixed (e.g. research_${names[0]}, mcp_research_${names[0]}). They are not shell commands: never run them in a shell.`;
 }
+
+// Peer calls always return to the desktop. Never fall back to a research runtime on the host.
+export function startPeerBridge(tools: WorkspaceTool[], host?: string): Promise<McpBridge> {
+  return host ? startRemoteBridge(host, tools, 'agents') : startMcpBridge(tools, { name: 'agents' });
+}

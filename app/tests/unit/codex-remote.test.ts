@@ -301,3 +301,35 @@ describe('resuming a Codex thread that never had a message', () => {
     await expect(t.start()).rejects.toThrow('permission denied');
   });
 });
+
+it('keeps approvals and attaches peer tools to an existing Codex thread through config', async () => {
+  const { CodexAdapter } = await import('../../src/main/providers/codex');
+  const bridge = await import('../../src/main/providers/acp-mcp');
+  const { z } = await import('zod');
+  const close = vi.fn();
+  const peer = vi.spyOn(bridge, 'startPeerBridge').mockResolvedValue({
+    server: { name: 'agents', command: 'node', args: ['bridge'], env: [{ name: 'TEST', value: 'test' }] },
+    owns: () => true, close,
+  });
+  handlers['thread/resume'] = handlers['thread/start'];
+  const args = { cwd: tmpdir(), title: 'test', peerTools: [{ name: 'ask_agent', description: 'Ask', schema: z.object({}), run: async () => 'OK' }] };
+  const adapter = new CodexAdapter();
+  const session = adapter.createSession({ ...args, permissionMode: 'auto', resumeNativeSessionId: 'thread-1',
+    researchMcp: { command: 'python3', args: ['research'], env: {} } }, () => {});
+  try {
+    await session.start();
+    const params = calls.find((c) => c.method === 'thread/resume')!.params;
+    expect(params).toMatchObject({ approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', threadId: 'thread-1',
+      config: { mcp_servers: { research: { command: 'python3' }, agents: { command: 'node', env: { TEST: 'test' } } } } });
+    expect(params.dynamicTools).toBeUndefined();
+    const fresh = adapter.createSession({ ...args, permissionMode: 'ask' }, () => {});
+    try {
+      await fresh.start();
+      expect(calls.find((c) => c.method === 'thread/start')!.params).toMatchObject({ approvalPolicy: 'untrusted', dynamicTools: [{ name: 'ask_agent' }] });
+    } finally { await fresh.close(); }
+  } finally {
+    await session.close();
+    peer.mockRestore();
+  }
+  expect(close).toHaveBeenCalledOnce();
+});

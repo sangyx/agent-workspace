@@ -72,7 +72,7 @@ import { aliasFor, JsonStore } from './store';
 import { ALIAS_PROBLEM_TEXT, aliasProblem, normalizeAlias } from '../shared/agent-name';
 import { cleanLabel, labelLang, labelPrompt, labelRequest, labelRetry, needsNewLabel, titleLabel } from './label';
 import { MAIN_AGENT_PROMPT, pickMainProvider, workspaceTools } from './main-agent';
-import { DISPATCH_NOTE, PEER_TOOLS_NOTE, peerTools } from './peer-tools';
+import { DISPATCH_NOTE, MESSAGING_NOTE, PEER_TOOLS_NOTE, peerTools } from './peer-tools';
 import { gitRoot, repoOf, WorktreeService } from './worktree';
 import { GROUPING_PROMPT, GROUPING_UPDATE_NOTE, GROUPING_VERSION, mergeGrouping, parseGrouping, groupingDigest, turnsDigest, turnsOf, type MapGrouping } from '../shared/session-map';
 import { checkContained, isHardPrivate, isInside, localPath, readLocal, readLocalAssets, readRemote, readRemoteAssets, remoteHome, statRemote, workDirs, type PreviewWhere } from './preview';
@@ -177,6 +177,8 @@ export function shellContext(command: string, stdout: string, stderr: string): s
 }
 
 export interface WorkspaceOptions {
+  /** Let ordinary active tasks exchange messages without granting transcript access or dispatch. */
+  activeAgentMessaging?: boolean;
   /** An embedding host may enforce its own document approvals before a peer dispatch. */
   beforePeerAction?: (action:"create"|"send", caller:Task, target:Pick<Task,"name"|"projectId"|"dispatchedBy">) => Promise<void>;
   dataDir: string;
@@ -3153,8 +3155,9 @@ export class Workspace {
     if (!isMain && task.pinsSeen === undefined) task.pinsSeen = {};
     this.changed();
 
-    // Peer tools: only for agents the embedding app opted in, and only on the CLIs that take extra tools next to their own.
+    // Resolve on each connection so existing sessions gain messaging without rewriting saved permissions.
     const peersOn = !isMain && !!task.peers && (task.provider === 'claude' || task.provider === 'codex' || task.provider === 'mock');
+    const messaging = !isMain && !peersOn && !!this.opts.activeAgentMessaging && this.activeAgent(task);
     const instructions = [instructionsFor(task, injected), rewindInstructions(this.store.transcript(taskId))].filter(Boolean).join('\n\n');
     const skills = isMain ? undefined : await this.skillsFor(task);
     // Its project's researches are known before it starts, so it gets their tools: a host's are listed, then
@@ -3193,13 +3196,13 @@ export class Workspace {
         // The main agent gets its role and the workspace tools; it never edits code itself.
         developerInstructions: isMain
           ? [MAIN_AGENT_PROMPT, instructions].filter(Boolean).join('\n\n')
-          : [roleText, instructions, peersOn ? PEER_TOOLS_NOTE : '', peersOn && task.canDispatch ? DISPATCH_NOTE : ''].filter(Boolean).join('\n\n') || undefined,
+          : [roleText, instructions, peersOn ? PEER_TOOLS_NOTE : messaging ? MESSAGING_NOTE : '', peersOn && task.canDispatch ? DISPATCH_NOTE : ''].filter(Boolean).join('\n\n') || undefined,
         mockScript: task.mockScript,
         model: task.model,
         effort: task.effort ?? task.reasoningEffort ?? undefined,
         permissionMode: isMain ? 'ask' : this.permissionModeOf(task),
         tools: isMain ? [...workspaceTools(this), ...coordinatorTools(this), ...monitorTools(this, { kind: 'main', taskId: task.taskId })] : undefined,
-        peerTools: peersOn ? peerTools(this, task) : undefined,
+        peerTools: peersOn || messaging ? peerTools(this, task, messaging) : undefined,
         // In a project with a research, any agent may read the tree; what it may change is decided per call (its place in it).
         // Every agent can keep an eye on a long job it started (monitors), here or on its host (served the same way).
         extraTools: [...(inResearch ? researchTools(this, { kind: 'agent', taskId: task.taskId }) : []), ...monitorTools(this, { kind: 'agent', taskId: task.taskId })],
@@ -4271,7 +4274,7 @@ export class Workspace {
       // The first instruction is what the first label describes; later messages may change the work.
       if (via !== 'initial') task.saidSinceLabel = (task.saidSinceLabel ?? 0) + 1;
       this.changed();
-      return { ok: true, taskId, delivery };
+      return { ok: true, taskId, delivery, messageId: item.id };
     } catch (error) {
       const message = (error as Error).message;
       // A research's own message (a result reported up, research_tell) to an agent whose host cannot be reached:
@@ -6378,9 +6381,27 @@ export class Workspace {
   /** Callers waiting for an agent's next finished turn (send_to_agent with report_back). */
   private peerReports = new Map<string, Set<string>>();
 
+  activeAgent(task: Task): boolean {
+    return !task.setAside && !task.archivedAt && this.store.data.tasks.some((t) => t.taskId === task.taskId) && !this.isProjectArchived(task.projectId);
+  }
+
+  async checkAgentConnection(task: Task): Promise<string> {
+    if (!this.activeAgent(task)) throw new Error('This agent is no longer active.');
+    if (!task.host) return 'Local agent. No SSH required.';
+    this.requireHost(task.host);
+    const result = await sshProbe(task.host);
+    return result.state === 'ok' ? `SSH to ${task.host} connected.` : result.error || result.state;
+  }
+
   async sendFromPeer(fromId: string, toId: string, text: string, opts: { interrupt?: boolean; reportBack?: boolean }) {
     const from = this.task(fromId);
-    await this.opts.beforePeerAction?.("send",from,this.task(toId));
+    const target = this.task(toId);
+    await this.opts.beforePeerAction?.('send', from, target);
+    if (this.opts.activeAgentMessaging && !from.peers) {
+      if (!this.activeAgent(from) || !this.activeAgent(target)) return { ok: false, error: 'Agent is no longer active.' };
+      if (target.host) this.requireHost(target.host);
+      if (target.status === 'waiting_for_user' || this.hasOpenNative(toId)) return { ok: false, error: 'Agent is waiting for the user.' };
+    }
     if (fromId === toId) return Promise.resolve({ ok: false, error: 'An agent cannot message itself.' });
     if (toId === this.store.data.mainAgent?.taskId) return Promise.resolve({ ok: false, error: 'The main agent takes messages from the user only.' });
     if (opts.reportBack) {
@@ -6400,7 +6421,7 @@ export class Workspace {
       if (this.findTask(id)) void this.send(id, `[Report from agent "${task.name}"]\n${clip(text || task.summary || 'Finished the turn.', 6000)}`, 'main').catch(() => undefined);
   }
 
-  async waitForTurn(taskId: string, timeoutMs: number): Promise<string | undefined> {
+  async waitForTurn(taskId: string, timeoutMs: number, messageId?: string): Promise<string | undefined> {
     const since = Date.now();
     const busy = () => {
       const t = this.findTask(taskId);
@@ -6411,6 +6432,15 @@ export class Workspace {
       if (busy()) started = true;
       else if (started || Date.now() - since > 5000) {
         const t = this.findTask(taskId);
+        if (messageId) {
+          const items = this.store.transcript(taskId);
+          const index = items.findIndex((item) => item.id === messageId);
+          if (index < 0 || !t || !this.activeAgent(t)) return '';
+          const after = items.slice(index + 1);
+          if (after.some((item) => item.role === 'user')) return '';
+          const last = after.filter((item) => item.role === 'assistant').pop();
+          return clip(last?.text || '', 8000);
+        }
         const reply = this.store
           .transcript(taskId)
           .filter((i) => i.role === 'assistant' && Date.parse(i.createdAt) >= since - 1000)
