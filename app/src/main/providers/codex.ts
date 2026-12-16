@@ -720,8 +720,9 @@ class CodexSession implements ProviderSession {
       if (dynamic.length) policy.dynamicTools = dynamic.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) }));
       // A resumed Codex thread cannot register new dynamic tools. Attach the peer server
       // through the per-thread config without replacing any sandbox or research settings.
-      if (resumeId && !tools.length && this.args.peerTools?.length) {
-        this.peerBridge = await startPeerBridge(this.args.peerTools, this.args.host).catch((error) => {
+      const resumeTools = [...(this.args.peerTools ?? []), ...(research ? [] : (this.args.extraTools ?? []).filter((t) => t.name === 'read_project_context'))];
+      if (resumeId && !tools.length && resumeTools.length) {
+        this.peerBridge = await startPeerBridge(resumeTools, this.args.host).catch((error) => {
           this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
           return undefined;
         });

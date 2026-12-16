@@ -322,6 +322,12 @@ it('keeps approvals and attaches peer tools to an existing Codex thread through 
     expect(params).toMatchObject({ approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', threadId: 'thread-1',
       config: { mcp_servers: { research: { command: 'python3' }, agents: { command: 'node', env: { TEST: 'test' } } } } });
     expect(params.dynamicTools).toBeUndefined();
+    const reference = { ...args.peerTools[0], name: 'read_project_context' };
+    const resumed = adapter.createSession({ ...args, extraTools: [reference], resumeNativeSessionId: 'thread-2' }, () => {});
+    try {
+      await resumed.start();
+      expect(peer).toHaveBeenLastCalledWith([...args.peerTools, reference], undefined);
+    } finally { await resumed.close(); }
     const fresh = adapter.createSession({ ...args, permissionMode: 'ask' }, () => {});
     try {
       await fresh.start();
@@ -331,5 +337,5 @@ it('keeps approvals and attaches peer tools to an existing Codex thread through 
     await session.close();
     peer.mockRestore();
   }
-  expect(close).toHaveBeenCalledOnce();
+  expect(close).toHaveBeenCalledTimes(2);
 });

@@ -152,6 +152,7 @@ function Ring({ share }: { share: number }) {
 export function UsageChips({ task, limits, now, only = ['tokens', 'context', 'limits'], compactContext = false }: { task: Task; limits?: ProviderLimits; now: number; only?: Array<'tokens' | 'context' | 'limits' | 'limits-if-hot'>; compactContext?: boolean }) {
   const u = task.usage;
   const { total, cacheHit } = u ? usageTotals(u) : { total: 0, cacheHit: undefined };
+  const estimate = task.contextEstimate;
   const context = u?.context;
   const share = context !== undefined && u?.contextWindow ? (context / u.contextWindow) * 100 : undefined;
   const hot = !!limits && mainWindows(limits.windows).some((w) => w.usedPercent >= HOT);
@@ -212,6 +213,16 @@ export function UsageChips({ task, limits, now, only = ['tokens', 'context', 'li
             </div>
           ) : null}
           <div className="usage-note">{t(context === undefined ? 'Waiting for context usage from the provider.' : 'As of the latest model request.')}</div>
+          {estimate && <>
+            <div className="usage-pop-head">Local estimates · tokens</div>
+            <Row label="Rules" value={formatTokens(estimate.rules)} />
+            <Row label="Project" value={formatTokens(estimate.project)} />
+            <Row label="Active task" value={formatTokens(estimate.task)} />
+            <Row label="Chat history" value={formatTokens(estimate.conversation)} />
+            <Row label="Tool text" value={formatTokens(estimate.tools)} />
+            <Row label="Context added last send" value={formatTokens(estimate.added)} strong />
+            <div className="usage-note">Text at last send. These estimates do not add up to provider usage.</div>
+          </>}
         </UsageChip>
       ) : null}
       {(only.includes('limits') || (only.includes('limits-if-hot') && hot)) && limits && mainWindows(limits.windows).length ? (

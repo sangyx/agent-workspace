@@ -1,3 +1,5 @@
+import { contextChange, contextEstimate, type ContextSection } from './session-context';
+import type { WorkspaceTool } from './main-agent';
 import { recognitionSchema, vocabularyWords } from '../shared/voice-settings';
 import {presentTranscriptItem} from '../shared/presentation';
 import { keepRewindHistory, rewindInstructions } from '../shared/rewind';
@@ -117,6 +119,8 @@ const slugify = (s: string) =>
     .slice(0, 30) || 'task';
 
 interface LiveSession {
+  supplied?: ContextSection[];
+  initialContext?: string;
   localId: string;
   session: ProviderSession;
   turnActive: boolean;
@@ -177,6 +181,12 @@ export function shellContext(command: string, stdout: string, stderr: string): s
 }
 
 export interface WorkspaceOptions {
+  // Host-managed material is specific to a live session. It never becomes a shared saved note.
+  sessionContext?: {
+    replacesSources: string[];
+    load: (task: Task, project: Project | undefined, mode: string) => Promise<ContextSection[]>;
+    read: (task: Task, project: Project | undefined, key: string, offset: number) => Promise<string>;
+  };
   /** Let ordinary active tasks exchange messages without granting transcript access or dispatch. */
   activeAgentMessaging?: boolean;
   /** An embedding host may enforce its own document approvals before a peer dispatch. */
@@ -1915,7 +1925,7 @@ export class Workspace {
     const taskId = String(params.task ?? '');
     if (!this.findTask(taskId)) throw new Error('This agent is not known to the app.');
     // Its research tools, and its monitor tools (answered here: monitors run from the app).
-    const tools = [...researchTools(this, { kind: 'agent', taskId }), ...monitorTools(this, { kind: 'agent', taskId })];
+    const tools = [...this.contextTools(taskId), ...researchTools(this, { kind: 'agent', taskId }), ...monitorTools(this, { kind: 'agent', taskId })];
     if (method === 'tools') return tools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) }));
     if (method !== 'call') throw new Error(`Unknown request ${method}.`);
     const name = String(params.name ?? '');
@@ -3123,6 +3133,7 @@ export class Workspace {
     if (task.awayRun) throw new Error(`${task.alias} is still working on ${task.awayRun.host}; it connects again when that turn is over.`);
     const adapter = this.opts.adapters[task.provider];
     if (!adapter) throw new Error(`Provider ${task.provider} is not available.`);
+    const supplied = await this.opts.sessionContext?.load(task, this.contextProject(task), task === this.store.data.mainAgent ? 'ask' : this.permissionModeOf(task));
     const prev = this.currentSession(task);
     // What a background connect leaves as it found it, whatever start-up does.
     const before = background ? { status: task.status, summary: task.summary, lastError: task.lastError, updatedAt: task.updatedAt } : undefined;
@@ -3158,7 +3169,8 @@ export class Workspace {
     // Resolve on each connection so existing sessions gain messaging without rewriting saved permissions.
     const peersOn = !isMain && !!task.peers && (task.provider === 'claude' || task.provider === 'codex' || task.provider === 'mock');
     const messaging = !isMain && !peersOn && !!this.opts.activeAgentMessaging && this.activeAgent(task);
-    const instructions = [instructionsFor(task, injected), rewindInstructions(this.store.transcript(taskId))].filter(Boolean).join('\n\n');
+    const initialContext = supplied ? contextChange(supplied) : '';
+    const instructions = [initialContext, instructionsFor(task, injected), rewindInstructions(this.store.transcript(taskId))].filter(Boolean).join('\n\n');
     const skills = isMain ? undefined : await this.skillsFor(task);
     // Its project's researches are known before it starts, so it gets their tools: a host's are listed, then
     // their trees fetched (right after the app starts, none is in memory yet, and the agent would start without).
@@ -3205,7 +3217,7 @@ export class Workspace {
         peerTools: peersOn || messaging ? peerTools(this, task, messaging) : undefined,
         // In a project with a research, any agent may read the tree; what it may change is decided per call (its place in it).
         // Every agent can keep an eye on a long job it started (monitors), here or on its host (served the same way).
-        extraTools: [...(inResearch ? researchTools(this, { kind: 'agent', taskId: task.taskId }) : []), ...monitorTools(this, { kind: 'agent', taskId: task.taskId })],
+        extraTools: [...this.contextTools(taskId), ...(inResearch ? researchTools(this, { kind: 'agent', taskId: task.taskId }) : []), ...monitorTools(this, { kind: 'agent', taskId: task.taskId })],
         ...(researchMcp ? { researchMcp } : {}),
         ...(manages ? { disallowedTools: ['Agent', 'Task'] } : {}),
         // A research's lead plans and hands work out; it edits files only when the user asked it to (research_hands_on).
@@ -3240,7 +3252,7 @@ export class Workspace {
         this.handleEvent(taskId, record.localId, event);
       },
     );
-    const live: LiveSession = { localId: record.localId, session, turnActive: false, lastUsed: Date.now(), researchTools: inResearch, ...(before ? { warm: { status: before.status } } : {}), ...(place ? { role: this.placeKey(task, place) } : {}) };
+    const live: LiveSession = { supplied, initialContext, localId: record.localId, session, turnActive: false, lastUsed: Date.now(), researchTools: inResearch, ...(before ? { warm: { status: before.status } } : {}), ...(place ? { role: this.placeKey(task, place) } : {}) };
     this.live.set(taskId, live);
     try {
       await session.start();
@@ -4021,11 +4033,31 @@ export class Workspace {
    * from its own files on a linked machine (unless a file there is paused and may be out of date: then
    * rather twice than missing; and only the notes that fit in those files).
    */
+  private contextProject(task: Task) {
+    return this.store.data.projects.find((p) => p.projectId === task.projectId);
+  }
+
+  private contextTools(taskId: string): WorkspaceTool[] {
+    const host = this.opts.sessionContext;
+    if (!host || this.store.data.mainAgent?.taskId === taskId) return [];
+    return [{
+      name: 'read_project_context',
+      description: 'Read one named reference from this project. Use only the keys listed in the workspace context.',
+      schema: z.object({ key: z.string().max(256), offset: z.number().int().nonnegative().optional() }),
+      run: async ({ key, offset }) => {
+        const task = this.task(taskId);
+        return host.read(task, this.contextProject(task), String(key), Number(offset ?? 0));
+      },
+    }];
+  }
+
   private memoryGiven(task: Task, covered = new Map<string, Set<string>>()): MemoryRecord[] {
+    const host = this.opts.sessionContext;
+    const memory = host ? this.store.data.memory.filter((m) => !host.replacesSources.includes(m.source)) : this.store.data.memory;
     const machine = task.host ?? LOCAL;
     // An ACP CLI reads its own rules file (shared/acp-agents.ts `memory`), if the app writes one there.
     const acp = acpAgent(task.provider);
-    if (acp && !acp.memory) return memoryForTask(task, this.store.data.memory);
+    if (acp && !acp.memory) return memoryForTask(task, memory);
     const file = acp?.memory?.file ?? (task.provider === 'codex' ? '~/.codex/AGENTS.md' : '~/.claude/CLAUDE.md');
     // (Worked out once per machine and file when asked for many agents at once.)
     let inFiles = covered.get(`${machine}|${file}`);
@@ -4035,10 +4067,10 @@ export class Workspace {
       // An ACP CLI's file is written only where its folder exists: only then does it hold the notes.
       const written = !acp?.memory || targets.some((t) => t.kind === acp.memory!.kind && t.added);
       const viaFiles = !!link && !link.unlinking && !targets.some((t) => t.paused) && written;
-      inFiles = viaFiles ? notesFor(machine, file, this.store.data.memory).covered : new Set<string>();
+      inFiles = viaFiles ? notesFor(machine, file, memory).covered : new Set<string>();
       covered.set(`${machine}|${file}`, inFiles);
     }
-    return memoryForTask(task, this.store.data.memory).filter((m) => !(m.scope === 'global' && inFiles.has(m.id)));
+    return memoryForTask(task, memory).filter((m) => !(m.scope === 'global' && inFiles.has(m.id)));
   }
 
   /** The agents a note reaches from their next message: those of its scope with a session to give it to. */
@@ -4092,9 +4124,26 @@ export class Workspace {
    * `keepAsks`: not a reply (a notice the app sends on its own): what the agent asked the user stays open.
    * `answeredBy`: another agent's message (a research's lead or peer), which answers what it asked in the user's place.
    */
+  private pendingSends = new Map<string, Promise<DispatchResult>>();
+
   async send(taskId: string, text: string, via: TranscriptItem['via'], opts: { interrupt?: boolean; images?: ImageRef[]; openRequest?: string; keepAsks?: boolean; answeredBy?: string } = {}): Promise<DispatchResult> {
+    const epoch = this.interruptEpoch.get(taskId) || 0;
+    const send = () => this.sendNow(taskId, text, via, opts, epoch);
+    if (!this.opts.sessionContext) return send();
+    // Serialize only through provider acceptance. Other chats and running turns stay independent.
+    const previous = this.pendingSends.get(taskId);
+    const pending = previous ? previous.then(send, send) : send();
+    this.pendingSends.set(taskId, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.pendingSends.get(taskId) === pending) this.pendingSends.delete(taskId);
+    }
+  }
+
+  private async sendNow(taskId: string, text: string, via: TranscriptItem['via'], opts: NonNullable<Parameters<Workspace['send']>[3]>, epoch: number): Promise<DispatchResult> {
     const task = this.task(taskId);
-    const epoch=this.interruptEpoch.get(taskId)||0;
+
     // Still working on its host from before the app was closed: ⌘↵ stops that and sends now; otherwise the
     // message waits and goes as soon as that turn is over.
     if (task.awayRun) {
@@ -4148,6 +4197,12 @@ export class Workspace {
           : undefined;
       const slash = !!matchedCommand;
       const controlCommand = !!matchedCommand && matchedCommand.kind !== 'skill';
+      const sections = slash ? undefined : await this.opts.sessionContext?.load(task, this.contextProject(task), task === this.store.data.mainAgent ? 'ask' : this.permissionModeOf(task));
+      if (sections && (this.live.get(taskId) !== live || (this.interruptEpoch.get(taskId) || 0) !== epoch)) return { ok: false, taskId, cancelled: true };
+      const baseline = live.supplied;
+      const compactionAt = live.lastCompactionAt;
+      const change = sections ? contextChange(sections, baseline) : '';
+      const reminder = change ? '<system-reminder>\n' + change.replace(/<\/system-reminder>/gi, '&lt;/system-reminder>') + '\n</system-reminder>' : '';
       // Memory saved, changed or removed since the session was given its notes reaches it with this message.
       const given = this.memoryGiven(task);
       const delta = memoryDelta(given, task.memorySeen ?? seenOf(given.filter((m) => task.injectedMemoryIds?.includes(m.id))));
@@ -4213,7 +4268,7 @@ export class Workspace {
       // conversation is in, to read; the conversation here keeps the short name.
       const message = slash
         ? await this.expandAgentMentions(task, text.trim())
-        : [handover, update, pinBlock, ...ran, openNote, await this.expandAgentMentions(task, text)].filter(Boolean).join('\n\n');
+        : [handover, update, reminder, pinBlock, ...ran, openNote, await this.expandAgentMentions(task, text)].filter(Boolean).join('\n\n');
       live.slashCommand = controlCommand ? `/${matchedCommand.name}` : undefined;
       live.slashPrevSummary = controlCommand ? task.summary : undefined;
       live.slashTurnSawReply = false;
@@ -4232,6 +4287,12 @@ export class Workspace {
           task.pinsNeedReinject = prevPinsNeedReinject;
         }
         throw err;
+      }
+      if (sections) {
+        task.contextEstimate = contextEstimate(sections, [live.initialContext, reminder].filter(Boolean).join('\n'), this.store.transcript(taskId));
+        live.initialContext = undefined;
+        // A queued steer can be cancelled. Do not base subsequent patches on it.
+        if (live.supplied === baseline && live.lastCompactionAt === compactionAt) live.supplied = delivery === 'steer' && change ? undefined : sections;
       }
       if (!slash) this.shellOutput.delete(taskId);
       if (carried) delete this.store.data.carried![taskId];
@@ -4703,9 +4764,9 @@ export class Workspace {
         // Fallback compaction detector for CLIs without explicit compacted events; ignore drops
         // within 30s of an already-handled compaction so trailing usage ticks never double-inject.
         const recentlyCompacted = Date.now() - (live?.lastCompactionAt ?? 0) < 30_000;
-        if (!recentlyCompacted && task.pins?.length && detectContextDrop(task.usage?.context, event.context)) {
-          if (live) live.lastCompactionAt = Date.now();
-          task.pinsNeedReinject = true;
+        if (!recentlyCompacted && (task.pins?.length || live?.supplied) && detectContextDrop(task.usage?.context, event.context)) {
+          if (live) { live.lastCompactionAt = Date.now(); live.supplied = undefined; }
+          if (task.pins?.length) task.pinsNeedReinject = true;
           if (live?.turnActive && live.session.steer) void this.reanchorPinsMidTurn(taskId, live);
         }
         task.usage = addUsage(task.usage, event);
@@ -4717,7 +4778,7 @@ export class Workspace {
         if (event.postTokens) task.usage = addUsage(task.usage, { type: 'usage', context: event.postTokens });
         // Deduplicate rapid duplicate compaction boundary events for the same compaction.
         if (live && tsNow - (live.lastCompactionAt ?? 0) < 3_000) return this.changedThrottled();
-        if (live) live.lastCompactionAt = tsNow;
+        if (live) { live.lastCompactionAt = tsNow; live.supplied = undefined; }
         if (task.pins?.length) {
           task.pinsNeedReinject = true;
           if (live?.turnActive && live.session.steer) void this.reanchorPinsMidTurn(taskId, live);
@@ -4812,6 +4873,7 @@ export class Workspace {
         break;
       }
       case 'turnCompleted': {
+        if (event.status !== 'completed') live.supplied = undefined;
         live.turnActive = false;
         const slashCmd = live.slashCommand;
         const prevSummary = live.slashPrevSummary;

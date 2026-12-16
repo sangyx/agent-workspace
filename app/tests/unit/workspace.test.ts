@@ -1995,3 +1995,49 @@ describe('active agent messaging', () => {
     }
   });
 });
+
+describe('live workspace context', () => {
+  it('isolates two agents, reads scoped references and refreshes after compaction and failed delivery', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'amw-context-'));
+    const mock = new MockAdapter(join(dataDir, 'mock-sessions'), DELAY);
+    const start = vi.spyOn(mock, 'createSession');
+    let revision = 1;
+    const ws = new Workspace({ dataDir, adapters: { mock }, sessionContext: {
+      replacesSources: ['legacy'],
+      load: async (t) => [{key:'Rules', group:'rules', text:'full rules'}, {key:'Task', group:'task', text:t.name + revision}],
+      read: async (t, p, key) => [t.name, p?.name, key].join('/'),
+    }});
+    opened.push(ws);
+    const project = await ws.addProject(repo(), 'lab');
+    ws.addMemory({scope:'project',scopeId:project.projectId,source:'legacy',body:'obsolete payload',approvedForReuse:true});
+    const create = (name: string) => ws.createTask({projectId:project.projectId,provider:'mock',name,title:name,isolate:false});
+    const a = await create('First');
+    const b = await create('Second');
+    await ws.send(a.taskId, 'Hello', 'text');
+    await ws.send(b.taskId, 'Hello', 'text');
+    await until(() => ws.findAgent(a.alias)?.status === 'done');
+    const i = start.mock.calls.findIndex(([args]) => args.taskId === a.taskId);
+    const [args, emit] = start.mock.calls[i];
+    expect(args.developerInstructions).toContain('First1');
+    expect(args.developerInstructions).not.toContain('obsolete payload');
+    expect(await args.extraTools!.find(t => t.name === 'read_project_context')!.run({key:'files'})).toBe('First/lab/files');
+    const session = start.mock.results[i].value;
+    const send = vi.spyOn(session, 'send').mockResolvedValue('turn');
+    await ws.send(a.taskId, 'Again', 'text');
+    expect(send.mock.calls.at(-1)?.[0]).toBe('Again');
+    expect(ws.findAgent(a.alias)?.contextEstimate?.added).toBe(0);
+    emit({type:'turnCompleted', status:'completed'});
+    revision++;
+    send.mockRejectedValueOnce(new Error('offline'));
+    expect((await ws.send(a.taskId, 'Try', 'text')).ok).toBe(false);
+    expect(send.mock.calls.at(-1)?.[0]).toContain('First2');
+    expect(send.mock.calls.at(-1)?.[0]).not.toContain('full rules');
+    await ws.send(a.taskId, 'Retry', 'text');
+    expect(send.mock.calls.at(-1)?.[0]).toContain('First2');
+    emit({type:'compacted'});
+    emit({type:'turnCompleted',status:'completed'});
+    await ws.send(a.taskId, 'Resume', 'text');
+    expect(send.mock.calls.at(-1)?.[0]).toContain('full rules');
+    expect(send.mock.calls.at(-1)?.[0]).not.toContain('Second');
+  });
+});

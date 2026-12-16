@@ -63,3 +63,21 @@ describe('carriedTool', () => {
     expect(read.length).toBeLessThan(400);
   });
 });
+
+it('keeps the goal, latest exchange and fresh instructions within the escaped history budget', () => {
+  const text = conversationCopy([
+    { role: 'user', text: 'Initial goal' },
+    ...Array.from({ length: 113 }, () => ({ role: 'assistant' as const, text: '<'.repeat(20_000) })),
+    { role: 'user', text: 'New question' },
+    ...Array.from({ length: 12 }, () => ({ role: 'tool' as const, text: '<'.repeat(9000) + 'error' })),
+    { role: 'assistant', text: 'Recent reply' },
+  ], CARRY_NOTE + '\n\nNow check.');
+  expect(text.indexOf('</conversation-copy>')).toBeLessThan(36_000);
+  expect(text).toContain('omitted');
+  const { lines, rest } = parseCopy(text)!;
+  expect(lines[0].text).toBe('Initial goal');
+  expect(lines.some((l) => l.text === 'New question')).toBe(true);
+  expect(lines.at(-1)?.text).toBe('Recent reply');
+  expect(lines.filter((l) => l.role === 'tool').length).toBeLessThan(12);
+  expect(rest).toBe('Now check.');
+});

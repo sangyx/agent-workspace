@@ -149,6 +149,7 @@ export interface Task {
   suggestion?: string;
   /** Tokens this agent has used, summed over its sessions (survives restarts and resumes), and its context now. */
   usage?: TaskUsage;
+  contextEstimate?: { rules: number; project: number; task: number; conversation: number; tools: number; added: number };
   /** Per-task pinned context snippets kept across context compactions (plans, constraints, decisions). */
   pins?: PinnedContext[];
   /** Snapshot of pinned context last synced into the running session (for incremental updates). */
