@@ -1947,6 +1947,7 @@ describe('active agent messaging', () => {
     const ws = new Workspace({ dataDir, adapters: { mock }, activeAgentMessaging: true, beforePeerAction: gate });
     opened.push(ws);
     await ws.send(a.taskId, 'Hello', 'text');
+    expect(start.mock.calls[0][0].messagingOnly).toBe(true);
     const tools = Object.fromEntries(start.mock.calls[0][0].peerTools!.map((tool) => [tool.name, tool]));
     expect(Object.keys(tools).sort()).toEqual(['ask_agent', 'check_agent_connection', 'list_workspace_agents', 'send_to_agent']);
     const target = ws.findAgent(b.alias)!;

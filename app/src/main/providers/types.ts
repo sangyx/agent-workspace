@@ -149,6 +149,8 @@ export interface StartArgs {
   tools?: WorkspaceTool[];
   /** A working agent's tools for calling other agents, added next to its own (Claude Code and Codex). */
   peerTools?: WorkspaceTool[];
+  /** The host opted into the restricted messaging tools, without history or dispatch. */
+  messagingOnly?: boolean;
   /** Any agent: tools added to its own (the research tools of its project), pre-approved; nothing else changes. */
   extraTools?: WorkspaceTool[];
   /**

@@ -186,6 +186,16 @@ async function prompt(s, text) {
   }
   if (/\bfail\b/.test(user)) throw { code: -32603, message: 'Model exploded' };
   if (/\bauth\b/.test(user)) throw { code: -32000, message: 'Authentication required' };
+  const peer = user.match(/peer-probe (\w+) (\w+)/);
+  if (peer) {
+    const toolCallId = 'call_' + n;
+    const title = 'MCP Tool ' + peer[2];
+    update(s, { sessionUpdate: 'tool_call', toolCallId, name: peer[1], title, kind: 'execute', status: 'pending' });
+    const choice = await permission(s, { toolCallId, title, kind: 'execute' }, [OPTIONS[0], OPTIONS[2]]);
+    update(s, { sessionUpdate: 'tool_call_update', toolCallId, status: choice === 'once' ? 'completed' : 'failed' });
+    await stream(s, 'agent_message_chunk', choice);
+    return 'end_turn';
+  }
   if (user.includes('agy-limit')) {
     const warning = '⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
     if (user.includes('rpc')) throw { code: -32603, message: warning };

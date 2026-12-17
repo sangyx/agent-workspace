@@ -3215,6 +3215,7 @@ export class Workspace {
         permissionMode: isMain ? 'ask' : this.permissionModeOf(task),
         tools: isMain ? [...workspaceTools(this), ...coordinatorTools(this), ...monitorTools(this, { kind: 'main', taskId: task.taskId })] : undefined,
         peerTools: peersOn || messaging ? peerTools(this, task, messaging) : undefined,
+        messagingOnly: messaging,
         // In a project with a research, any agent may read the tree; what it may change is decided per call (its place in it).
         // Every agent can keep an eye on a long job it started (monitors), here or on its host (served the same way).
         extraTools: [...this.contextTools(taskId), ...(inResearch ? researchTools(this, { kind: 'agent', taskId: task.taskId }) : []), ...monitorTools(this, { kind: 'agent', taskId: task.taskId })],

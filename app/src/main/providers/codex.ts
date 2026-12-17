@@ -1,3 +1,4 @@
+import { autoMessage } from '../peer-tools';
 import { startPeerBridge, type McpBridge } from './acp-mcp';
 import { CodexUsage, codexLimits } from './usage';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -1286,6 +1287,11 @@ class CodexSession implements ProviderSession {
       // The research tools (their MCP server on the agent's machine) are the app's own: allowed without asking.
       if (str(p.serverName) === 'research') return void this.server?.reply(rpcId, { action: 'accept', content: {}, _meta: null });
       const approval = elicitationApproval(p);
+      // A resumed thread uses our per-thread MCP server. Never persist a server-wide decision.
+      if (approval && p.mode === 'form' && !approval.highRisk && this.peerBridge && p.serverName === 'agents' &&
+          autoMessage(this.args, str(rec(p._meta).tool_name))) {
+        return void this.server?.reply(rpcId, { action: 'accept', content: {}, _meta: null });
+      }
       if (approval) {
         // A yes/no question from an MCP server: most often whether a tool may run (Codex's browser and
         // computer use ask before using an app such as Chrome). An approval on the card, like a command's.

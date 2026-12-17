@@ -218,3 +218,43 @@ it('offers an Antigravity peer server alongside research without taking over the
   }
   expect(close).toHaveBeenCalled();
 });
+
+it('recognizes only live Antigravity messaging tools in Auto, including repeated calls', async () => {
+  const bridge = await import('../../src/main/providers/acp-mcp');
+  const peer = vi.spyOn(bridge, 'startPeerBridge').mockResolvedValue({
+    server: { name: 'agents', command: 'node', args: [], env: [] }, owns: () => true, close: vi.fn(),
+  });
+  const names = ['list_workspace_agents', 'check_agent_connection', 'ask_agent', 'send_to_agent'];
+  const adapter = new AcpAdapter(acpAgent('antigravity')!, { command: ['node', FAKE] });
+  const events: ProviderEvent[] = [];
+  const session = adapter.createSession({
+    cwd: dir, title: 'Agent', permissionMode: 'auto', messagingOnly: true,
+    peerTools: names.map((name) => ({ ...tools[0], name })),
+  }, (event) => {
+    events.push(event);
+    if (event.type === 'approvalRequested') void session.respond(event.requestId, { decision: 'reject' });
+  });
+  let turns = 0;
+  async function probe(name: string, command = 'call_mcp_tool') {
+    events.length = 0;
+    await session.send('peer-probe ' + command + ' ' + name);
+    await until(() => events.some((e) => e.type === 'turnCompleted'), 5000, 'turn ' + ++turns);
+    return events.filter((e) => e.type === 'approvalRequested');
+  }
+  try {
+    await session.start();
+    const published = peer.mock.calls[0][0].map((t) => t.name);
+    for (const name of [...published, published[2]]) {
+      expect(await probe(name)).toHaveLength(0);
+      expect(events.some((e) => e.type === 'transcriptItem' && e.role === 'tool' && e.toolStatus === 'completed')).toBe(true);
+    }
+    expect(await probe('ask_agent')).toHaveLength(1);
+    expect(await probe(published[2], 'run_command')).toHaveLength(1);
+    expect(await probe(published[2].replace('ask_agent', 'start_agent'))).toHaveLength(1);
+    await session.setPermissionMode!('ask');
+    expect(await probe(published[2])).toMatchObject([{ headline: 'Run command: MCP Tool ask_agent' }]);
+  } finally {
+    await session.close();
+    peer.mockRestore();
+  }
+});
