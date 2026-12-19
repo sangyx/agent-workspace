@@ -1,6 +1,10 @@
 // Simplified Chinese UI strings, keyed by the English text used at the call site.
 // Provider names (Claude Code, Codex), agent names and agent output stay as-is.
 export const zh: Record<string, string> = {
+  'Resume canvas': '返回写作画布',
+  'View chat': '查看对话',
+  'Show passage {n}': '定位到第 {n} 段',
+  'Copy failed': '复制失败',
   'Writing canvas': '写作画布',
   'Open writing canvas': '打开写作画布',
   'Select a passage in the reply to comment on it.': '选中回复中的文字即可添加批注。',

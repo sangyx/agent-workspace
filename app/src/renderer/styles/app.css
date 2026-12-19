@@ -12732,7 +12732,18 @@ body.mon-sorting * {
   min-height: 0;
   flex: 1;
 }
+.writing-resume {
+  position: fixed;
+  top: 56px;
+  right: 22px;
+  z-index: 45;
+  background: var(--panel);
+  box-shadow: var(--shadow-2);
+}
+.writing-toolbar .muted { flex: 1; }
+.writing-toolbar .btn { flex: none; }
 .writing-toolbar {
+  flex-wrap: wrap;
   grid-column: 1 / -1;
   display: flex;
   gap: 12px;
@@ -12770,13 +12781,9 @@ body.mon-sorting * {
 .writing-quote {
   flex: 1;
   min-width: 0;
-  background: none;
   color: var(--text-2);
-  border: 0;
-  padding: 0;
-  text-align: left;
-  font: inherit;
-  cursor: pointer;
+  user-select: text;
+  cursor: text;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 7em;
@@ -12797,5 +12804,5 @@ body.mon-sorting * {
 @media (max-width: 700px) {
   .writing-review { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr); }
   .writing-review aside { border-top: 1px solid var(--border); border-left: 0; }
-  .writing-toolbar .btn { flex: none; }
+  .writing-toolbar .muted { display: none; }
 }

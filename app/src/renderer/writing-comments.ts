@@ -1,5 +1,6 @@
 export interface Passage {
   quote: string;
+  hasMath?: boolean;
   start: number;
   end: number;
 }
@@ -8,18 +9,54 @@ export interface WritingComment extends Passage {
   note: string;
 }
 
+// KaTeX renders the same formula as accessible MathML and as positioned glyphs.
+// Keep the original DOM for highlights. Read the TeX annotation once in a copy.
+function formulaAt(node: Node) {
+  const element = node instanceof Element ? node : node.parentElement;
+  return element?.closest('.katex-display') ?? element?.closest('.katex');
+}
+
+export function formulaMarkdown(tex: string, display: boolean): string {
+  const body = tex.trim();
+  if (display) return '\n\n$$\n' + body + '\n$$\n\n';
+  return '\\(' + body.replace(/\s*\n\s*/g, ' ') + '\\)';
+}
+
+export function mathSelection(range: Range): { range: Range; text: string } | undefined {
+  const start = formulaAt(range.startContainer);
+  const end = formulaAt(range.endContainer);
+  if (!start && !end) {
+    const ancestor = range.commonAncestorContainer;
+    if (!(ancestor instanceof Element) || !ancestor.querySelector('.katex')) return;
+  }
+  const expanded = range.cloneRange();
+  if (start) expanded.setStartBefore(start);
+  if (end) expanded.setEndAfter(end);
+  const copy = expanded.cloneContents();
+  const formulas = copy.querySelectorAll('.katex');
+  if (!formulas.length) return;
+  for (const formula of formulas) {
+    const tex = formula.querySelector('annotation[encoding="application/x-tex"]')?.textContent;
+    if (tex) formula.replaceWith(formulaMarkdown(tex, !!formula.closest('.katex-display')));
+  }
+  for (const el of copy.querySelectorAll('br, p, li, tr, h1, h2, h3, h4, h5, h6')) el.after('\n');
+  return { range: expanded, text: (copy.textContent ?? '').replace(/\n{3,}/g, '\n\n') };
+}
+
 // Store offsets in rendered text, so identical phrases in different paragraphs stay distinct.
 export function selectedPassage(root: Element | null, selection: Selection | null): Passage | undefined {
   if (!root || !selection?.rangeCount || selection.isCollapsed) return;
-  const range = selection.getRangeAt(0);
-  if (!root.contains(range.commonAncestorContainer)) return;
-  const quote = selection.toString().trim();
+  const original = selection.getRangeAt(0);
+  if (!root.contains(original.commonAncestorContainer)) return;
+  const math = mathSelection(original);
+  const range = math?.range ?? original;
+  const quote = (math?.text ?? selection.toString()).trim();
   if (!quote) return;
   const prefix = document.createRange();
   prefix.selectNodeContents(root);
   prefix.setEnd(range.startContainer, range.startOffset);
   const start = prefix.toString().length;
-  return { quote, start, end: start + range.toString().length };
+  return { quote, hasMath: !!math, start, end: start + range.toString().length };
 }
 
 export function passageRange(root: Element, passage: Passage): Range | undefined {

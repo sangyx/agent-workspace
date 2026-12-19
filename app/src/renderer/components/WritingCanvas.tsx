@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { draftText, setDraftText, useDraft } from '../drafts';
 import { t } from '../i18n';
-import { passageRange, revisionRequest, selectedPassage, type Passage, type WritingComment } from '../writing-comments';
+import { mathSelection, passageRange, revisionRequest, selectedPassage, type Passage, type WritingComment } from '../writing-comments';
 import { Icon } from './bits';
 import { Modal } from './Dialogs';
 import { Markdown } from './Markdown';
@@ -19,6 +19,9 @@ export function WritingCanvas({ taskId, itemId, text, initial, close }: {
     if (initial && saved.some((c) => c.start === initial.start && c.end === initial.end && !c.note.trim())) return saved;
     return initial ? [...saved, { ...initial, note: '' }] : saved;
   });
+  const [inChat, setInChat] = useState(false);
+  const scroll = useRef({ article: 0, list: 0 });
+  const [copyStatus, setCopyStatus] = useState('');
   const [selected, setSelected] = useState<Passage>();
   const [active, setActive] = useState(() => initial
     ? comments.findIndex((c) => c.start === initial.start && c.end === initial.end && !c.note.trim())
@@ -46,7 +49,7 @@ export function WritingCanvas({ taskId, itemId, text, initial, close }: {
       CSS.highlights?.delete('writing-mark');
       CSS.highlights?.delete('writing-focus');
     };
-  }, [comments, active]);
+  }, [comments, active, inChat]);
 
   function jump(index: number) {
     setActive(index);
@@ -61,8 +64,40 @@ export function WritingCanvas({ taskId, itemId, text, initial, close }: {
     if (comments[active] && !comments[active].note) list.current?.querySelectorAll('textarea')[active]?.focus();
   }, [comments.length]);
 
+  function viewChat() {
+    scroll.current = { article: article.current!.scrollTop, list: list.current!.scrollTop };
+    setSelected(undefined);
+    setCopyStatus('');
+    setInChat(true);
+  }
+
+  useLayoutEffect(() => {
+    if (inChat || !article.current || !list.current) return;
+    const saved = scroll.current;
+    if (saved.article || saved.list) {
+      article.current.scrollTop = saved.article;
+      list.current.scrollTop = saved.list;
+    }
+  }, [inChat]);
+
+  function readSelection() {
+    setCopyStatus('');
+    setSelected(selectedPassage(article.current, window.getSelection()));
+  }
+
+  async function copy() {
+    if (!selected) return;
+    try {
+      await navigator.clipboard.writeText(selected.quote);
+      setCopyStatus(t('Copied'));
+    } catch {
+      setCopyStatus(t('Copy failed'));
+    }
+  }
+
   function add() {
     if (!selected) return;
+    setCopyStatus('');
     setActive(comments.length);
     setComments([...comments, { ...selected, note: '' }]);
     window.getSelection()?.removeAllRanges();
@@ -77,17 +112,35 @@ export function WritingCanvas({ taskId, itemId, text, initial, close }: {
     close();
   }
 
+  if (inChat) return createPortal(
+    <button type="button" className="btn writing-resume" onClick={() => setInChat(false)} data-testid="canvas-resume">
+      <Icon name="pencil" size={13} /> {t('Resume canvas')} · {comments.length}
+    </button>, document.body,
+  );
+
   return createPortal(
     <Modal title={t('Writing canvas')} onClose={close}>
       <div className="writing-review" data-testid="writing-canvas">
         <div className="writing-toolbar">
+          <button type="button" className="btn btn-sm" data-testid="canvas-chat" onClick={viewChat}>{t('View chat')}</button>
           <span className="muted">{t('Select a passage in the reply to comment on it.')}</span>
+          <button type="button" className="btn btn-sm" disabled={!selected} onMouseDown={(e) => e.preventDefault()} onClick={copy} data-testid="canvas-copy">
+            <Icon name="copy" size={13} /> <span aria-live="polite">{copyStatus || t('Copy selection')}</span>
+          </button>
           <button type="button" className="btn btn-sm" disabled={!selected} onMouseDown={(e) => e.preventDefault()} onClick={add} data-testid="canvas-add">
             <Icon name="plus" size={13} /> {t('Add comment')}
           </button>
         </div>
-        <article ref={article} tabIndex={0} data-skin="chat" onMouseUp={() => setSelected(selectedPassage(article.current, window.getSelection()))}
-          onKeyUp={() => setSelected(selectedPassage(article.current, window.getSelection()))}>
+        <article ref={article} tabIndex={0} data-skin="chat" onMouseUp={readSelection} onKeyUp={readSelection}
+          onCopy={(event) => {
+            const selection = window.getSelection();
+            if (!selection?.rangeCount || selection.isCollapsed) return;
+            const math = mathSelection(selection.getRangeAt(0));
+            if (!math) return;
+            event.clipboardData.setData('text/plain', math.text);
+            event.preventDefault();
+            event.stopPropagation();
+          }}>
           <Markdown text={text} />
         </article>
         <aside>
@@ -97,7 +150,8 @@ export function WritingCanvas({ taskId, itemId, text, initial, close }: {
             {comments.map((c, i) => (
               <section key={i} className={i === active ? 'current' : ''}>
                 <div className="row">
-                  <button type="button" className="writing-quote" onClick={() => jump(i)} title={c.quote}>{i + 1}. {c.quote}</button>
+                  <button type="button" className="btn btn-sm" aria-label={t('Show passage {n}', { n: i + 1 })} onClick={() => jump(i)}>{i + 1}</button>
+                  <div className="writing-quote" title={c.quote}>{c.hasMath ? <Markdown text={c.quote} /> : c.quote}</div>
                   <button type="button" className="icon-btn" aria-label={t('Remove comment {n}', { n: i + 1 })} onClick={() => {
                     setComments(comments.filter((_, j) => i !== j));
                     setActive(Math.max(0, i - 1));

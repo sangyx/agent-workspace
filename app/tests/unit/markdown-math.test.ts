@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { Markdown } from '../../src/renderer/components/Markdown';
+import { formulaMarkdown, revisionRequest } from '../../src/renderer/writing-comments';
 import { normalizeMathMarkdown } from '../../src/renderer/math';
 
 const render = (text: string, streaming = false) => renderToStaticMarkup(createElement(Markdown, { text, streaming }));
@@ -67,4 +68,17 @@ it('normalizes only prose while retaining quote/list indentation and dollar math
   const code = '`\\(literal\\)`\n\n    \\[literal\\]\n\n$\\text{\\(literal\\)}$';
   expect(normalizeMathMarkdown(code)).toBe(code);
   expect(normalizeMathMarkdown(String.raw`\\(literal\\)`)).toBe(String.raw`\\(literal\\)`);
+});
+
+it('renders quoted canvas formulas once, with subscripts inline and display equations on their own lines', () => {
+  const quote = 'For ' + formulaMarkdown('c', false) + ', use ' + formulaMarkdown('G_c', false) + '.' +
+    formulaMarkdown(String.raw`y = \frac{a}{b}`, true);
+  const message = revisionRequest([{ quote, start: 0, end: 20, note: 'Define each term.' }]);
+  expect(message).toContain(String.raw`> For \(c\), use \(G_c\).`);
+  const html = render(message);
+  expect(html.match(/class="katex"/g)).toHaveLength(3);
+  expect(html.match(/class="katex-display"/g)).toHaveLength(1);
+  expect(html).toContain('<msub>');
+  expect(html).toContain('<mfrac>');
+  expect(html).not.toContain('katex-error');
 });
