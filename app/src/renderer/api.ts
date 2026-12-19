@@ -153,6 +153,7 @@ export interface Outputs {
   'sessions:discoverHost': NativeSessionInfo[];
   'task:importSession': Task;
   'attention:respond': void;
+  'attention:geminiWeb': void;
   'attention:dismiss': void;
   'voice:liveStart': { sessionId: string; sdp: string };
   'voice:liveEnd': void;

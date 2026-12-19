@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { chatAppearanceSchema } from './chat-appearance';
 import { NATIVE_PROVIDERS } from './types';
 import { maxChatUploadBytes, maxChatUploadCount } from './chat-uploads';
-import { CODING_PROVIDERS, type AgentProvider, type CodingProvider } from './types';
+import { GEMINI_WEB_MODELS, CODING_PROVIDERS, type AgentProvider, type CodingProvider } from './types';
 import { ACP_IDS, type AcpProvider } from './acp-agents';
 import { BUILTIN_THEMES, MAX_THEME_BYTES, THEME_SHELLS } from './themes';
 
@@ -251,6 +251,11 @@ export const ipcSchemas = {
     decision: z.string().max(100).optional(),
     answers: z.record(z.string(), z.string().max(10_000)).optional(),
   }),
+  'attention:geminiWeb': z.discriminatedUnion('action', [
+    z.object({ attentionId: id, action: z.literal('ask'), model: z.enum(GEMINI_WEB_MODELS) }),
+    z.object({ attentionId: id, action: z.literal('paste'), answer: z.string().trim().min(1).max(100_000) }),
+    z.object({ attentionId: id, action: z.literal('return') }),
+  ]),
   'attention:dismiss': z.object({ attentionId: id }),
   'voice:liveStart': z.object({ id, taskId: id, sdp: z.string().min(1).max(65536) }),
   'voice:liveEnd': z.object({ id }),
