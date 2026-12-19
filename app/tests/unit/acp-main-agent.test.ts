@@ -1,12 +1,12 @@
 // The main agent on a CLI reached through ACP: the workspace tools served as an MCP server (stdio
 // bridge → this process), passed in session/new; its own tool calls allowed, edits and commands
-// refused without asking the user; instructions through Antigravity's system-prompt field.
+// refused without asking the user; instructions delivered once per connection.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { acpAgent } from '../../src/shared/acp-agents';
 import { AcpAdapter } from '../../src/main/providers/acp';
@@ -70,13 +70,13 @@ async function until(pred: () => boolean, ms = 10_000, what = 'condition'): Prom
 const received = (): Array<{ method?: string; params?: Record<string, unknown> }> =>
   existsSync(logFile) ? readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
 
-function open(withTools = true) {
+function open(withTools = true, resumeNativeSessionId?: string) {
   const adapter = new AcpAdapter(acpAgent('antigravity')!, { command: ['node', FAKE] });
   const events: ProviderEvent[] = [];
   const work = mkdtempSync(join(tmpdir(), 'amw-acp-main-work-'));
   tempDirs.push(work);
   const session = adapter.createSession(
-    { cwd: work, title: 'Main agent', permissionMode: 'ask', developerInstructions: 'You are the main agent.', ...(withTools ? { tools } : {}) },
+    { cwd: work, resumeNativeSessionId, title: 'Main agent', permissionMode: 'ask', developerInstructions: 'You are the main agent.', ...(withTools ? { tools } : {}) },
     (e) => events.push(e),
   );
   sessions.push(session);
@@ -156,24 +156,29 @@ describe('main agent on an ACP CLI', () => {
     expect(answers.map((m) => (m as { result: { outcome: { optionId: string } } }).result.outcome.optionId)).toEqual(['once', 'reject']);
   }, 40_000);
 
-  it('delivers the instructions in session/new where the agent takes a system prompt (Antigravity), else with the first prompt', async () => {
+  it('keeps Antigravity instructions out of session metadata on start and resume', async () => {
     process.env.FAKE_ACP_AGY_SYSPROMPT = '1';
     const a = open(false);
     await a.session.start();
-    expect(received().find((m) => m.method === 'session/new')!.params!._meta).toEqual({ antigravity: { systemPrompt: { append: 'You are the main agent.' } } });
+    const id = a.session.nativeSessionId()!;
+    expect(id).toBeTruthy();
+    expect(received().find((m) => m.method === 'session/new')!.params!._meta).toBeUndefined();
     await a.session.send('hello');
-    await until(() => a.of('turnCompleted').length >= 1, 10_000, 'turn');
-    const prompt = received().filter((m) => m.method === 'session/prompt').pop()!.params!.prompt as Array<{ text: string }>;
-    expect(prompt.map((b) => b.text).join('')).not.toContain('system-reminder');
+    await until(() => a.of('turnCompleted').length === 1, 10_000, 'first turn');
+    await a.session.send('next');
+    await until(() => a.of('turnCompleted').length === 2, 10_000, 'second turn');
+    await a.session.close();
+    sessions.splice(sessions.indexOf(a.session), 1);
 
-    delete process.env.FAKE_ACP_AGY_SYSPROMPT;
-    const b = open(false);
+    const b = open(false, id);
     await b.session.start();
-    expect(received().filter((m) => m.method === 'session/new').pop()!.params!._meta).toBeUndefined();
-    await b.session.send('hello');
-    await until(() => b.of('turnCompleted').length >= 1, 10_000, 'turn');
-    const first = received().filter((m) => m.method === 'session/prompt').pop()!.params!.prompt as Array<{ text: string }>;
-    expect(first[0].text).toContain('<system-reminder>\nYou are the main agent.');
+    expect(received().find((m) => m.method === 'session/load')!.params!._meta).toBeUndefined();
+    await b.session.send('continue');
+    await until(() => b.of('turnCompleted').length === 1, 10_000, 'resumed turn');
+    const prompts = received().filter((m) => m.method === 'session/prompt').map((m) =>
+      (m.params!.prompt as Array<{ text: string }>).map((block) => block.text));
+    const reminder = '<system-reminder>\nYou are the main agent.\n</system-reminder>';
+    expect(prompts).toEqual([[reminder, 'hello'], ['next'], [reminder, 'continue']]);
   }, 30_000);
 
   it("sets an agent with its own permission modes to asking (what it asks is decided here)", async () => {
@@ -191,4 +196,72 @@ describe('main agent on an ACP CLI', () => {
     expect(pickMainProvider('antigravity', (p) => p !== 'antigravity')).toBeUndefined();
     expect(pickMainProvider('off', ready)).toBeUndefined();
   });
+});
+
+it('offers an Antigravity peer server alongside research without taking over the session', async () => {
+  const bridge = await import('../../src/main/providers/acp-mcp');
+  const close = vi.fn();
+  const peer = vi.spyOn(bridge, 'startPeerBridge').mockResolvedValue({
+    server: { name: 'agents', command: 'node', args: [], env: [] }, owns: () => true, close,
+  });
+  const adapter = new AcpAdapter(acpAgent('antigravity')!, { command: ['node', FAKE] });
+  const session = adapter.createSession({
+    cwd: dir, title: 'Worker', permissionMode: 'ask', peerTools: [tools[0]], extraTools: [tools[1]],
+    researchMcp: { command: 'python3', args: [], env: {} },
+  }, () => {});
+  try {
+    await session.start();
+    expect(received().find((m) => m.method === 'session/new')?.params?.mcpServers).toMatchObject([{ name: 'research' }, { name: 'agents' }]);
+  } finally {
+    await session.close();
+    peer.mockRestore();
+  }
+  expect(close).toHaveBeenCalled();
+});
+
+it('recognizes only live Antigravity messaging and project reads in Auto, including repeated calls', async () => {
+  const bridge = await import('../../src/main/providers/acp-mcp');
+  const peer = vi.spyOn(bridge, 'startPeerBridge').mockResolvedValue({
+    server: { name: 'agents', command: 'node', args: [], env: [] }, owns: () => true, close: vi.fn(),
+  });
+  const names = ['list_workspace_agents', 'check_agent_connection', 'ask_agent', 'send_to_agent'];
+  const adapter = new AcpAdapter(acpAgent('antigravity')!, { command: ['node', FAKE] });
+  const events: ProviderEvent[] = [];
+  const session = adapter.createSession({
+    cwd: dir, title: 'Agent', permissionMode: 'auto', messagingOnly: true,
+    peerTools: names.map((name) => ({ ...tools[0], name })),
+    extraTools: [{ ...tools[0], name: 'read_project_context' }],
+  }, (event) => {
+    events.push(event);
+    if (event.type === 'approvalRequested') void session.respond(event.requestId, { decision: 'reject' });
+  });
+  let turns = 0;
+  async function probe(name: string, command = 'call_mcp_tool') {
+    events.length = 0;
+    await session.send('peer-probe ' + command + ' ' + name);
+    await until(() => events.some((e) => e.type === 'turnCompleted'), 5000, 'turn ' + ++turns);
+    return events.filter((e) => e.type === 'approvalRequested');
+  }
+  try {
+    await session.start();
+    const published = peer.mock.calls[0][0].map((t) => t.name);
+    const reader = published[4];
+    expect(reader).toMatch(/^read_project_context_[0-9a-f]{16}$/);
+    for (const name of [...published, published[2], reader]) {
+      expect(await probe(name)).toHaveLength(0);
+      expect(events.some((e) => e.type === 'transcriptItem' && e.role === 'tool' && e.toolStatus === 'completed')).toBe(true);
+    }
+    expect(await probe('read_project_context')).toHaveLength(1);
+    expect(await probe(reader + '0')).toHaveLength(1);
+    expect(await probe(reader, 'run_command')).toHaveLength(1);
+    expect(await probe('ask_agent')).toHaveLength(1);
+    expect(await probe(published[2], 'run_command')).toHaveLength(1);
+    expect(await probe(published[2].replace('ask_agent', 'start_agent'))).toHaveLength(1);
+    await session.setPermissionMode!('ask');
+    expect(await probe(reader)).toMatchObject([{ headline: 'Run command: MCP Tool read_project_context' }]);
+    expect(await probe(published[2])).toMatchObject([{ headline: 'Run command: MCP Tool ask_agent' }]);
+  } finally {
+    await session.close();
+    peer.mockRestore();
+  }
 });

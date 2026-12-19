@@ -1,3 +1,4 @@
+import { autoMessage } from '../peer-tools';
 import { claudeContext, claudeLimits, claudeResultUsage } from './usage';
 import { randomUUID } from 'node:crypto';
 import { open, readFile, readdir } from 'node:fs/promises';
@@ -92,7 +93,7 @@ function mainAgentOptions(sdk: Awaited<ReturnType<typeof loadSdk>>, tools: Works
 
 /**
  * A working agent's peer tools (peer-tools.ts): an extra in-process MCP server next to the CLI's own
- * tools. Not pre-approved: each call goes through the session's permission mode like any other tool.
+ * tools. The permission callback checks the SDK origin and current mode for messaging.
  */
 function peerToolOptions(sdk: Awaited<ReturnType<typeof loadSdk>>, tools: WorkspaceTool[]) {
   const server = sdk.createSdkMcpServer({
@@ -804,6 +805,12 @@ class ClaudeSession implements ProviderSession {
 
   private canUseTool: CanUseTool = async (tool, input, options) => {
     if (options.signal.aborted) return { behavior: 'deny', message: 'Request cancelled.' };
+    if (options.mcpServer?.source === 'sdk' && options.mcpServer.name === 'agents' &&
+        !options.matchedAskRule && !options.agentID && !options.defaultToNo && !options.blockedPath &&
+        tool.startsWith('mcp__agents__') &&
+        autoMessage(this.args, tool.slice('mcp__agents__'.length))) {
+      return { behavior: 'allow', updatedInput: input };
+    }
     const requestId = options.requestId || randomUUID();
     const isQuestion = tool === 'AskUserQuestion' && Array.isArray(input.questions);
     return new Promise<PermissionResult>((resolve) => {

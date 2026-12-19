@@ -149,6 +149,7 @@ export interface Task {
   suggestion?: string;
   /** Tokens this agent has used, summed over its sessions (survives restarts and resumes), and its context now. */
   usage?: TaskUsage;
+  contextEstimate?: { rules: number; project: number; task: number; conversation: number; tools: number; added: number };
   /** Per-task pinned context snippets kept across context compactions (plans, constraints, decisions). */
   pins?: PinnedContext[];
   /** Snapshot of pinned context last synced into the running session (for incremental updates). */
@@ -311,7 +312,12 @@ export interface AttentionQuestion {
   allowOther?: boolean;
 }
 
+export const GEMINI_WEB_MODELS = ['Carbon', 'Neon', 'Helium', 'Hydrogen', 'auto'] as const;
+export type GeminiWebModel = typeof GEMINI_WEB_MODELS[number];
+
 export interface AttentionItem {
+  /** A desktop-only review. A tool may prepare one but cannot send or answer it. */
+  geminiWeb?: { manual?: boolean; model?: GeminiWebModel; state: 'draft' | 'asking' | 'ready' | 'returning'; answer?: string; labels?: string; error?: string };
   id: string;
   taskId: string;
   /** Native request id. If set, only a provider-specific response resolves this item. */
@@ -865,6 +871,7 @@ export interface WorkspaceSnapshot {
 }
 
 export interface DispatchResult {
+  messageId?: string;
   ok: boolean;
   /** Stopped during connection: preserve the composer's unsent draft without an error. */
   cancelled?: boolean;

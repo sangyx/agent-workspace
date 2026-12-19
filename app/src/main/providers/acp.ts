@@ -1,3 +1,4 @@
+import { autoAgentTool, contextReader } from '../peer-tools';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
@@ -15,7 +16,7 @@ import { childEnv, findExecutable, needsShell, run } from '../util/exec';
 import { realpathFrom, shq, sshError, sshRun, sshRunner } from '../util/ssh';
 import { SAFE_ID } from './session-file';
 import type { WorkspaceTool } from '../main-agent';
-import { hostToolServer, MCP_TOOLS_NOTE, startMcpBridge, toolsNote, startRemoteBridge, type McpBridge } from './acp-mcp';
+import { startPeerBridge, hostToolServer, MCP_TOOLS_NOTE, startMcpBridge, toolsNote, startRemoteBridge, type McpBridge } from './acp-mcp';
 import { AcpLimitsReader, planOf } from './acp-limits';
 import { authScript, parseAuth, readAuth, splitAuthScript } from './acp-auth';
 import { acpNative, mergeEnv } from './acp-native';
@@ -50,8 +51,10 @@ const RETRY_META = 'opencode/retry';
 const GONE = /not found/i;
 /** Updates by which the agent speaks or acts (a round of its own when no prompt is under way). */
 const ACTIVE = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
-/** An account limit rather than a passing failure (Antigravity: RESOURCE_EXHAUSTED). */
-const QUOTA = /resource[_ ]exhausted|quota|usage limit|exhausted your/i;
+// agy can stream these exact diagnostics as a successful end_turn. Ignore quoted errors in real answers.
+const AGY_LIMIT = /^(?:⚠️?\s*)?RESOURCE_EXHAUSTED \(code 429\):\s*Resource has been exhausted(?: \(e\.g\. check quota\))?\.?$/i;
+const AGY_NOT_FOUND = /^(?:⚠️?\s*)?NOT_FOUND \(code 404\):\s*Requested entity was not found\.?$/i;
+const QUOTA = /quota|usage limit|exhausted your/i;
 
 class RpcError extends Error {
   constructor(
@@ -844,6 +847,10 @@ class AcpSession implements ProviderSession {
   private bridge?: McpBridge;
   /** A research's agent: its research tools (served here, on its host through a tunnel). */
   private toolBridge?: McpBridge;
+  private peerBridge?: McpBridge;
+  // Antigravity reports "MCP Tool <name>" with no server identity. Only recognize names
+  // this session actually published, even if a different MCP server offers the same tools.
+  private peerSuffix = '';
   private lastCost?: number;
   /** The account's plan, as the CLI named it at the start (Antigravity's tier). */
   private plan?: string;
@@ -893,6 +900,10 @@ class AcpSession implements ProviderSession {
       return this.args.host
         ? `${this.label} on ${this.args.host} is not signed in. Sign in from Settings › Remote machines (or run ${this.adapter.spec.login} there), then try again.`
         : `${this.label} is not signed in. Sign in from Settings › Coding agents (or run ${this.adapter.spec.login} in a terminal), then try again.`;
+    if (this.provider === 'antigravity' && AGY_LIMIT.test((e.message ?? '').trim()))
+      return 'Antigravity returned HTTP 429 (RESOURCE_EXHAUSTED). Check /usage. Retry later or choose another model.';
+    if (this.provider === 'antigravity' && AGY_NOT_FOUND.test((e.message ?? '').trim()))
+      return 'Antigravity returned HTTP 404 (NOT_FOUND). The service did not say which resource was missing. Check any partial work before retrying.';
     if (QUOTA.test(e.message ?? '')) return `${this.label} is out of quota for this model (${(e.message ?? '').slice(0, 300)}). Switch to another model, or wait until the limit resets.`;
     return e.message || String(error);
   }
@@ -922,9 +933,22 @@ class AcpSession implements ProviderSession {
       const sessionCaps = rec(this.agentCaps.sessionCapabilities);
       // Main agent: the workspace tools, as an MCP server this app serves (acp-mcp.ts), and where to find them.
       if (this.args.tools?.length && !this.args.host) this.bridge = await startMcpBridge(this.args.tools);
+      // The app owns peer messaging even when a host's research runtime serves its other tools.
+      // Antigravity supplies only a title. Publish the scoped reader on the same
+      // session-tagged bridge, so a plain name on another server cannot earn approval.
+      const reader = this.provider === 'antigravity' ? contextReader(this.args) : undefined;
+      const peers = [...(this.args.peerTools ?? []), ...(reader ? [reader] : [])];
+      if (peers.length && !this.bridge) {
+        this.peerSuffix = this.provider === 'antigravity' && (this.args.messagingOnly || reader) ? '_' + randomUUID().replaceAll('-', '').slice(0, 16) : '';
+        const registered = this.peerSuffix ? peers.map((t) => ({ ...t, name: t.name + this.peerSuffix })) : peers;
+        this.peerBridge = await startPeerBridge(registered, this.args.host).catch((error) => {
+          this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
+          return undefined;
+        });
+      }
       // A research's agent: its research tools, the same way (on its host, through a tunnel back here).
       // Any agent: its monitor tools too. Those alone are not worth failing to start over: without the bridge it goes on.
-      const own = this.args.extraTools ?? [];
+      const own = (this.args.extraTools ?? []).filter((t) => !this.peerBridge || t !== reader);
       if (own.length && !this.bridge) {
         const essential = own.some((t) => t.name.startsWith('research_'));
         try {
@@ -933,22 +957,21 @@ class AcpSession implements ProviderSession {
           if (essential) throw error;
         }
       }
-      const instructions = [this.args.developerInstructions?.trim(), this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? toolsNote(own.map((t) => t.name)) : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
-      // System prompts: ACP's own field, or Antigravity's `_meta.antigravity.systemPrompt.append`; else with the first prompt.
-      const agyAppend = rec(rec(rec(this.agentCaps._meta).antigravity).systemPrompt).append === true;
-      const systemPrompt = !instructions
-        ? {}
-        : sessionCaps.systemPrompt
-          ? { systemPrompt: { mode: 'append', content: [{ type: 'text', text: instructions }] } }
-          : agyAppend
-            ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } }
-            : {};
+      const peerNote = this.peerBridge ? 'Peer tools are on the agents MCP server.' +
+        (reader ? ' Use ' + reader.name + this.peerSuffix + ' for read_project_context.' : '') +
+        (this.peerSuffix ? ' Use the registered names ending in ' + this.peerSuffix + ' for this session.' : '') : '';
+      const instructions = [this.args.developerInstructions?.trim(), peerNote, this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? toolsNote(own.map((t) => t.name)) : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
+      // A nonempty Antigravity systemPrompt.append can trigger HTTP 429 even for a tiny prompt.
+      // Use standard ACP instructions when supported, otherwise the existing first-turn reminder.
+      const systemPrompt = instructions && sessionCaps.systemPrompt
+        ? { systemPrompt: { mode: 'append', content: [{ type: 'text', text: instructions }] } }
+        : {};
       // Symlinks resolved here too, as the agent sees its folder.
       const extra = await Promise.all([...native.additionalDirectories, ...(this.args.additionalDirectories ?? [])].map((d) => this.adapter.physicalCwd(d, this.args.host)));
       const dirs = sessionCaps.additionalDirectories && extra.length ? { additionalDirectories: [...new Set(extra)] } : {};
       const cwd = await this.adapter.physicalCwd(this.args.cwd, this.args.host);
       this.realCwd = cwd;
-      const base = { cwd, mcpServers: [this.bridge?.server, this.toolBridge?.server].filter((x): x is NonNullable<typeof x> => !!x), ...systemPrompt, ...dirs };
+      const base = { cwd, mcpServers: [this.bridge?.server, this.toolBridge?.server, this.peerBridge?.server].filter((x): x is NonNullable<typeof x> => !!x), ...systemPrompt, ...dirs };
       const resumeId = this.args.resumeNativeSessionId;
       let result: Rec | undefined;
       let resumed = false;
@@ -992,7 +1015,7 @@ class AcpSession implements ProviderSession {
         if (!this.sessionId) throw new Error(`${this.label} did not return a session id.`);
       }
       // Without ACP system prompts: with the first prompt (again after a resume, as they may have changed).
-      if (instructions && !sessionCaps.systemPrompt && !agyAppend) this.instructionsDue = instructions;
+      if (instructions && !sessionCaps.systemPrompt) this.instructionsDue = instructions;
       this.readModes(result ?? {});
       this.readModels(result ?? {}, true);
       // A mode the agent refused must show: otherwise Auto silently behaves like Ask.
@@ -1006,6 +1029,7 @@ class AcpSession implements ProviderSession {
     } catch (error) {
       conn.kill();
       this.bridge?.close();
+      this.peerBridge?.close();
       this.toolBridge?.close();
       throw new Error(this.errorText(error));
     }
@@ -1019,8 +1043,10 @@ class AcpSession implements ProviderSession {
     this.stopTimers();
     this.bridge?.close();
     this.bridge = undefined;
+    this.peerBridge?.close();
     this.toolBridge?.close();
     this.toolBridge = undefined;
+    this.peerBridge = undefined;
     for (const resolve of this.idleWaiters.splice(0)) resolve();
     if (this.closed || reason === 'stopped') return;
     // The connection to its host (not the agent) went: the workspace reconnects by itself.
@@ -1269,6 +1295,13 @@ class AcpSession implements ProviderSession {
     const retried = this.retried || !!rec(rec(result?._meta)[RETRY_META]).attempt;
     const stopped = str(result?.stopReason) === 'cancelled' || this.interruptRequested;
     if (stopped) this.stoppedAt = Date.now();
+    // A standalone Antigravity warning is a failed turn. The CLI already retried rate limits.
+    const diagnostic = !stopped && this.provider === 'antigravity'
+      ? (error instanceof Error ? error.message : this.lastAgentText).trim()
+      : '';
+    const limited = AGY_LIMIT.test(diagnostic);
+    const agyFailure = limited || AGY_NOT_FOUND.test(diagnostic);
+    if (agyFailure && !error) error = new Error(diagnostic);
     for (const e of this.subtasks.turnEnded(error ? 'failed' : stopped ? 'interrupted' : 'completed')) this.emit(e);
     if (error && this.conn?.closed) {
       // The process went: reported once, by exited().
@@ -1282,7 +1315,10 @@ class AcpSession implements ProviderSession {
       this.emit({ type: 'usage', add: { input: n('inputTokens'), output: n('outputTokens'), cacheRead: n('cachedReadTokens'), cacheWrite: n('cachedWriteTokens'), reasoning: n('thoughtTokens') } });
     if (error) {
       const message = this.errorText(error);
-      this.emit({ type: 'turnCompleted', status: 'failed', finalText: this.lastAgentText, error: message, transient: transientKind(message), ...(retried ? { retried } : {}) });
+      this.emit({
+        type: 'turnCompleted', status: 'failed', finalText: agyFailure ? '' : this.lastAgentText,
+        error: message, transient: transientKind(message), ...(retried || limited ? { retried: true } : {}),
+      });
     } else if (stop === 'cancelled' || this.interruptRequested) this.emit({ type: 'turnCompleted', status: 'interrupted', finalText: this.lastAgentText });
     else if (stop === 'refusal') this.emit({ type: 'turnCompleted', status: 'failed', finalText: this.lastAgentText, error: `${this.label} refused to continue.` });
     else {
@@ -1436,6 +1472,7 @@ class AcpSession implements ProviderSession {
     this.stopTimers();
     // The research / workspace tools it was given were served from here: gone with the app.
     this.bridge?.close();
+    this.peerBridge?.close();
     this.toolBridge?.close();
     return run;
   }
@@ -1445,6 +1482,7 @@ class AcpSession implements ProviderSession {
     this.stopTimers();
     this.conn?.kill();
     this.bridge?.close();
+    this.peerBridge?.close();
     this.toolBridge?.close();
   }
 
@@ -1492,6 +1530,11 @@ class AcpSession implements ProviderSession {
         return void this.conn?.reply(rpcId, { outcome: reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' } });
       }
     }
+    // Only answer a single, identified MCP call. No shell commands, child sessions or persistent grants.
+    const peer = this.registeredPeer(tool);
+    if (peer && !ofChild && toolCallId && allow?.kind === 'allow_once' && autoAgentTool(this.args, peer)) {
+      return void this.conn?.reply(rpcId, { outcome: { outcome: 'selected', optionId: allow.optionId } });
+    }
     // Its research tools are the app's own: never put to the user.
     const ours = !!this.toolBridge && [tool.name, tool.title].some((n) => !!n && this.toolBridge!.owns(n));
     // An agent that edits nothing (a research's lead): its edits refused, anything else allowed (as Claude Code without its editing tools).
@@ -1511,11 +1554,12 @@ class AcpSession implements ProviderSession {
     const folder = near && near !== '/' && near !== homedir() && !(this.args.host && /^\/(home|Users)\/[^/]+\/?$/.test(near)) ? near : undefined;
     const requestId = `acp-${String(rpcId)}-${toolCallId ?? randomUUID().slice(0, 6)}`;
     this.requests.set(requestId, { rpcId, options, toolCallId, ...(folder ? { folder } : {}) });
-    const info = acpToolInfo(tool, this.workdir);
+    const display = this.displayPeerCall(tool);
+    const info = acpToolInfo(display, this.workdir);
     this.emit({
       type: 'approvalRequested',
       requestId,
-      headline: acpApprovalHeadline(tool, this.workdir),
+      headline: acpApprovalHeadline(display, this.workdir),
       details: folder ?? '',
       options: [
         ...options.map((o) => ({ id: o.optionId, label: o.name || o.optionId, kind: PERMISSION_KINDS.find((k) => k === o.kind) })),
@@ -1535,6 +1579,17 @@ class AcpSession implements ProviderSession {
     const requestId = `acp-form-${String(rpcId)}`;
     this.requests.set(requestId, { rpcId, options: [], form: fields });
     this.emit({ type: 'userInputRequested', requestId, headline: str(p.message) || `${this.label} has a question`, questions, toolCallId: str(p.toolCallId) || undefined });
+  }
+
+  private registeredPeer(tool: AcpTool): string | undefined {
+    if (!this.peerBridge || !this.peerSuffix || tool.name !== 'call_mcp_tool' || tool.kind !== 'execute' ||
+        !tool.title.startsWith('MCP Tool ') || !tool.title.endsWith(this.peerSuffix) || commandOf(tool) !== tool.title) return;
+    return tool.title.slice('MCP Tool '.length, -this.peerSuffix.length);
+  }
+
+  private displayPeerCall(tool: AcpTool): AcpTool {
+    const name = this.registeredPeer(tool);
+    return name ? { ...tool, title: 'MCP Tool ' + name, rawInput: undefined } : tool;
   }
 
   /** The main agent's own tools (by name, as the CLI prefixes them) and read-only kinds. */
@@ -1696,7 +1751,7 @@ class AcpSession implements ProviderSession {
     const id = str(u.toolCallId);
     const known = this.tools.get(id);
     const tool = mergeAcpTool(known, u);
-    if (!known && tool.title) this.said.push({ role: 'tool', text: tool.title });
+    if (!known && tool.title) this.said.push({ role: 'tool', text: this.displayPeerCall(tool).title });
     this.tools.set(id, tool);
     this.emitTool(tool);
     if (!this.replaying && !this.historyOnly && AcpSubtasks.isAgentTool(tool.name)) {
@@ -1724,7 +1779,7 @@ class AcpSession implements ProviderSession {
 
   private emitTool(tool: AcpTool, status = acpToolStatus(tool.status)): void {
     const toolStatus = this.declined.has(tool.id) && status === 'failed' ? 'declined' : status;
-    this.emit({ type: 'transcriptItem', itemId: tool.id, role: 'tool', text: '', toolStatus, tool: acpToolInfo(tool, this.workdir), history: this.replaying || undefined });
+    this.emit({ type: 'transcriptItem', itemId: tool.id, role: 'tool', text: '', toolStatus, tool: acpToolInfo(this.displayPeerCall(tool), this.workdir), history: this.replaying || undefined });
   }
 
   /** The replay is over: tool calls it left open were cut short back then. */

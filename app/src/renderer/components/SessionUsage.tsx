@@ -151,6 +151,7 @@ function Ring({ share }: { share: number }) {
 /** The agent's tokens so far (header), its context now and its provider account's limits (under the reply box). */
 export function UsageChips({ task, limits, now, only = ['tokens', 'context', 'limits'] }: { task: Task; limits?: ProviderLimits; now: number; only?: Array<'tokens' | 'context' | 'limits' | 'limits-if-hot'> }) {
   const u = task.usage;
+  const estimate = task.contextEstimate;
   const { total, cacheHit } = u ? usageTotals(u) : { total: 0, cacheHit: undefined };
   const share = u?.context && u.contextWindow ? (u.context / u.contextWindow) * 100 : undefined;
   const hot = !!limits && mainWindows(limits.windows).some((w) => w.usedPercent >= HOT);
@@ -182,29 +183,41 @@ export function UsageChips({ task, limits, now, only = ['tokens', 'context', 'li
           <div className="usage-note">{t('Summed over all of this agent’s sessions.')}</div>
         </UsageChip>
       ) : null}
-      {only.includes('context') && u?.context ? (
+      {only.includes('context') && (u?.context || estimate) ? (
         <UsageChip
           testId="usage-context"
-          popClass="narrow"
+          popClass={estimate ? undefined : "narrow"}
           title={t('Context window used')}
           label={
             <>
               {share !== undefined ? <Ring share={share} /> : null}
-              <span>{share !== undefined ? pct(share) : `~${formatTokens(u.context)}`}</span>
+              <span>{share !== undefined ? pct(share) : u?.context ? `~${formatTokens(u.context)}` : t('Context')}</span>
             </>
           }
         >
-          <div className="usage-pop-head">{t('Context window used')}</div>
-          <div className="usage-big mono">
-            ~{formatTokens(u.context)}
-            {u.contextWindow ? ` / ${formatTokens(u.contextWindow)}` : ''}
-          </div>
-          {share !== undefined ? (
-            <div className="usage-bar">
-              <span style={{ width: `${Math.min(100, share)}%` }} />
+          {u?.context ? <>
+            <div className="usage-pop-head">{t('Context window used')}</div>
+            <div className="usage-big mono">
+              ~{formatTokens(u.context)}
+              {u.contextWindow ? ` / ${formatTokens(u.contextWindow)}` : ''}
             </div>
-          ) : null}
-          <div className="usage-note">{t('As of the latest model request.')}</div>
+            {share !== undefined ? (
+              <div className="usage-bar">
+                <span style={{ width: `${Math.min(100, share)}%` }} />
+              </div>
+            ) : null}
+            <div className="usage-note">{t('As of the latest model request.')}</div>
+          </> : null}
+          {estimate && <>
+            <div className="usage-pop-head">Local estimates · tokens</div>
+            <Row label="Rules" value={formatTokens(estimate.rules)} />
+            <Row label="Project" value={formatTokens(estimate.project)} />
+            <Row label="Active task" value={formatTokens(estimate.task)} />
+            <Row label="Chat history" value={formatTokens(estimate.conversation)} />
+            <Row label="Tool text" value={formatTokens(estimate.tools)} />
+            <Row label="Context added last send" value={formatTokens(estimate.added)} strong />
+            <div className="usage-note">Text at last send. These estimates do not add up to provider usage.</div>
+          </>}
         </UsageChip>
       ) : null}
       {(only.includes('limits') || (only.includes('limits-if-hot') && hot)) && limits && mainWindows(limits.windows).length ? (

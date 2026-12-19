@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type UIEvent, type WheelEvent } from 'react';
+import { useLayoutEffect, useRef, type KeyboardEvent, type UIEvent, type WheelEvent } from 'react';
 import type { TranscriptItem } from '../shared/types';
 
 // scrollTop can be fractional at a non-integer zoom, while the heights are rounded.
@@ -23,7 +23,9 @@ export function useTranscriptScroll(taskId: string, items: TranscriptItem[]) {
       state.current = { taskId, following: true, top: 0, gestureUntil: 0 };
     keep();
   }, [taskId, items]);
-  useEffect(() => {
+  // Attach to the current transcript before its first paint. A passive effect can
+  // leave the old observer active while the new transcript already receives input.
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const observer = new ResizeObserver(keep);

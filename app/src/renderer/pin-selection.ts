@@ -1,3 +1,4 @@
+import { mathSelection } from './writing-comments';
 import type { TranscriptItem } from '../shared/types';
 
 export type PinRole = 'user' | 'assistant' | 'plan';
@@ -95,7 +96,7 @@ export function extractTranscriptSelection(range: Range, host: HTMLElement): Ext
     } catch {
       continue;
     }
-    const text = sub.toString().trim();
+    const text = (mathSelection(sub)?.text ?? sub.toString()).trim();
     if (!text) continue;
     chunks.push({
       id: el.getAttribute('data-item-id') ?? undefined,

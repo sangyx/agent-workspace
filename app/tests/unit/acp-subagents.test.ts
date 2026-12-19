@@ -140,6 +140,32 @@ describe('retries, quota and silence', () => {
     expect(of('turnCompleted')[0]).toMatchObject({ status: 'completed', finalText: 'Done after a retry.' });
   });
 
+  it.each(['agy-missing', 'agy-missing rpc'])('fails %s without treating an explanation as a failure', async (prompt) => {
+    const { session, of } = open('antigravity');
+    await session.start();
+    await session.send(prompt);
+    await until(() => of('turnCompleted').length > 0);
+    const event = of('turnCompleted')[0];
+    expect(event).toMatchObject({ status: 'failed', finalText: '', error: expect.stringContaining('HTTP 404') });
+    expect(event.transient).toBeUndefined();
+    await session.send('explain agy-missing');
+    await until(() => of('turnCompleted').length === 2);
+    expect(of('turnCompleted')[1]).toMatchObject({ status: 'completed', finalText: expect.stringContaining('earlier error') });
+  });
+
+  it.each(['agy-limit', 'agy-limit rpc'])('reports %s as a failed turn without another retry loop', async (prompt) => {
+    const { session, of } = open('antigravity');
+    await session.start();
+    await session.send(prompt);
+    await until(() => of('turnCompleted').length > 0);
+    expect(of('turnCompleted')[0]).toMatchObject({
+      status: 'failed', finalText: '', transient: 'rate_limit', retried: true, error: expect.stringContaining('HTTP 429'),
+    });
+    await session.send('explain agy-limit');
+    await until(() => of('turnCompleted').length === 2);
+    expect(of('turnCompleted')[1]).toMatchObject({ status: 'completed', finalText: expect.stringContaining('earlier error') });
+  });
+
   it("Antigravity's quota error says so, and is not retried as if the model were busy", async () => {
     const { session, of } = open('antigravity');
     await session.start();

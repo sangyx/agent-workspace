@@ -1931,3 +1931,114 @@ describe('syncing an agent from its CLI', () => {
     await expect(ws.sync(t.taskId)).rejects.toThrow(/Busy/);
   });
 });
+
+describe('active agent messaging', () => {
+  it('adds only messaging to existing chats, keeps replies private and respects approvals', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'amw-messaging-'));
+    const old = open(dataDir);
+    const project = await old.addProject(repo(), 'lab');
+    const a = await old.createTask({ projectId: project.projectId, provider: 'mock', name: 'Planner', title: 'Plans', isolate: false });
+    const b = await old.createTask({ projectId: project.projectId, provider: 'mock', name: 'Reviewer', title: 'Checks', isolate: false });
+    await old.shutdown();
+    opened.splice(opened.indexOf(old), 1);
+    const mock = new MockAdapter(join(dataDir, 'mock-sessions'), DELAY);
+    const start = vi.spyOn(mock, 'createSession');
+    const gate = vi.fn(async () => {});
+    const ws = new Workspace({ dataDir, adapters: { mock }, activeAgentMessaging: true, beforePeerAction: gate });
+    opened.push(ws);
+    await ws.send(a.taskId, 'Hello', 'text');
+    expect(start.mock.calls[0][0].messagingOnly).toBe(true);
+    const tools = Object.fromEntries(start.mock.calls[0][0].peerTools!.map((tool) => [tool.name, tool]));
+    expect(Object.keys(tools).sort()).toEqual(['ask_agent', 'check_agent_connection', 'list_workspace_agents', 'send_to_agent']);
+    const target = ws.findAgent(b.alias)!;
+    target.summary = 'private work';
+    const listing = await tools.list_workspace_agents.run({});
+    expect(listing).toContain(b.alias);
+    expect(listing).not.toContain('private work');
+    expect(await tools.ask_agent.run({ agent: b.alias, message: 'Check this.' })).toContain('replied:');
+    const request = ws.transcript(b.taskId).find((i) => i.role === 'user' && i.text.includes('Check this.'))!;
+    expect(request).toBeDefined();
+    target.status = 'failed';
+    await expect(ws.waitForTurn(b.taskId, 10_000, request.id)).rejects.toThrow('No reply is available');
+    target.status = 'done';
+    expect(await ws.send(b.taskId, 'A different user question.', 'text')).toMatchObject({ ok: true });
+    expect(await ws.waitForTurn(b.taskId, 10_000, request.id)).toBe('');
+    gate.mockRejectedValueOnce(Error('Needs approval'));
+    await expect(tools.send_to_agent.run({ agent: b.alias, message: 'Blocked' })).rejects.toThrow('Needs approval');
+    expect(ws.transcript(b.taskId).some((i) => i.text.includes('Blocked'))).toBe(false);
+    target.status = 'waiting_for_user';
+    expect(await tools.send_to_agent.run({ agent: b.alias, message: 'Wait' })).toContain('waiting for the user');
+    target.setAside = true;
+    expect(await tools.list_workspace_agents.run({})).not.toContain(b.alias);
+    await expect(tools.ask_agent.run({ agent: b.alias, message: 'Check' })).rejects.toThrow(/no longer active/);
+  });
+
+  it('checks only the configured host of an active agent and keeps SSH errors distinct', async () => {
+    const ws = open();
+    const project = await ws.addProject(repo(), 'test');
+    const t = await ws.createTask({ projectId: project.projectId, provider: 'mock', title: 'Reviewer', isolate: false });
+    const target = ws.findAgent(t.alias)!;
+    target.host = 'example';
+    const ssh = await import('../../src/main/util/ssh');
+    const probe = vi.spyOn(ssh, 'sshProbe').mockResolvedValue({ state: 'ok' });
+    try {
+      await expect(ws.checkAgentConnection(target)).rejects.toThrow(/not enabled/);
+      expect(probe).not.toHaveBeenCalled();
+      const check = vi.spyOn(ws, 'requireHost').mockImplementation(() => {});
+      expect(await ws.checkAgentConnection(target)).toContain('connected');
+      expect(check).toHaveBeenCalledWith('example');
+      expect(probe).toHaveBeenCalledWith('example');
+      probe.mockResolvedValue({ state: 'unreachable', error: 'Could not resolve hostname' });
+      expect(await ws.checkAgentConnection(target)).toBe('Could not resolve hostname');
+    } finally {
+      target.host = undefined;
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe('live workspace context', () => {
+  it('isolates two agents, reads scoped references and refreshes after compaction and failed delivery', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'amw-context-'));
+    const mock = new MockAdapter(join(dataDir, 'mock-sessions'), DELAY);
+    const start = vi.spyOn(mock, 'createSession');
+    let revision = 1;
+    const ws = new Workspace({ dataDir, adapters: { mock }, sessionContext: {
+      replacesSources: ['legacy'],
+      load: async (t) => [{key:'Rules', group:'rules', text:'full rules'}, {key:'Task', group:'task', text:t.name + revision}],
+      read: async (t, p, key) => [t.name, p?.name, key].join('/'),
+    }});
+    opened.push(ws);
+    const project = await ws.addProject(repo(), 'lab');
+    ws.addMemory({scope:'project',scopeId:project.projectId,source:'legacy',body:'obsolete payload',approvedForReuse:true});
+    const create = (name: string) => ws.createTask({projectId:project.projectId,provider:'mock',name,title:name,isolate:false});
+    const a = await create('First');
+    const b = await create('Second');
+    await ws.send(a.taskId, 'Hello', 'text');
+    await ws.send(b.taskId, 'Hello', 'text');
+    await until(() => ws.findAgent(a.alias)?.status === 'done');
+    const i = start.mock.calls.findIndex(([args]) => args.taskId === a.taskId);
+    const [args, emit] = start.mock.calls[i];
+    expect(args.developerInstructions).toContain('First1');
+    expect(args.developerInstructions).not.toContain('obsolete payload');
+    expect(await args.extraTools!.find(t => t.name === 'read_project_context')!.run({key:'files'})).toBe('First/lab/files');
+    const session = start.mock.results[i].value;
+    const send = vi.spyOn(session, 'send').mockResolvedValue('turn');
+    await ws.send(a.taskId, 'Again', 'text');
+    expect(send.mock.calls.at(-1)?.[0]).toBe('Again');
+    expect(ws.findAgent(a.alias)?.contextEstimate?.added).toBe(0);
+    emit({type:'turnCompleted', status:'completed'});
+    revision++;
+    send.mockRejectedValueOnce(new Error('offline'));
+    expect((await ws.send(a.taskId, 'Try', 'text')).ok).toBe(false);
+    expect(send.mock.calls.at(-1)?.[0]).toContain('First2');
+    expect(send.mock.calls.at(-1)?.[0]).not.toContain('full rules');
+    await ws.send(a.taskId, 'Retry', 'text');
+    expect(send.mock.calls.at(-1)?.[0]).toContain('First2');
+    emit({type:'compacted'});
+    emit({type:'turnCompleted',status:'completed'});
+    await ws.send(a.taskId, 'Resume', 'text');
+    expect(send.mock.calls.at(-1)?.[0]).toContain('full rules');
+    expect(send.mock.calls.at(-1)?.[0]).not.toContain('Second');
+  });
+});

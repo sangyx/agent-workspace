@@ -11,6 +11,7 @@ import type { ProviderEvent } from '../../src/main/providers/types';
 // Codex Remote Control against a fake `codex app-server` (never the real one: enabling or pairing
 // registers this computer with an OpenAI account). Replies by method; notifications on demand.
 type Req = { id?: number; method: string; params?: Record<string, unknown> };
+const replies = new Map<string, unknown>();
 const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
 let handlers: Record<string, (params: Record<string, unknown>) => unknown> = {};
 let current: PassThrough | undefined;
@@ -33,6 +34,10 @@ function fakeAppServer() {
         const msg = JSON.parse(buf.slice(0, nl)) as Req;
         buf = buf.slice(nl + 1);
         if (msg.id === undefined) continue;
+        if (!msg.method) {
+          replies.set(String(msg.id), (msg as { result?: unknown }).result);
+          continue;
+        }
         calls.push({ method: msg.method, params: msg.params ?? {} });
         const handler = handlers[msg.method];
         let reply: unknown;
@@ -300,4 +305,62 @@ describe('resuming a Codex thread that never had a message', () => {
     const t = new CodexAdapter().createSession({ cwd: tmpdir(), title: 'Orders', resumeNativeSessionId: 'x' }, () => {});
     await expect(t.start()).rejects.toThrow('permission denied');
   });
+});
+
+it('keeps approvals and attaches peer tools to an existing Codex thread through config', async () => {
+  const { CodexAdapter } = await import('../../src/main/providers/codex');
+  const bridge = await import('../../src/main/providers/acp-mcp');
+  const { z } = await import('zod');
+  const close = vi.fn();
+  const peer = vi.spyOn(bridge, 'startPeerBridge').mockResolvedValue({
+    server: { name: 'agents', command: 'node', args: ['bridge'], env: [{ name: 'TEST', value: 'test' }] },
+    owns: () => true, close,
+  });
+  handlers['thread/resume'] = handlers['thread/start'];
+  const args = { cwd: tmpdir(), title: 'test', peerTools: [{ name: 'ask_agent', description: 'Ask', schema: z.object({}), run: async () => 'OK' }] };
+  const adapter = new CodexAdapter();
+  const events: ProviderEvent[] = [];
+  const session = adapter.createSession({ ...args, permissionMode: 'auto', messagingOnly: true, resumeNativeSessionId: 'thread-1',
+    researchMcp: { command: 'python3', args: ['research'], env: {} } }, (e) => events.push(e));
+  try {
+    await session.start();
+    const params = calls.find((c) => c.method === 'thread/resume')!.params;
+    expect(params).toMatchObject({ approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', threadId: 'thread-1',
+      config: { mcp_servers: { research: { command: 'python3' }, agents: { command: 'node', env: { TEST: 'test' } } } } });
+    expect(params.dynamicTools).toBeUndefined();
+    const ask = (id: string, serverName: string, tool_name: string, riskLevel = 'low') =>
+      current!.write(JSON.stringify({ id, method: 'mcpServer/elicitation/request', params: {
+        serverName, mode: 'form', requestedSchema: { type: 'object', properties: {} }, _meta: { tool_name, riskLevel },
+      } }) + '\n');
+    ask('peer', 'agents', 'ask_agent');
+    await vi.waitFor(() => expect(replies.get('peer')).toEqual({ action: 'accept', content: {}, _meta: null }));
+    ask('different', 'other', 'ask_agent');
+    ask('danger', 'agents', 'ask_agent', 'high');
+    ask('read', 'agents', 'read_project_context');
+    await session.setPermissionMode!('ask');
+    ask('manual', 'agents', 'ask_agent');
+    await vi.waitFor(() => expect(events.filter((e) => e.type === 'approvalRequested')).toHaveLength(4));
+    const reference = { ...args.peerTools[0], name: 'read_project_context' };
+    const resumed = adapter.createSession({ ...args, permissionMode: 'auto', extraTools: [reference], resumeNativeSessionId: 'thread-2' }, (e) => events.push(e));
+    try {
+      await resumed.start();
+      expect(peer).toHaveBeenLastCalledWith([...args.peerTools, reference], undefined);
+      ask('context', 'agents', 'read_project_context');
+      await vi.waitFor(() => expect(replies.get('context')).toEqual({ action: 'accept', content: {}, _meta: null }));
+      ask('foreign', 'other', 'read_project_context');
+      ask('risk', 'agents', 'read_project_context', 'high');
+      await resumed.setPermissionMode!('ask');
+      ask('manual-context', 'agents', 'read_project_context');
+      await vi.waitFor(() => expect(events.filter((e) => e.type === 'approvalRequested')).toHaveLength(7));
+    } finally { await resumed.close(); }
+    const fresh = adapter.createSession({ ...args, permissionMode: 'ask' }, () => {});
+    try {
+      await fresh.start();
+      expect(calls.find((c) => c.method === 'thread/start')!.params).toMatchObject({ approvalPolicy: 'untrusted', dynamicTools: [{ name: 'ask_agent' }] });
+    } finally { await fresh.close(); }
+  } finally {
+    await session.close();
+    peer.mockRestore();
+  }
+  expect(close).toHaveBeenCalledTimes(2);
 });

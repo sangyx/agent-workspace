@@ -1031,6 +1031,18 @@ body.resizing .sidebar-resizer {
   font-size: 13.5px;
   line-height: 1.4;
 }
+.web-review {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.web-review-text {
+  max-height: 28vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .attention-details {
   color: var(--text-2);
 }
@@ -12717,4 +12729,92 @@ body.mon-sorting * {
 .phone-qr-actions {
   display: flex;
   gap: 8px;
+}
+
+/* Review a reply without editing the transcript or pinning it to future turns. */
+.modal:has(.writing-review) {
+  width: min(1180px, calc(100vw - 48px));
+  height: min(860px, calc(100vh - 64px));
+}
+.modal-body:has(> .writing-review) { padding: 0; overflow: hidden; flex: 1; }
+.writing-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 30%, 360px);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+}
+.writing-resume {
+  position: fixed;
+  top: 56px;
+  right: 22px;
+  z-index: 45;
+  background: var(--panel);
+  box-shadow: var(--shadow-2);
+}
+.writing-toolbar .muted { flex: 1; }
+.writing-toolbar .btn { flex: none; }
+.writing-toolbar {
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.writing-review article {
+  overflow: auto;
+  padding: 24px clamp(18px, 4vw, 54px) 50px;
+  font-size: var(--msg-font-size);
+  line-height: var(--msg-line-height);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+::highlight(writing-mark) { background-color: color-mix(in srgb, var(--accent) 14%, transparent); }
+::highlight(writing-focus) { background-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+.writing-review aside {
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-2);
+  border-left: 1px solid var(--border);
+  min-height: 0;
+}
+.writing-notes { flex: 1; overflow: auto; padding: 16px; }
+.writing-notes section {
+  background: var(--panel);
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+}
+.writing-notes section.current { border-color: var(--accent); }
+.writing-quote {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+  user-select: text;
+  cursor: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 7em;
+  overflow: auto;
+}
+.writing-notes textarea {
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px;
+  resize: vertical;
+  font: inherit;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: inherit;
+}
+.writing-footer { display: grid; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--border); }
+@media (max-width: 700px) {
+  .writing-review { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr); }
+  .writing-review aside { border-top: 1px solid var(--border); border-left: 0; }
+  .writing-toolbar .muted { display: none; }
 }

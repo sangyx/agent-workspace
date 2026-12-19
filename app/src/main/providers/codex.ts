@@ -1,3 +1,5 @@
+import { autoAgentTool, contextReader } from '../peer-tools';
+import { startPeerBridge, type McpBridge } from './acp-mcp';
 import { CodexUsage, codexLimits } from './usage';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -644,6 +646,12 @@ const SHELL_TIMEOUT_MS = 10 * 60_000;
 class CodexSession implements ProviderSession {
   readonly provider = 'codex' as const;
   private server?: AppServer;
+  private peerBridge?: McpBridge;
+
+  private closePeerBridge(): void {
+    this.peerBridge?.close();
+    this.peerBridge = undefined;
+  }
   private threadId?: string;
   private turnId?: string;
   private working = false;
@@ -682,6 +690,7 @@ class CodexSession implements ProviderSession {
     server.onNotification = (m, p) => this.notification(m, p);
     server.onRequest = (id, m, p) => this.request(id, m, p);
     server.onExit = (reason) => {
+      this.closePeerBridge();
       for (const id of this.requests.keys()) this.emit({ type: 'requestResolved', requestId: id, reason: 'disconnected' });
       this.requests.clear();
       if (reason !== 'stopped') this.emit({ type: 'sessionDisconnected', reason });
@@ -695,32 +704,51 @@ class CodexSession implements ProviderSession {
       // Main agent: the workspace tools (answered via item/tool/call) and as few of Codex's own
       // as it allows: no shell, web, plugins, apps or browser; read-only sandbox, never asks.
       // (Its built-in sub-agents cannot be turned off; the instructions forbid them.)
-      const policy = tools.length
-        ? { approvalPolicy: 'never', sandbox: 'read-only', config: MAIN_AGENT_CONFIG, dynamicTools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) }
+      const policy: Rec = tools.length
+        ? { approvalPolicy: 'never', sandbox: 'read-only', config: MAIN_AGENT_CONFIG }
         : {
             ...codexPolicy(this.args.permissionMode ?? 'auto'),
             ...(this.args.noEdits ? { sandbox: 'read-only' } : workspaceSandbox(this.args.cwd, this.args.host, this.args.additionalDirectories)),
-            // A worker in a project with a research: those tools too (answered via item/tool/call); on a host, an MCP
-            // server there (the research runtime's bridge), as Codex runs any.
-            ...(this.args.researchMcp
-              ? // Its tools are the app's own: run without asking (Codex otherwise asks before each MCP tool call).
-                { config: { mcp_servers: { research: { command: this.args.researchMcp.command, args: this.args.researchMcp.args, env: this.args.researchMcp.env, default_tools_approval_mode: 'approve' } } } }
-              : this.args.extraTools?.length
-                ? { dynamicTools: this.args.extraTools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) }
-                : {}),
-            ...(this.args.peerTools?.length ? { dynamicTools: [...(this.args.researchMcp ? [] : this.args.extraTools ?? []), ...(this.args.peerTools ?? [])].map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) })) } : {}),
           };
+      const research = !tools.length && this.args.researchMcp;
+      if (research) {
+        policy.config = {
+          ...rec(policy.config),
+          mcp_servers: { research: { ...research, default_tools_approval_mode: 'approve' } },
+        };
+      }
+      const dynamic = tools.length ? tools : [...(research ? [] : this.args.extraTools ?? []), ...(this.args.peerTools ?? [])];
+      if (dynamic.length) policy.dynamicTools = dynamic.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) }));
+      // A resumed Codex thread cannot register new dynamic tools. Attach the peer server
+      // through the per-thread config without replacing any sandbox or research settings.
+      const reader = !research && contextReader(this.args);
+      const resumeTools = [...(this.args.peerTools ?? []), ...(reader ? [reader] : [])];
+      if (resumeId && !tools.length && resumeTools.length) {
+        this.peerBridge = await startPeerBridge(resumeTools, this.args.host).catch((error) => {
+          this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
+          return undefined;
+        });
+      }
       const instructions = this.args.developerInstructions
         ? { developerInstructions: this.args.developerInstructions }
         : {};
       const fresh = { cwd: this.args.cwd, ...policy, ...instructions, ...(this.args.model ? { model: this.args.model } : {}) };
+      const resume: Rec = { ...fresh, threadId: resumeId };
+      if (this.peerBridge) {
+        const { command, args, env } = this.peerBridge.server;
+        const config = rec(resume.config);
+        const agents = { command, args, env: Object.fromEntries(env.map((e) => [e.name, e.value])) };
+        resume.config = { ...config, mcp_servers: { ...rec(config.mcp_servers), agents } };
+        delete resume.dynamicTools;
+      }
       let resumed = !!resumeId;
       const result = rec(
         resumeId
-          ? await server.rpc('thread/resume', { threadId: resumeId, ...fresh }).catch(async (error: Error) => {
+          ? await server.rpc('thread/resume', resume).catch(async (error: Error) => {
               // A thread that never had a message has nothing saved (no rollout) to resume: start it afresh.
               if (!/no rollout found/i.test(error.message)) throw error;
               resumed = false;
+              this.closePeerBridge();
               return server.rpc('thread/start', fresh);
             })
           : await server.rpc('thread/start', fresh),
@@ -743,6 +771,7 @@ class CodexSession implements ProviderSession {
         this.emit({ type: 'turnStarted' });
       }
     } catch (error) {
+      this.closePeerBridge();
       server.kill();
       if (this.server === server) this.server = undefined;
       throw error;
@@ -1172,7 +1201,7 @@ class CodexSession implements ProviderSession {
 
   leave(): RunHandle | undefined {
     const run = this.server?.leave();
-    if (run) this.stopRemotePoll();
+    if (run) { this.closePeerBridge(); this.stopRemotePoll(); }
     return run;
   }
 
@@ -1180,6 +1209,7 @@ class CodexSession implements ProviderSession {
     for (const entry of this.pendingSteers.values()) clearTimeout(entry.timer);
     this.pendingSteers.clear();
     this.stopRemotePoll();
+    this.closePeerBridge();
     this.server?.kill();
   }
 
@@ -1258,6 +1288,12 @@ class CodexSession implements ProviderSession {
       // The research tools (their MCP server on the agent's machine) are the app's own: allowed without asking.
       if (str(p.serverName) === 'research') return void this.server?.reply(rpcId, { action: 'accept', content: {}, _meta: null });
       const approval = elicitationApproval(p);
+      const toolName = str(rec(p._meta).tool_name);
+      // A resumed thread uses our per-thread MCP server. Never persist a server-wide decision.
+      if (approval && p.mode === 'form' && !approval.highRisk && this.peerBridge && p.serverName === 'agents' &&
+          (!this.args.researchMcp || toolName !== 'read_project_context') && autoAgentTool(this.args, toolName)) {
+        return void this.server?.reply(rpcId, { action: 'accept', content: {}, _meta: null });
+      }
       if (approval) {
         // A yes/no question from an MCP server: most often whether a tool may run (Codex's browser and
         // computer use ask before using an app such as Chrome). An approval on the card, like a command's.

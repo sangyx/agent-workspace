@@ -38,6 +38,7 @@ import {
   EVENT_THEME,
   EVENT_WORKSPACE,
   ipcSchemas,
+  type IpcInput,
   type IpcChannel,
 } from "../shared/ipc";
 import { openableKind } from "../shared/preview";
@@ -61,6 +62,7 @@ import { ClaudeAdapter } from "./providers/claude";
 import { CodexAdapter } from "./providers/codex";
 import { MockAdapter } from "./providers/mock";
 import { LocalStt } from "./stt/local";
+import { askGeminiWeb } from "./gemini-web";
 import { Workspace } from "./workspace";
 import { documentToHtml } from "./documents";
 import {
@@ -171,7 +173,9 @@ export function createElectronWorkspaceHost(
   const openai = key ? new OpenAiClient(key) : undefined;
   const acpAdapters: Record<string, AcpAdapter> = process.env.AMW_ACP_OFF === '1' ? {} : Object.fromEntries(ACP_AGENTS.map(spec => [spec.id, new AcpAdapter(spec)]));
   const acpOf = (provider: string): AcpAdapter => { const adapter = acpAdapters[provider]; if (!adapter) throw new Error(`${provider} is not a coding agent reached through ACP.`); return adapter; };
+  const geminiScript = process.env.AMW_GEMINI_WEB_MCP;
   const workspace = new Workspace({
+    geminiWeb: geminiScript ? (prompt, model) => askGeminiWeb(geminiScript, prompt, model) : undefined,
     dataDir,
     trashItem: (path) => shell.trashItem(path),
     adapters: {
@@ -652,6 +656,7 @@ export function createElectronWorkspaceHost(
       decision?: string;
       answers?: Record<string, string>;
     }) => workspace.respondAttention(i.attentionId, i.decision, i.answers),
+    "attention:geminiWeb": (i: IpcInput<"attention:geminiWeb">) => workspace.reviewGeminiWeb(i),
     "attention:dismiss": (i: { attentionId: string }) =>
       workspace.dismissAttention(i.attentionId),
     "voice:liveStart": (i: { id: string; taskId: string; sdp: string }) => liveVoice.start(i.id, i.taskId, i.sdp),
