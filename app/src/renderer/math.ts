@@ -18,9 +18,12 @@ const escaped = (source: string, at: number) => {
   return count % 2 === 1;
 };
 
+// Display environments KaTeX renders at the top level of an equation.
+const bareEnvironment = /^\\begin\{(?:align|alignat|equation|gather)\*?\}/;
+
 /** Normalize model-style TeX delimiters for remark-math, only in Markdown prose. */
 export function normalizeMathMarkdown(source: string): string {
-  if (!/\\[([]/.test(source)) return source;
+  if (!/\\(?:[([]|begin\{)/.test(source)) return source;
   const ranges: [number, number][] = [];
   const walk = (node: Node) => {
     const start = node.position?.start.offset, end = node.position?.end.offset;
@@ -31,12 +34,18 @@ export function normalizeMathMarkdown(source: string): string {
   const normalize = (text: string, offset: number) => {
     let out = '', copied = 0;
     for (let at = 0; at < text.length - 1; at++) {
-      if (text[at] !== '\\' || escaped(text, at) || !['(', '['].includes(text[at + 1])) continue;
-      const display = text[at + 1] === '[', endMark = display ? '\\]' : '\\)';
+      if (text[at] !== '\\' || escaped(text, at)) continue;
+      // A bare display environment (models often write \begin{align} without $$) is a display equation.
+      const environment = bareEnvironment.exec(text.slice(at, at + 20))?.[0];
+      if (!environment && !['(', '['].includes(text[at + 1])) continue;
+      const display = !!environment || text[at + 1] === '[';
+      const endMark = environment ? environment.replace('begin', 'end') : display ? '\\]' : '\\)';
       let end = text.indexOf(endMark, at + 2);
       while (end >= 0 && escaped(text, end)) end = text.indexOf(endMark, end + 2);
       if (end < 0) continue; // An unfinished streamed delimiter stays readable source.
-      let body = text.slice(at + 2, end);
+      // The environment's own \begin and \end stay inside the fence; \[ and \( are dropped.
+      const skip = environment ? endMark.length : 2;
+      let body = environment ? text.slice(at, end + skip) : text.slice(at + 2, end);
       if (!body.trim()) continue;
       const dollarRuns = body.match(/\$+/g) ?? [];
       // A single-dollar span padded with spaces reads as prose (see remarkMathPresentation), so "\( x \)" gets a longer fence.
@@ -50,12 +59,12 @@ export function normalizeMathMarkdown(source: string): string {
         const container = /^([ \t]*(?:>[ \t]*)*)(?:([-+*]|\d+[.)])([ \t]+))?$/.exec(before);
         const prefix = container ? container[1] + (container[2] ? ' '.repeat(container[2].length + container[3].length) : '') : '';
         body = body.split('\n').map((line) => (prefix && line.startsWith(prefix) ? line.slice(prefix.length) : line)).join('\n').trim();
-        const lineEnd = source.indexOf('\n', offset + end + 2);
-        const tail = source.slice(offset + end + 2, lineEnd < 0 ? undefined : lineEnd);
+        const lineEnd = source.indexOf('\n', offset + end + skip);
+        const tail = source.slice(offset + end + skip, lineEnd < 0 ? undefined : lineEnd);
         out += (container ? '' : '\n\n') + fence + '\n' + body.split('\n').map((line) => prefix + line).join('\n') + '\n' + prefix + fence + (tail.trim() ? '\n\n' : '');
       } else out += fence + body + fence;
-      at = end + 1;
-      copied = end + 2;
+      at = end + skip - 1;
+      copied = end + skip;
     }
     return out + text.slice(copied);
   };

@@ -25,6 +25,27 @@ $$E = mc^2$$`);
     expect((html.match(/class="katex-display"/g) ?? [])).toHaveLength(3);
     expect(html).not.toContain('katex-error');
   });
+  it('renders a bare display environment written without dollar fences', () => {
+    const html = render(String.raw`node $v$ then updates its embedding from its hyperedges:
+\begin{align}
+\text{\textit{Hyperedge transfer weight:}}\quad
+\gamma_{ve}&=\frac{\exp\!\bigl(r_{ve}-\delta'\ln|e|\bigr)}{1+\sum_{e'\in\mathcal E(v)}\exp\!\bigl(r_{ve'}-\delta'\ln|e'|\bigr)},\notag\\
+\text{\textit{Node embedding update:}}\quad
+\mathbf h_v&\leftarrow\mathbf h_v+g_v\sum_{e\in\mathcal E(v)}\gamma_{ve}\left(\mathbf m_e-\mathbf h_v\right).
+\label{eq:receiver_attention}
+\end{align}
+The rate $g_v$ is learned.`);
+    expect((html.match(/class="katex-display"/g) ?? [])).toHaveLength(1);
+    expect(html).not.toContain('katex-error');
+    // KaTeX keeps the TeX source in a MathML annotation; outside it, none may remain as prose.
+    expect(html.replace(/<annotation[\s\S]*?<\/annotation>/g, '')).not.toContain(String.raw`\begin{align}`);
+    expect(html).toContain('The rate');
+    // Already fenced or inside code: left alone.
+    const fenced = '$$\n\\begin{align}a&=b\\end{align}\n$$';
+    expect(normalizeMathMarkdown(fenced)).toBe(fenced);
+    expect(render('`\\begin{align}a&=b\\end{align}`')).not.toContain('katex');
+    expect(render(String.raw`Still writing \begin{align} a &= b`, true)).not.toContain('class="katex"');
+  });
   it('keeps code, literal brackets, escaped delimiters and currency readable', () => {
     const html = render(String.raw`Use \`$x$ and \(x\)\` literally. Pay \$5 and \$10, or $5 and $10.
 
