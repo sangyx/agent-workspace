@@ -196,8 +196,10 @@ async function prompt(s, text) {
     await stream(s, 'agent_message_chunk', choice);
     return 'end_turn';
   }
-  if (user.includes('agy-limit')) {
-    const warning = '⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
+  if (user.includes('agy-limit') || user.includes('agy-missing')) {
+    const warning = user.includes('agy-missing')
+      ? '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n'
+      : '⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
     if (user.includes('rpc')) throw { code: -32603, message: warning };
     await stream(s, 'agent_message_chunk', user.includes('explain') ? warning + '\nThis was the earlier error.' : warning);
     return 'end_turn';

@@ -51,8 +51,9 @@ const RETRY_META = 'opencode/retry';
 const GONE = /not found/i;
 /** Updates by which the agent speaks or acts (a round of its own when no prompt is under way). */
 const ACTIVE = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
-// agy can stream this exact diagnostic as a successful end_turn. Ignore quoted errors in real answers.
+// agy can stream these exact diagnostics as a successful end_turn. Ignore quoted errors in real answers.
 const AGY_LIMIT = /^(?:⚠️?\s*)?RESOURCE_EXHAUSTED \(code 429\):\s*Resource has been exhausted(?: \(e\.g\. check quota\))?\.?$/i;
+const AGY_NOT_FOUND = /^(?:⚠️?\s*)?NOT_FOUND \(code 404\):\s*Requested entity was not found\.?$/i;
 const QUOTA = /quota|usage limit|exhausted your/i;
 
 class RpcError extends Error {
@@ -901,6 +902,8 @@ class AcpSession implements ProviderSession {
         : `${this.label} is not signed in. Sign in from Settings › Coding agents (or run ${this.adapter.spec.login} in a terminal), then try again.`;
     if (this.provider === 'antigravity' && AGY_LIMIT.test((e.message ?? '').trim()))
       return 'Antigravity returned HTTP 429 (RESOURCE_EXHAUSTED). Check /usage. Retry later or choose another model.';
+    if (this.provider === 'antigravity' && AGY_NOT_FOUND.test((e.message ?? '').trim()))
+      return 'Antigravity returned HTTP 404 (NOT_FOUND). The service did not say which resource was missing. Check any partial work before retrying.';
     if (QUOTA.test(e.message ?? '')) return `${this.label} is out of quota for this model (${(e.message ?? '').slice(0, 300)}). Switch to another model, or wait until the limit resets.`;
     return e.message || String(error);
   }
@@ -1292,10 +1295,13 @@ class AcpSession implements ProviderSession {
     const retried = this.retried || !!rec(rec(result?._meta)[RETRY_META]).attempt;
     const stopped = str(result?.stopReason) === 'cancelled' || this.interruptRequested;
     if (stopped) this.stoppedAt = Date.now();
-    // The CLI already retried the request. Keep manual Retry available without a second retry loop.
-    const diagnostic = error instanceof Error ? error.message : this.lastAgentText;
-    const limited = !stopped && this.provider === 'antigravity' && AGY_LIMIT.test(diagnostic.trim());
-    if (limited && !error) error = new Error(diagnostic);
+    // A standalone Antigravity warning is a failed turn. The CLI already retried rate limits.
+    const diagnostic = !stopped && this.provider === 'antigravity'
+      ? (error instanceof Error ? error.message : this.lastAgentText).trim()
+      : '';
+    const limited = AGY_LIMIT.test(diagnostic);
+    const agyFailure = limited || AGY_NOT_FOUND.test(diagnostic);
+    if (agyFailure && !error) error = new Error(diagnostic);
     for (const e of this.subtasks.turnEnded(error ? 'failed' : stopped ? 'interrupted' : 'completed')) this.emit(e);
     if (error && this.conn?.closed) {
       // The process went: reported once, by exited().
@@ -1310,7 +1316,7 @@ class AcpSession implements ProviderSession {
     if (error) {
       const message = this.errorText(error);
       this.emit({
-        type: 'turnCompleted', status: 'failed', finalText: limited ? '' : this.lastAgentText,
+        type: 'turnCompleted', status: 'failed', finalText: agyFailure ? '' : this.lastAgentText,
         error: message, transient: transientKind(message), ...(retried || limited ? { retried: true } : {}),
       });
     } else if (stop === 'cancelled' || this.interruptRequested) this.emit({ type: 'turnCompleted', status: 'interrupted', finalText: this.lastAgentText });
