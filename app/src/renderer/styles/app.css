@@ -12718,3 +12718,84 @@ body.mon-sorting * {
   display: flex;
   gap: 8px;
 }
+
+/* Review a reply without editing the transcript or pinning it to future turns. */
+.modal:has(.writing-review) {
+  width: min(1180px, calc(100vw - 48px));
+  height: min(860px, calc(100vh - 64px));
+}
+.modal-body:has(> .writing-review) { padding: 0; overflow: hidden; flex: 1; }
+.writing-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 30%, 360px);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+}
+.writing-toolbar {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.writing-review article {
+  overflow: auto;
+  padding: 24px clamp(18px, 4vw, 54px) 50px;
+  font-size: var(--msg-font-size);
+  line-height: var(--msg-line-height);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+::highlight(writing-mark) { background-color: color-mix(in srgb, var(--accent) 14%, transparent); }
+::highlight(writing-focus) { background-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+.writing-review aside {
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-2);
+  border-left: 1px solid var(--border);
+  min-height: 0;
+}
+.writing-notes { flex: 1; overflow: auto; padding: 16px; }
+.writing-notes section {
+  background: var(--panel);
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+}
+.writing-notes section.current { border-color: var(--accent); }
+.writing-quote {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  color: var(--text-2);
+  border: 0;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 7em;
+  overflow: auto;
+}
+.writing-notes textarea {
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px;
+  resize: vertical;
+  font: inherit;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: inherit;
+}
+.writing-footer { display: grid; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--border); }
+@media (max-width: 700px) {
+  .writing-review { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr); }
+  .writing-review aside { border-top: 1px solid var(--border); border-left: 0; }
+  .writing-toolbar .btn { flex: none; }
+}

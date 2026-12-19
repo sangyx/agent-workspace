@@ -1,3 +1,5 @@
+import { WritingCanvas } from './WritingCanvas';
+import { selectedPassage, type Passage } from '../writing-comments';
 import { useTranscriptScroll } from '../../renderer/useTranscriptScroll';
 import { useHostPresentation } from '../embedding';
 import { nextListItem } from '../numbered-list';
@@ -1176,10 +1178,13 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
   const latestPinId = existingPins[existingPins.length - 1]?.id;
   const [pinDraft, setPinDraft] = useState<{ body: string; sourceItemId?: string; appendPinId?: string } | null>(null);
   // Floating "Pin selection" bar when the user highlights text within or across conversation messages.
-  const [selPin, setSelPin] = useState<{ x: number; y: number; text: string; sourceItemId?: string; count: number } | null>(null);
+  type CanvasTarget = { taskId: string; itemId: string; text: string; initial?: Passage };
+  const [canvas, setCanvas] = useState<CanvasTarget | null>(null);
+  const [selPin, setSelPin] = useState<{ x: number; y: number; text: string; sourceItemId?: string; count: number; canvas?: CanvasTarget } | null>(null);
   // Lightweight multi-message pick mode (entered from message right-click menu).
   const [pickPinIds, setPickPinIds] = useState<Set<string> | null>(null);
   useEffect(() => {
+    setCanvas(null);
     setSelPin(null);
     setPickPinIds(null);
   }, [task.taskId]);
@@ -1192,7 +1197,6 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     return () => window.removeEventListener('keydown', onKey);
   }, [pickPinIds]);
   useEffect(() => {
-    if (main) return;
     const hide = () => setSelPin(null);
     const onSelectionChange = () => {
       const sel = window.getSelection();
@@ -1206,18 +1210,24 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
     };
   }, [main]);
   const checkSelectionPin = () => {
-    if (main || pickPinIds) return setSelPin(null);
+    if (canvas || pickPinIds) return setSelPin(null);
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return setSelPin(null);
     const host = ref.current;
     if (!host) return setSelPin(null);
     const range = sel.getRangeAt(0);
     const extracted = extractTranscriptSelection(range, host);
-    if (!extracted || (extracted.count === 1 && extracted.text.length < 4)) return setSelPin(null);
+    if (!extracted) return setSelPin(null);
+    const item = extracted.count === 1 && extracted.sourceItemId ? items.find((i) => i.id === extracted.sourceItemId) : undefined;
+    const parent = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer as Element : range.startContainer.parentElement;
+    const initial = item?.role === 'assistant' && !item.streaming && selectedPassage(parent?.closest('.msg.assistant > .md') ?? null, sel);
+    const target = initial && item ? { taskId: task.taskId, itemId: item.id, text: presentTranscriptItem(item).text, initial } : undefined;
+    if (!target && (main || (extracted.count === 1 && extracted.text.length < 4))) return setSelPin(null);
     const rect = range.getBoundingClientRect();
     if (!rect.width && !rect.height) return setSelPin(null);
     setSelPin({
-      x: Math.max(110, Math.min(window.innerWidth - 110, rect.left + rect.width / 2)),
+      canvas: target,
+      x: Math.max(150, Math.min(window.innerWidth - 150, rect.left + rect.width / 2)),
       y: Math.max(44, rect.top - 8),
       text: extracted.text,
       sourceItemId: extracted.sourceItemId,
@@ -1247,6 +1257,13 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
       menuAt(
         e,
         [
+          item.role === 'assistant' && !item.streaming && !!item.text.trim() && {
+            id: 'writing-canvas', label: t('Open writing canvas'), icon: 'pencil' as const,
+            onSelect: () => {
+              setSelPin(null);
+              setCanvas({ taskId: task.taskId, itemId: item.id, text: item.text, initial: selPin?.canvas?.itemId === item.id ? selPin.canvas.initial : undefined });
+            },
+          },
           !main && !!text.trim() && {
             id: 'pin',
             label: picked
@@ -1535,6 +1552,7 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
         })}
       </div>
       {menu.element}
+      {canvas && canvas.taskId === task.taskId && <WritingCanvas key={canvas.itemId} {...canvas} close={() => setCanvas(null)} />}
       {remember ? <RememberDialog task={task} itemId={remember} snapshot={snapshot} onClose={() => setRemember(null)} /> : null}
       {pinDraft ? (
         <PinDialog
@@ -1608,7 +1626,12 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
               style={{ left: selPin.x, top: selPin.y }}
               onMouseDown={(e) => e.preventDefault()}
             >
-              <button
+              {selPin.canvas && <button type="button" className="pin-sel-btn" data-testid="selection-comment-btn" onClick={() => {
+                setCanvas(selPin.canvas!);
+                setSelPin(null);
+                window.getSelection()?.removeAllRanges();
+              }}><Icon name="pencil" size={12} /> {t('Comment')}</button>}
+              {!main && <button
                 type="button"
                 className="pin-sel-btn"
                 data-testid="selection-pin-btn"
@@ -1620,8 +1643,8 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
               >
                 <Icon name="pin" size={11} />
                 {selPin.count > 1 ? t('Pin {n} messages', { n: selPin.count }) : t('Pin selection')}
-              </button>
-              {latestPinId ? (
+              </button>}
+              {!main && latestPinId ? (
                 <>
                   <span className="pin-sel-sep" aria-hidden />
                   <button

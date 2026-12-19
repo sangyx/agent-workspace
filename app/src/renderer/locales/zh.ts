@@ -1,6 +1,19 @@
 // Simplified Chinese UI strings, keyed by the English text used at the call site.
 // Provider names (Claude Code, Codex), agent names and agent output stay as-is.
 export const zh: Record<string, string> = {
+  'Writing canvas': '写作画布',
+  'Open writing canvas': '打开写作画布',
+  'Select a passage in the reply to comment on it.': '选中回复中的文字即可添加批注。',
+  'Comment': '批注',
+  'Comments': '批注',
+  'Add comment': '添加批注',
+  'Remove comment {n}': '删除批注 {n}',
+  'Comment {n}': '批注 {n}',
+  'What should change?': '这里需要怎么修改？',
+  'Your comments will appear here beside the selected text.': '选中的文字和批注将显示在这里。',
+  'Add to message': '加入消息',
+  'Finish your command before adding comments.': '请先处理输入框里的命令，再加入批注。',
+  'Review the passages and comments in your message before sending.': '发送前可在输入框中检查选中的文字和批注。',
   'Stop generating': '停止生成',
   'The session joins this project and keeps its original working folder and machine.': '对话将加入此项目，并保留原来的工作目录和运行机器。',
   'Import conversation…': '引入对话…',
