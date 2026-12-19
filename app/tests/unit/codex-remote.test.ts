@@ -341,10 +341,17 @@ it('keeps approvals and attaches peer tools to an existing Codex thread through 
     ask('manual', 'agents', 'ask_agent');
     await vi.waitFor(() => expect(events.filter((e) => e.type === 'approvalRequested')).toHaveLength(4));
     const reference = { ...args.peerTools[0], name: 'read_project_context' };
-    const resumed = adapter.createSession({ ...args, extraTools: [reference], resumeNativeSessionId: 'thread-2' }, () => {});
+    const resumed = adapter.createSession({ ...args, permissionMode: 'auto', extraTools: [reference], resumeNativeSessionId: 'thread-2' }, (e) => events.push(e));
     try {
       await resumed.start();
       expect(peer).toHaveBeenLastCalledWith([...args.peerTools, reference], undefined);
+      ask('context', 'agents', 'read_project_context');
+      await vi.waitFor(() => expect(replies.get('context')).toEqual({ action: 'accept', content: {}, _meta: null }));
+      ask('foreign', 'other', 'read_project_context');
+      ask('risk', 'agents', 'read_project_context', 'high');
+      await resumed.setPermissionMode!('ask');
+      ask('manual-context', 'agents', 'read_project_context');
+      await vi.waitFor(() => expect(events.filter((e) => e.type === 'approvalRequested')).toHaveLength(7));
     } finally { await resumed.close(); }
     const fresh = adapter.createSession({ ...args, permissionMode: 'ask' }, () => {});
     try {

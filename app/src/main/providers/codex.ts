@@ -1,4 +1,4 @@
-import { autoMessage } from '../peer-tools';
+import { autoAgentTool, contextReader } from '../peer-tools';
 import { startPeerBridge, type McpBridge } from './acp-mcp';
 import { CodexUsage, codexLimits } from './usage';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -721,7 +721,8 @@ class CodexSession implements ProviderSession {
       if (dynamic.length) policy.dynamicTools = dynamic.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) }));
       // A resumed Codex thread cannot register new dynamic tools. Attach the peer server
       // through the per-thread config without replacing any sandbox or research settings.
-      const resumeTools = [...(this.args.peerTools ?? []), ...(research ? [] : (this.args.extraTools ?? []).filter((t) => t.name === 'read_project_context'))];
+      const reader = !research && contextReader(this.args);
+      const resumeTools = [...(this.args.peerTools ?? []), ...(reader ? [reader] : [])];
       if (resumeId && !tools.length && resumeTools.length) {
         this.peerBridge = await startPeerBridge(resumeTools, this.args.host).catch((error) => {
           this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
@@ -1287,9 +1288,10 @@ class CodexSession implements ProviderSession {
       // The research tools (their MCP server on the agent's machine) are the app's own: allowed without asking.
       if (str(p.serverName) === 'research') return void this.server?.reply(rpcId, { action: 'accept', content: {}, _meta: null });
       const approval = elicitationApproval(p);
+      const toolName = str(rec(p._meta).tool_name);
       // A resumed thread uses our per-thread MCP server. Never persist a server-wide decision.
       if (approval && p.mode === 'form' && !approval.highRisk && this.peerBridge && p.serverName === 'agents' &&
-          autoMessage(this.args, str(rec(p._meta).tool_name))) {
+          (!this.args.researchMcp || toolName !== 'read_project_context') && autoAgentTool(this.args, toolName)) {
         return void this.server?.reply(rpcId, { action: 'accept', content: {}, _meta: null });
       }
       if (approval) {

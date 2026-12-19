@@ -15,6 +15,15 @@ export function autoMessage(args: StartArgs, name: string): boolean {
     messagingTools.has(name) && !!args.peerTools?.some((t) => t.name === name);
 }
 
+// The host supplies this scoped reader separately from the messaging tools.
+export function contextReader(args: StartArgs) {
+  return args.extraTools?.find((tool) => tool.name === 'read_project_context');
+}
+
+export function autoAgentTool(args: StartArgs, name: string): boolean {
+  return autoMessage(args, name) || (args.permissionMode === 'auto' && contextReader(args)?.name === name);
+}
+
 /** What the peer tools need from the workspace (implemented by Workspace). */
 export interface PeerHost {
   listAgents(): Array<{

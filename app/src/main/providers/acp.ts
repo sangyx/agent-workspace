@@ -1,4 +1,4 @@
-import { autoMessage } from '../peer-tools';
+import { autoAgentTool, contextReader } from '../peer-tools';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
@@ -930,9 +930,22 @@ class AcpSession implements ProviderSession {
       const sessionCaps = rec(this.agentCaps.sessionCapabilities);
       // Main agent: the workspace tools, as an MCP server this app serves (acp-mcp.ts), and where to find them.
       if (this.args.tools?.length && !this.args.host) this.bridge = await startMcpBridge(this.args.tools);
+      // The app owns peer messaging even when a host's research runtime serves its other tools.
+      // Antigravity supplies only a title. Publish the scoped reader on the same
+      // session-tagged bridge, so a plain name on another server cannot earn approval.
+      const reader = this.provider === 'antigravity' ? contextReader(this.args) : undefined;
+      const peers = [...(this.args.peerTools ?? []), ...(reader ? [reader] : [])];
+      if (peers.length && !this.bridge) {
+        this.peerSuffix = this.provider === 'antigravity' && (this.args.messagingOnly || reader) ? '_' + randomUUID().replaceAll('-', '').slice(0, 16) : '';
+        const registered = this.peerSuffix ? peers.map((t) => ({ ...t, name: t.name + this.peerSuffix })) : peers;
+        this.peerBridge = await startPeerBridge(registered, this.args.host).catch((error) => {
+          this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
+          return undefined;
+        });
+      }
       // A research's agent: its research tools, the same way (on its host, through a tunnel back here).
       // Any agent: its monitor tools too. Those alone are not worth failing to start over: without the bridge it goes on.
-      const own = this.args.extraTools ?? [];
+      const own = (this.args.extraTools ?? []).filter((t) => !this.peerBridge || t !== reader);
       if (own.length && !this.bridge) {
         const essential = own.some((t) => t.name.startsWith('research_'));
         try {
@@ -941,17 +954,8 @@ class AcpSession implements ProviderSession {
           if (essential) throw error;
         }
       }
-      // The app owns peer messaging even when a host's research runtime serves its other tools.
-      const peers = this.args.peerTools;
-      if (peers?.length && !this.bridge) {
-        this.peerSuffix = this.provider === 'antigravity' && this.args.messagingOnly ? '_' + randomUUID().replaceAll('-', '').slice(0, 16) : '';
-        const registered = this.peerSuffix ? peers.map((t) => ({ ...t, name: t.name + this.peerSuffix })) : peers;
-        this.peerBridge = await startPeerBridge(registered, this.args.host).catch((error) => {
-          this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
-          return undefined;
-        });
-      }
       const peerNote = this.peerBridge ? 'Peer tools are on the agents MCP server.' +
+        (reader ? ' Use ' + reader.name + this.peerSuffix + ' for read_project_context.' : '') +
         (this.peerSuffix ? ' Use the registered names ending in ' + this.peerSuffix + ' for this session.' : '') : '';
       const instructions = [this.args.developerInstructions?.trim(), peerNote, this.bridge ? MCP_TOOLS_NOTE : '', this.toolBridge ? toolsNote(own.map((t) => t.name)) : '', native.instructions].filter(Boolean).join('\n\n') || undefined;
       // A nonempty Antigravity systemPrompt.append can trigger HTTP 429 even for a tiny prompt.
@@ -1522,7 +1526,7 @@ class AcpSession implements ProviderSession {
     }
     // Only answer a single, identified MCP call. No shell commands, child sessions or persistent grants.
     const peer = this.registeredPeer(tool);
-    if (peer && !ofChild && toolCallId && allow?.kind === 'allow_once' && autoMessage(this.args, peer)) {
+    if (peer && !ofChild && toolCallId && allow?.kind === 'allow_once' && autoAgentTool(this.args, peer)) {
       return void this.conn?.reply(rpcId, { outcome: { outcome: 'selected', optionId: allow.optionId } });
     }
     // Its research tools are the app's own: never put to the user.

@@ -219,7 +219,7 @@ it('offers an Antigravity peer server alongside research without taking over the
   expect(close).toHaveBeenCalled();
 });
 
-it('recognizes only live Antigravity messaging tools in Auto, including repeated calls', async () => {
+it('recognizes only live Antigravity messaging and project reads in Auto, including repeated calls', async () => {
   const bridge = await import('../../src/main/providers/acp-mcp');
   const peer = vi.spyOn(bridge, 'startPeerBridge').mockResolvedValue({
     server: { name: 'agents', command: 'node', args: [], env: [] }, owns: () => true, close: vi.fn(),
@@ -230,6 +230,7 @@ it('recognizes only live Antigravity messaging tools in Auto, including repeated
   const session = adapter.createSession({
     cwd: dir, title: 'Agent', permissionMode: 'auto', messagingOnly: true,
     peerTools: names.map((name) => ({ ...tools[0], name })),
+    extraTools: [{ ...tools[0], name: 'read_project_context' }],
   }, (event) => {
     events.push(event);
     if (event.type === 'approvalRequested') void session.respond(event.requestId, { decision: 'reject' });
@@ -244,14 +245,20 @@ it('recognizes only live Antigravity messaging tools in Auto, including repeated
   try {
     await session.start();
     const published = peer.mock.calls[0][0].map((t) => t.name);
-    for (const name of [...published, published[2]]) {
+    const reader = published[4];
+    expect(reader).toMatch(/^read_project_context_[0-9a-f]{16}$/);
+    for (const name of [...published, published[2], reader]) {
       expect(await probe(name)).toHaveLength(0);
       expect(events.some((e) => e.type === 'transcriptItem' && e.role === 'tool' && e.toolStatus === 'completed')).toBe(true);
     }
+    expect(await probe('read_project_context')).toHaveLength(1);
+    expect(await probe(reader + '0')).toHaveLength(1);
+    expect(await probe(reader, 'run_command')).toHaveLength(1);
     expect(await probe('ask_agent')).toHaveLength(1);
     expect(await probe(published[2], 'run_command')).toHaveLength(1);
     expect(await probe(published[2].replace('ask_agent', 'start_agent'))).toHaveLength(1);
     await session.setPermissionMode!('ask');
+    expect(await probe(reader)).toMatchObject([{ headline: 'Run command: MCP Tool read_project_context' }]);
     expect(await probe(published[2])).toMatchObject([{ headline: 'Run command: MCP Tool ask_agent' }]);
   } finally {
     await session.close();
