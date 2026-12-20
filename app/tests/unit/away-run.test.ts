@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { protocolOf, readLine, readOutput } from '../../src/main/away-run';
+import { lastAcpUpdate, protocolOf, readLine, readOutput } from '../../src/main/away-run';
 import { detachedSpawn, leaveRun, peekRun, type RemoteRunner } from '../../src/main/util/detached';
 import { AcpAdapter } from '../../src/main/providers/acp';
 import { MockAdapter } from '../../src/main/providers/mock';
@@ -51,6 +51,14 @@ describe('reading a left run', () => {
     // A command that only mentions such a name is asked as usual.
     expect(readLine('acp', JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/request_permission', params: { toolCall: { title: 'Run python research_tool.py' }, options: [{ optionId: 'ok', name: 'Allow', kind: 'allow_once' }] } }))).toMatchObject({ kind: 'request' });
     expect(protocolOf('antigravity')).toBe('acp');
+  });
+
+  it('ACP: tells a step that only waits from a prompt already answered', () => {
+    const usage = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'usage_update' } } });
+    const answered = JSON.stringify({ jsonrpc: '2.0', result: { stopReason: 'end_turn' }, id: 8 });
+    expect(lastAcpUpdate([usage])).toBe('usage_update');
+    expect(lastAcpUpdate([usage, answered, ''])).toBe('ended');
+    expect(lastAcpUpdate([answered, usage])).toBe('usage_update');
   });
 });
 

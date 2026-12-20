@@ -243,6 +243,14 @@ function acpLine(m: Rec): AwayEvent | undefined {
  */
 export function lastAcpUpdate(lines: string[]): string | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
+    // Its prompt was answered after its last update: the turn is over ('ended'), it only waits for the next one.
+    if (lines[i].includes('"stopReason"') && !lines[i].includes('"method"')) {
+      try {
+        if (typeof rec(rec(JSON.parse(lines[i])).result).stopReason === 'string') return 'ended';
+      } catch {
+        // An unfinished line.
+      }
+    }
     if (!lines[i].includes('"session/update"')) continue;
     try {
       const m = rec(JSON.parse(lines[i]));

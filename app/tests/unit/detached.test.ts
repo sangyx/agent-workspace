@@ -77,6 +77,40 @@ describe.runIf(isPosix)('detached remote process', () => {
     expect(runs()).toEqual([]);
   }, 30_000);
 
+  it('sends input again when the connection that carried it went, and never twice', async () => {
+    // A connection that dies with what was written to it (the laptop went to sleep): the host never saw it.
+    let swallow = false;
+    const lossy: RemoteRunner = {
+      spawn(command) {
+        if (!swallow) return runner.spawn(command);
+        swallow = false;
+        const p = spawn('sh', ['-c', 'cat > /dev/null & sleep 0.6; exit 75'], { env, stdio: 'pipe' });
+        attachments.push(p);
+        return p;
+      },
+      run: runner.run,
+    };
+    const p = detachedSpawn(lossy, CLI, { backoff: [200] });
+    const c = collect(p);
+    p.stdin.write('a\n');
+    await c.until(/got:a\n/);
+    // Lost on the way: sent again on the next connection.
+    swallow = true;
+    drop();
+    await new Promise((r) => setTimeout(r, 300));
+    p.stdin.write('lost\n');
+    await c.until(/got:lost\n/);
+    // Arrived, then the connection went before the app knew: the host skips it when it comes again.
+    p.stdin.write('arrived\n');
+    await c.until(/got:arrived\n/);
+    drop();
+    p.stdin.write('next\n');
+    await c.until(/got:next\n/);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(c.out()).toBe('got:a\ngot:lost\ngot:arrived\ngot:next\n');
+    p.kill();
+  }, 30_000);
+
   it("passes the CLI's exit code and last words through", async () => {
     const p = detachedSpawn(runner, 'echo "no such folder" >&2; exit 3');
     let err = '';

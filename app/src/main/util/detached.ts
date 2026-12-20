@@ -45,6 +45,8 @@ export interface DetachedOptions {
 
 /** How an attachment says the CLI ended, and with what code (last line of its stderr). */
 const MARK = 'AMW_EXIT';
+/** How an attachment says how much input the host has taken in so far (first line of its stderr). */
+const HAVE = 'AMW_HAVE';
 /** The attachment's exit code when its connection ended (not the CLI). */
 const LOST = 75;
 /** ...and when the run's folder is gone (cleaned up, or the host was reset). */
@@ -135,14 +137,19 @@ function startScript(id: string, command: string, leaseMin: number): string {
     // their "alive" file (touched while connected or looked after), never by the folder's age: a run may go on for days.
     // Only clear dirs without `alive` if older than 10 min so concurrent starts never race.
     'mkdir -p "$B" && for r in "$B"/*/; do [ -d "$r" ] || continue; if { [ ! -e "$r/alive" ] && [ -n "$(find "$r" -maxdepth 0 -mmin +10 2>/dev/null)" ]; } || [ -n "$(find "$r/alive" -mmin +5760 2>/dev/null)" ]; then kill "$(cat "$r/pid" 2>/dev/null)" "$(cat "$r/keeper" 2>/dev/null)" 2>/dev/null; rm -rf "$r"; fi; done 2>/dev/null',
-    'mkdir "$D" && mkfifo "$D/in" && : > "$D/out" && touch "$D/alive" || exit 70',
+    'mkdir "$D" && mkfifo "$D/in" && : > "$D/out" && : > "$D/inlog" && touch "$D/alive" || exit 70',
     `cat > "$D/run.sh" <<'${eof}'\n${run}\n${eof}`,
     'nohup sh "$D/run.sh" "$D" </dev/null >/dev/null 2>&1 &',
     'echo started',
   ].join('\n');
 }
 
-function attachScript(id: string, offset: number, input: boolean): string {
+/**
+ * `inFrom`: where in the run's input (bytes the host has taken in all, kept count of in `inlog`) the input we send
+ * again starts; -1 when we know nothing of it yet (a run taken up). What the host already has is skipped, so input
+ * that was on its way when a connection went is sent again without reaching the CLI twice.
+ */
+function attachScript(id: string, offset: number, input: boolean, inFrom = -1): string {
   return [
     `D=${BASE}/${id}`,
     `cd "$D" 2>/dev/null || exit ${GONE}`,
@@ -153,7 +160,14 @@ function attachScript(id: string, offset: number, input: boolean): string {
     'touch alive',
     `tail -c +${offset + 1} -f out & t=$!`,
     // With input: forwarded into the pipe. Without (the caller ended it): only the rest of the output.
-    input ? 'cat <&3 > in & c=$!; echo "$t $c" > conn' : 'c=$t; echo "$t" > conn',
+    ...(input
+      ? [
+          'have=$(wc -c < inlog 2>/dev/null); have=$((${have:-0} + 0))',
+          `printf '${HAVE} %s\\n' "$have" >&4`,
+          `skip=$((have - (${inFrom}))); [ ${inFrom} -lt 0 ] && skip=0; [ "$skip" -lt 0 ] && skip=0`,
+          '{ [ "$skip" -gt 0 ] && dd bs=1 count="$skip" of=/dev/null 2>/dev/null; cat; } <&3 | tee -a inlog > in & c=$!; echo "$t $c" > conn',
+        ]
+      : ['c=$t; echo "$t" > conn']),
     // Until the CLI ends, or our side goes (its stdin closes: cat ends; or tail cannot write), or the CLI is
     // gone without a word (killed outright, the host restarted): nothing will write its exit code then.
     'alive() { [ ! -f pid ] || kill -0 "$(cat pid)" 2>/dev/null; }',
@@ -199,8 +213,48 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
   /** Sees each piece of output passed on (set below). */
   let noteOut: (d: Buffer | string) => void = () => {};
   let attachment: ChildProcessWithoutNullStreams | null = null;
-  /** Input while no connection is up: sent when one is. */
-  let queue: Buffer[] = [];
+  /**
+   * Input not yet known to have reached the host: sent again with each new connection (one that goes may lose
+   * what was on its way), and let go of once the host's count says it has it. `inBase`: the host's count where our
+   * input starts (unknown for a run taken up, until its first connection says).
+   */
+  let inFlight: Buffer[] = [];
+  let confirmed = 0;
+  let inBase: number | null = adopt ? null : 0;
+  const settleInput = (have: number) => {
+    if (inBase === null) inBase = have - confirmed;
+    let drop = have - inBase - confirmed;
+    while (drop > 0 && inFlight.length) {
+      const b = inFlight[0];
+      if (b.length <= drop) {
+        inFlight.shift();
+        drop -= b.length;
+        confirmed += b.length;
+      } else {
+        inFlight[0] = b.subarray(drop);
+        confirmed += drop;
+        drop = 0;
+      }
+    }
+  };
+  // Once written, the host's count is asked for (shortly after, once for a burst), so `inFlight` stays small.
+  let checkTimer: NodeJS.Timeout | null = null;
+  const checkSoon = () => {
+    if (checkTimer || ended) return;
+    checkTimer = setTimeout(() => {
+      checkTimer = null;
+      if (ended || !inFlight.length || inBase === null) return;
+      void runner
+        .run(`wc -c < ${BASE}/${id}/inlog 2>/dev/null`, 15_000)
+        .then((r) => {
+          const have = Number(r.stdout.trim());
+          if (r.code === 0 && Number.isFinite(have)) settleInput(have);
+          if (inFlight.length) checkSoon();
+        })
+        .catch(() => checkSoon());
+    }, 2000);
+    checkTimer.unref?.();
+  };
   let ended = false;
   let lostSince = 0;
   /** The caller ended our stdin: the connection that carried it is closed, and the next one only reads. */
@@ -213,6 +267,7 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
     if (ended) return;
     ended = true;
     if (retry) clearTimeout(retry);
+    if (checkTimer) clearTimeout(checkTimer);
     proc.exitCode = code;
     proc.signalCode = signal;
     stdout.end();
@@ -226,7 +281,7 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
 
   const attach = () => {
     if (ended) return;
-    const a = runner.spawn(attachScript(id, received, !inputEnded));
+    const a = runner.spawn(attachScript(id, received, !inputEnded, inBase === null ? -1 : inBase + confirmed));
     attachment = a;
     a.stdout.on('data', (d: Buffer) => {
       if (ended) return;
@@ -236,12 +291,22 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
     });
     // Kept, not streamed: ssh's notices about a connection we will open again, or the CLI's last words.
     let errText = '';
-    a.stderr.on('data', (d: Buffer) => (errText = (errText + d.toString()).slice(-8000)));
+    let told = false;
+    a.stderr.on('data', (d: Buffer) => {
+      errText = (errText + d.toString()).slice(-8000);
+      if (told) return;
+      const m = new RegExp(`(?:^|\\n)${HAVE} (\\d+)\\n`).exec(errText);
+      if (!m) return;
+      told = true;
+      errText = errText.slice(0, m.index) + errText.slice(m.index + m[0].length);
+      settleInput(Number(m[1]));
+      if (inFlight.length) checkSoon();
+    });
     a.stdin.on('error', () => {});
-    for (const b of queue) a.stdin.write(b);
-    queue = [];
+    // Everything not known to have arrived: the host skips what it already has.
+    if (!inputEnded) for (const b of inFlight) a.stdin.write(b);
     // Back once an attachment holds (a failed connection ends within moments).
-    const held = setTimeout(() => {
+    const holds = setTimeout(() => {
       if (attachment !== a || !lostSince) return;
       lostSince = 0;
       tries = 0;
@@ -249,7 +314,7 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
     }, 2000);
     a.on('error', () => {});
     a.on('close', (code) => {
-      clearTimeout(held);
+      clearTimeout(holds);
       if (attachment === a) attachment = null;
       if (ended) return;
       if (proc.killed) return finish(null, 'SIGTERM');
@@ -294,8 +359,9 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
   stdin.on('data', (d: Buffer) => {
     if (left) return;
     noteAnswer(d);
+    inFlight.push(d);
     if (attachment && attachment.stdin.writable) attachment.stdin.write(d);
-    else queue.push(d);
+    checkSoon();
   });
   // The caller is done with it (end of input): the keeper lets go, the CLI reads EOF and ends on its own.
   // Every writer has to let go of the pipe for the CLI to see EOF: the keeper, and the connection's cat.
@@ -340,7 +406,8 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
       left = true;
       ended = true;
       if (retry) clearTimeout(retry);
-      queue = [];
+      if (checkTimer) clearTimeout(checkTimer);
+      inFlight = [];
       attachment?.kill('SIGTERM');
     },
   });

@@ -73,6 +73,8 @@ export class AcpConnection {
   onNotification: (method: string, params: Rec) => void = () => {};
   onRequest: (id: string | number, method: string, params: Rec) => void = () => {};
   onExit: (reason: string) => void = () => {};
+  /** A prompt that someone else sent (before a CLI was taken up) was answered: the turn it held is over. */
+  onStrayStop: (stopReason: string) => void = () => {};
   private stderrTail = '';
 
   /** Lets go of a CLI running on a host without stopping it (detached runs only). */
@@ -198,7 +200,11 @@ export class AcpConnection {
     const id = msg.id;
     if (!method && (typeof id === 'number' || typeof id === 'string')) {
       const p = this.pending.get(Number(id));
-      if (!p) return;
+      if (!p) {
+        const stop = rec(msg.result).stopReason;
+        if (typeof stop === 'string') this.onStrayStop(stop);
+        return;
+      }
       this.pending.delete(Number(id));
       clearTimeout(p.timer);
       if (msg.error) {
@@ -943,6 +949,11 @@ class AcpSession implements ProviderSession {
     };
     conn.onRequest = (id, method, p) => this.request(id, method, p);
     conn.onExit = (reason) => this.exited(reason);
+    // Taken up as it ran: the prompt left open in it ends; whatever it did on its own since then ends with it.
+    conn.onStrayStop = () => {
+      this.tookUp = false;
+      if (this.working && this.background) this.finishTurn({ stopReason: 'end_turn' });
+    };
     try {
       const init = rec(
         await conn.rpc('initialize', {

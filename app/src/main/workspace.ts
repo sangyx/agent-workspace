@@ -883,7 +883,7 @@ export class Workspace {
     // Antigravity keeps its prompt open while a command it started runs in the background or a check of its own is
     // due: that turn has no end to wait for. Once it only waits (a model step closed, nothing since the last look),
     // its CLI is taken up as it runs, so the conversation goes on and what it started keeps going.
-    if (task.provider === 'antigravity' && !away.noAdopt && !away.byRuntime && !away.pending?.length && away.last === 'usage_update' && !state.output) return void this.adoptAway(taskId);
+    if (task.provider === 'antigravity' && !away.noAdopt && !away.byRuntime && !away.pending?.length && (away.last === 'usage_update' || away.last === 'ended') && !state.output) return void this.adoptAway(taskId);
     this.store.save();
     this.changed();
     again(this.opts.awayPollMs ?? 10_000);
