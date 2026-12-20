@@ -214,6 +214,8 @@ export interface AcpAdapterOptions {
   stallMs?: number;
   /** Silence that ends a round the agent started by itself (default 15 s). */
   idleMs?: number;
+  /** How long Antigravity is quiet after a model step before a kept message is sent as the next prompt (4 s by default). */
+  handoverMs?: number;
   /** How long reopening a saved conversation may take (default three minutes). */
   openMs?: number;
 }
@@ -871,6 +873,11 @@ class AcpSession implements ProviderSession {
   private quietTimer?: NodeJS.Timeout;
   private watch?: NodeJS.Timeout;
   private lastUpdateAt = 0;
+  /** The kind of the last update (Antigravity's handover looks for a finished model step). */
+  private lastUpdateKind = '';
+  /** Counts the prompts sent: the answer to one that is no longer the turn under way is ignored. */
+  private turnSeq = 0;
+  private handoverTimer?: NodeJS.Timeout;
   private stallSaid = false;
   /** When a turn last ended by being stopped. */
   private stoppedAt = 0;
@@ -1177,6 +1184,7 @@ class AcpSession implements ProviderSession {
     if (this.working) {
       // ACP has no steering: kept, and sent as the next prompt the moment this turn ends.
       this.queue.push({ id: opts?.steerId ?? randomUUID(), blocks });
+      this.armHandover();
       return 'steer';
     }
     this.startTurn(blocks);
@@ -1194,6 +1202,9 @@ class AcpSession implements ProviderSession {
     const conn = this.conn;
     if (!conn || conn.closed || !this.sessionId) return;
     this.working = true;
+    const seq = ++this.turnSeq;
+    // The step that ended the turn before this one says nothing about this one.
+    this.lastUpdateKind = '';
     this.interruptRequested = false;
     this.lastAgentText = '';
     this.retried = false;
@@ -1208,9 +1219,31 @@ class AcpSession implements ProviderSession {
     if (due) this.instructionsDue = undefined;
     this.applyEffort(this.args.effort ?? this.args.reasoningEffort ?? undefined)
       .then(() => conn.rpc('session/prompt', { sessionId: this.sessionId, prompt }, 0)).then(
-      (r) => this.finishTurn(rec(r)),
-      (error: unknown) => this.finishTurn(undefined, error),
+      (r) => { if (seq === this.turnSeq) this.finishTurn(rec(r)); },
+      (error: unknown) => { if (seq === this.turnSeq) this.finishTurn(undefined, error); },
     );
+  }
+
+  /**
+   * Antigravity leaves a prompt unanswered while it waits: for a command it asked to be told about, or for a
+   * schedule of its own. That can be hours, and a message kept for the turn's end would wait as long. A new
+   * prompt loses nothing there: it ends the open one normally, what runs keeps running, and the agent goes back
+   * to its work when it is told. So once its model has finished a step and it has gone quiet, the turn is
+   * ended here and what was kept goes as the next prompt.
+   */
+  private armHandover(): void {
+    if (this.provider !== 'antigravity' || this.handoverTimer) return;
+    this.handoverTimer = setInterval(() => {
+      if (!this.working || this.background || !this.queue.length || this.closed) return this.disarmHandover();
+      if (this.requests.size || this.interruptRequested) return;
+      if (this.lastUpdateKind !== 'usage_update' || Date.now() - this.lastUpdateAt < (this.adapter.opts.handoverMs ?? 4000)) return;
+      this.finishTurn({ stopReason: 'end_turn' });
+    }, 500);
+  }
+
+  private disarmHandover(): void {
+    clearInterval(this.handoverTimer);
+    this.handoverTimer = undefined;
   }
 
   /**
@@ -1279,6 +1312,7 @@ class AcpSession implements ProviderSession {
   private stopTimers(): void {
     clearTimeout(this.quietTimer);
     clearInterval(this.watch);
+    this.disarmHandover();
     this.quietTimer = undefined;
     this.watch = undefined;
   }
@@ -1629,6 +1663,7 @@ class AcpSession implements ProviderSession {
     const kind = str(u.sessionUpdate);
     if (!this.replaying) {
       this.lastUpdateAt = Date.now();
+      this.lastUpdateKind = kind;
       this.stallSaid = false;
       if (!this.working && !this.historyOnly && this.startsRound(kind, u)) this.beginBackground();
       if (this.background) this.armQuiet();

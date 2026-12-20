@@ -184,6 +184,14 @@ async function prompt(s, text) {
     await stream(s, 'agent_message_chunk', `Side answer: I know ${copied || own} earlier prompts.`, `m-${n}`);
     return 'end_turn';
   }
+  if (user.includes('agy-wait')) {
+    // As Antigravity does while it waits for a command or a schedule of its own: the step is over, the prompt stays
+    // open, and the next prompt ends it normally.
+    await stream(s, 'agent_message_chunk', 'Started in the background.', `m-${n}`);
+    update(s, { sessionUpdate: 'usage_update', used: 10, size: 100 });
+    await new Promise((resolve) => { s.waiting = resolve; });
+    return 'end_turn';
+  }
   if (/\bfail\b/.test(user)) throw { code: -32603, message: 'Model exploded' };
   if (/\bauth\b/.test(user)) throw { code: -32000, message: 'Authentication required' };
   const peer = user.match(/peer-probe (\w+) (\w+)/);
@@ -440,6 +448,7 @@ async function handle(msg) {
       const s = session(p.sessionId);
       if (!s) return fail(-32002, 'Session not found');
       s.cancelled = false;
+      if (s.waiting) { const end = s.waiting; s.waiting = undefined; end(); }
       const text = (p.prompt ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
       try {
         const stopReason = await prompt(s, text);

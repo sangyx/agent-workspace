@@ -57,3 +57,34 @@ it('lists models before any agent has started, without sending a prompt', async 
   expect(models.map((m) => m.id)).toEqual(expect.arrayContaining(['fake-small', 'fake-large']));
   expect(logged().some((m) => m.method === 'session/prompt')).toBe(false);
 });
+
+it('sends a message at once when the agent only waits on background work, and keeps it for a turn that is busy', async () => {
+  const adapter = new AcpAdapter(antigravity, { command: ['node', FAKE], handoverMs: 150 });
+  const cwd = mkdtempSync(join(tmpdir(), 'amw-agy-acp-work-'));
+  const events: ProviderEvent[] = [];
+  const s = adapter.createSession({ cwd, title: 'waiting', permissionMode: 'auto' }, (e) => events.push(e));
+  open.push(s);
+  await s.start();
+  const prompts = () => logged().filter((m) => m.method === 'session/prompt').length;
+  const completed = () => events.filter((e) => e.type === 'turnCompleted');
+
+  // The agent started a job, said so, and now waits on it: its prompt stays open.
+  await s.send('agy-wait: start the cache job');
+  await until(() => events.some((e) => e.type === 'usage'));
+  expect(completed()).toHaveLength(0);
+  // A message now is kept at first (ACP has no steering)...
+  expect(await s.send('hello there', { steerId: 'kept' })).toBe('steer');
+  // ...and goes as the next prompt once the agent has been quiet: the waiting turn ends normally.
+  await until(() => completed().length === 2);
+  expect(completed().map((e) => e.type === 'turnCompleted' && e.status)).toEqual(['completed', 'completed']);
+  expect(events.some((e) => e.type === 'steerConsumed' && e.steerId === 'kept')).toBe(true);
+  expect(prompts()).toBe(2);
+
+  // While the model is still working (no finished step, no quiet), a message waits for the turn's end as before.
+  const before = completed().length;
+  await s.send('silent');
+  expect(await s.send('again')).toBe('steer');
+  await new Promise((r) => setTimeout(r, 600));
+  expect(completed().length).toBe(before);
+  await until(() => completed().length === before + 2);
+});
