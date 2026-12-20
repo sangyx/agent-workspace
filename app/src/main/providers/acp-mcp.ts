@@ -8,6 +8,7 @@ import { createServer, type Server } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import type { BridgePin } from '../../shared/types';
 import type { WorkspaceTool } from '../main-agent';
 
 /** The MCP server's name: CLIs prefix its tools with it (OpenCode: `workspace_create_agent`). */
@@ -90,11 +91,13 @@ export interface McpBridge {
   /** Names the CLI may give these tools (bare, or prefixed with the server's name). */
   owns(name: string): boolean;
   close(): void;
+  /** On a host: where its tunnel ends there and what it answers to, to serve the same CLI again later. */
+  pin?: BridgePin;
 }
 
-/** Serves `tools` over 127.0.0.1 with a random token: what a bridge forwards to. */
-async function serveTools(tools: WorkspaceTool[]): Promise<{ port: number; token: string; owns: (name: string) => boolean; close: () => void }> {
-  const token = randomBytes(24).toString('hex');
+/** Serves `tools` over 127.0.0.1 with a random token: what a bridge forwards to. (`again`: the token and port it had before.) */
+async function serveTools(tools: WorkspaceTool[], again?: { port: number; token: string }): Promise<{ port: number; token: string; owns: (name: string) => boolean; close: () => void }> {
+  const token = again?.token ?? randomBytes(24).toString('hex');
   const listed = tools.map((t) => ({ name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.schema) }));
   const http: Server = createServer((req, res) => {
     const reply = (code: number, body: unknown) => {
@@ -122,10 +125,17 @@ async function serveTools(tools: WorkspaceTool[]): Promise<{ port: number; token
       }
     });
   });
-  await new Promise<void>((resolve, reject) => {
-    http.once('error', reject);
-    http.listen(0, '127.0.0.1', () => resolve());
-  });
+  const listen = (port: number) =>
+    new Promise<void>((resolve, reject) => {
+      http.once('error', reject);
+      http.listen(port, '127.0.0.1', () => {
+        http.off('error', reject);
+        resolve();
+      });
+    });
+  // The port it had, when free (the tunnel may still lead to it); any other otherwise.
+  if (again) await listen(again.port).catch(() => listen(0));
+  else await listen(0);
   const port = (http.address() as { port: number }).port;
   const names = new Set(tools.map((t) => t.name));
   return {
@@ -248,16 +258,17 @@ export const PY_BRIDGE_FILE = `mcp-bridge-${createHash('sha256').update(PY_BRIDG
  * Tools served here to a CLI on `host`: the Python bridge is put there (content-addressed, in
  * ~/.agent-workspace/bin), and reaches this process through a tunnel on the shared SSH connection.
  */
-export async function startRemoteBridge(host: string, tools: WorkspaceTool[], name: string, taskId?: string): Promise<McpBridge> {
+export async function startRemoteBridge(host: string, tools: WorkspaceTool[], name: string, taskId?: string, again?: BridgePin): Promise<McpBridge> {
   const { sshForward, sshRunInput, sshError } = await import('../util/ssh');
-  const served = await serveTools(tools);
+  const served = await serveTools(tools, again && { port: again.localPort, token: again.token });
   try {
     const file = PY_BRIDGE_FILE;
     const put = await sshRunInput(host, `d="$HOME/.agent-workspace/bin"; mkdir -p "$d" && chmod 700 "$d" && cat > "$d/${file}" && echo "$d/${file}"`, Buffer.from(PY_BRIDGE));
     if (put.code !== 0) throw new Error(sshError(host, put.stderr));
     const path = put.stdout.trim().split('\n').pop()!;
-    const tunnel = await sshForward(host, served.port);
+    const tunnel = await sshForward(host, served.port, again && { remotePort: again.remotePort, localPort: again.localPort });
     return {
+      pin: { localPort: served.port, remotePort: tunnel.remotePort, token: served.token },
       server: {
         name,
         command: 'python3',
@@ -287,6 +298,6 @@ export function toolsNote(names: string[]): string {
 }
 
 // Peer calls always return to the desktop. Never fall back to a research runtime on the host.
-export function startPeerBridge(tools: WorkspaceTool[], host?: string): Promise<McpBridge> {
-  return host ? startRemoteBridge(host, tools, 'agents') : startMcpBridge(tools, { name: 'agents' });
+export function startPeerBridge(tools: WorkspaceTool[], host?: string, again?: BridgePin): Promise<McpBridge> {
+  return host ? startRemoteBridge(host, tools, 'agents', undefined, again) : startMcpBridge(tools, { name: 'agents' });
 }

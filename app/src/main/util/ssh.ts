@@ -116,14 +116,17 @@ export function sshRunner(host: string): import('./detached').RemoteRunner {
  * A tunnel from `host` back to this computer's 127.0.0.1:`localPort`, on the shared connection: a port there
  * (picked by sshd, on its loopback) that reaches the port here. For tools served here to a CLI running there.
  */
-export async function sshForward(host: string, localPort: number): Promise<{ remotePort: number; cancel: () => void }> {
+/** `again`: the port on the host a tunnel had before (and the local one it led to), to open it there once more. */
+export async function sshForward(host: string, localPort: number, again?: { remotePort: number; localPort: number }): Promise<{ remotePort: number; cancel: () => void }> {
   if (!HOST_RE.test(host)) throw new Error(`Not a usable SSH host alias: ${host}`);
   // The shared connection first: forwards are added to it.
   const up = await sshRun(host, 'true');
   if (up.code !== 0) throw new Error(sshError(host, up.stderr));
   const ctl = (op: string, spec: string) => run('ssh', [...baseOptions(false), '-O', op, '-R', spec, '--', host], childEnv(), 20_000);
-  const r = await ctl('forward', `0:127.0.0.1:${localPort}`);
-  const remotePort = Number(r.stdout.trim().split('\n').pop());
+  // (The earlier tunnel may still be on the shared connection: let go first.)
+  if (again) await ctl('cancel', `${again.remotePort}:127.0.0.1:${again.localPort}`).catch(() => undefined);
+  const r = await ctl('forward', `${again?.remotePort ?? 0}:127.0.0.1:${localPort}`);
+  const remotePort = again ? again.remotePort : Number(r.stdout.trim().split('\n').pop());
   if (r.code !== 0 || !remotePort) throw new Error(`Could not open a tunnel from ${host}: ${r.stderr.trim() || 'no port given'}`);
   return { remotePort, cancel: () => void ctl('cancel', `${remotePort}:127.0.0.1:${localPort}`) };
 }

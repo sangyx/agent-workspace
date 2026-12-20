@@ -237,6 +237,24 @@ function acpLine(m: Rec): AwayEvent | undefined {
 }
 
 /**
+ * ACP: the kind of the last session update in these lines of a run's output (undefined: none among them).
+ * `usage_update` closes a model step: with nothing after it, the agent only waits (on its own schedule, or on
+ * a command it runs in the background) while its prompt stays open.
+ */
+export function lastAcpUpdate(lines: string[]): string | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"session/update"')) continue;
+    try {
+      const m = rec(JSON.parse(lines[i]));
+      if (str(m.method) === 'session/update') return str(rec(rec(m.params).update).sessionUpdate) || undefined;
+    } catch {
+      // An unfinished line.
+    }
+  }
+  return undefined;
+}
+
+/**
  * Reads a run's new output: the events it holds, in order, and what is left of an unfinished last line
  * (kept for the next read).
  */

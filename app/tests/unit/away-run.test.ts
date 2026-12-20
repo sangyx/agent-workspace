@@ -2,13 +2,15 @@
 // to the user and answered in the run, and the turn's end noticed. The host is a local shell here.
 import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { protocolOf, readLine, readOutput } from '../../src/main/away-run';
 import { detachedSpawn, leaveRun, peekRun, type RemoteRunner } from '../../src/main/util/detached';
+import { AcpAdapter } from '../../src/main/providers/acp';
 import { MockAdapter } from '../../src/main/providers/mock';
+import { acpAgent } from '../../src/shared/acp-agents';
 import { Workspace } from '../../src/main/workspace';
 
 describe('reading a left run', () => {
@@ -189,4 +191,107 @@ describe('an agent left working on its host while the app was closed', () => {
       await ws.shutdown();
     }
   }, 30_000);
+});
+
+describe.runIf(isPosix)('an Antigravity agent left waiting on work it started in the background', () => {
+  it('is taken up as it runs when the app is back: a message kept meanwhile reaches the same CLI, and nothing is stopped or reloaded', async () => {
+    const FAKE = join(__dirname, '../fixtures/fake-acp-agent.mjs');
+    const dataDir = mkdtempSync(join(tmpdir(), 'amw-away-data-'));
+    const logFile = join(dataDir, 'acp-log.jsonl');
+    process.env.FAKE_ACP_DIR = join(dataDir, 'acp-store');
+    process.env.FAKE_ACP_LOG = logFile;
+    const agentEnv = { ...env, FAKE_ACP_DIR: process.env.FAKE_ACP_DIR, FAKE_ACP_LOG: logFile };
+    const agentRunner: RemoteRunner = {
+      spawn: (command) => spawn('sh', ['-c', command], { env: agentEnv, stdio: 'pipe' }),
+      run: (command) =>
+        new Promise((resolve) => {
+          // Never the real CLI on this computer (its quota check would ask to sign in).
+          if (/'agy'/.test(command)) return resolve({ code: 1, stdout: '', stderr: '' });
+          const c = spawn('sh', ['-c', command], { env: agentEnv, stdio: 'pipe' });
+          let stdout = '';
+          let stderr = '';
+          c.stdout.on('data', (d) => (stdout += d));
+          c.stderr.on('data', (d) => (stderr += d));
+          c.on('close', (code) => resolve({ code: code ?? 255, stdout, stderr }));
+        }),
+    };
+    const adapter = () => new AcpAdapter(acpAgent('antigravity')!, { command: ['node', FAKE], handoverMs: 150, runner: () => agentRunner });
+    const repo = mkdtempSync(join(tmpdir(), 'amw-away-repo-'));
+    writeFileSync(join(repo, 'README.md'), 'x');
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    // Its CLI on the host: it started a job, said so, and waits on it with its prompt open; then the app quit.
+    const before: Array<{ type: string }> = [];
+    const s1 = adapter().createSession({ cwd: repo, host: 'testhost', title: 'left', permissionMode: 'auto' }, (e) => before.push(e));
+    await s1.start();
+    await s1.send('agy-wait: start the cache job');
+    const waitFor = async (pred: () => unknown, ms = 15_000) => {
+      const end = Date.now() + ms;
+      while (!pred()) {
+        if (Date.now() > end) throw new Error('timed out');
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
+    await waitFor(() => before.some((e) => e.type === 'usage'));
+    const native = s1.nativeSessionId()!;
+    const run = s1.leave!()!;
+
+    const first = new Workspace({ dataDir, adapters: { mock: new MockAdapter(join(dataDir, 'mock'), 5), antigravity: adapter() }, backgroundModel: async () => '' });
+    const p = await first.addProject(repo);
+    const t = await first.createTask({ projectId: p.projectId, provider: 'mock', isolate: false });
+    const data = (first as unknown as { store: { data: { tasks: Array<Record<string, unknown>>; sessions: Array<Record<string, unknown>> } } }).store.data;
+    const stored = data.tasks.find((x) => x.taskId === t.taskId)!;
+    await first.shutdown();
+    data.sessions.push({ localId: 's-left', taskId: t.taskId, provider: 'antigravity', nativeSessionId: native, cwd: repo, integrationMode: 'managed', createdAt: new Date().toISOString() });
+    // (As a version before this one left it: no word of its last update, nor of how far the app had read.)
+    Object.assign(stored, { provider: 'antigravity', host: 'testhost', status: 'running', sessionLocalId: 's-left', awayRun: { host: 'testhost', runId: run.runId, offset: run.offset, protocol: 'acp', since: new Date().toISOString() } });
+    (first as unknown as { store: { save(): void; flush(): void } }).store.save();
+    (first as unknown as { store: { flush(): void } }).store.flush();
+
+    const ws = new Workspace({ dataDir, adapters: { mock: new MockAdapter(join(dataDir, 'mock'), 5), antigravity: adapter() }, backgroundModel: async () => '', remoteRunner: () => agentRunner, awayPollMs: 200 });
+    try {
+      // Said while it is still away: kept.
+      await ws.send(t.taskId, 'Can the next job start now?', 'text');
+      expect(ws.transcript(t.taskId).some((i) => /Will be sent when/.test(i.text))).toBe(true);
+      await waitFor(() => ws.transcript(t.taskId).some((i) => i.role === 'system' && /Connected again to .* on testhost; what it started there keeps running/.test(i.text)));
+      expect(ws.snapshot().tasks.find((x) => x.taskId === t.taskId)!.awayRun).toBeUndefined();
+      // The kept message went to it, and it answered.
+      await waitFor(() => ws.transcript(t.taskId).some((i) => i.role === 'user' && i.text === 'Can the next job start now?'));
+      await waitFor(() => ws.transcript(t.taskId).some((i) => i.role === 'assistant' && !!i.text));
+      const log = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { method?: string });
+      expect(log.filter((m) => m.method === 'session/new')).toHaveLength(1);
+      expect(log.some((m) => m.method === 'session/load' || m.method === 'session/resume')).toBe(false);
+      expect(log.filter((m) => m.method === 'session/prompt')).toHaveLength(2);
+      // The run on the host was neither stopped nor removed.
+      expect((await peekRun(agentRunner, run.runId, 0)).gone).toBe(false);
+      expect((await peekRun(agentRunner, run.runId, 0)).exit).toBeNull();
+
+      // It starts another job and waits on it; the app is closed and opened again, and then closed once more
+      // before anything is said: each time its CLI is left running, since its open prompt holds that work.
+      const systemLines = (w: Workspace) => w.transcript(t.taskId).filter((i) => i.role === 'system' && /Connected again to/.test(i.text)).length;
+      await ws.send(t.taskId, 'agy-wait: start the second job', 'text');
+      await waitFor(() => ws.transcript(t.taskId).filter((i) => i.role === 'assistant' && /Started in the background/.test(i.text)).length >= 1);
+      await new Promise((r) => setTimeout(r, 300));
+      await ws.shutdown();
+      const left = (w: Workspace) => (w as unknown as { store: { data: { tasks: Array<{ taskId: string; awayRun?: { runId: string; from?: number; last?: string; bridges?: unknown } }> } } }).store.data.tasks.find((x) => x.taskId === t.taskId)!.awayRun;
+      expect(left(ws)).toMatchObject({ runId: run.runId, last: 'usage_update' });
+      expect(left(ws)!.from).toBeGreaterThan(0);
+      expect(left(ws)!.bridges).toBeDefined();
+      const again = new Workspace({ dataDir, adapters: { mock: new MockAdapter(join(dataDir, 'mock'), 5), antigravity: adapter() }, backgroundModel: async () => '', remoteRunner: () => agentRunner, awayPollMs: 200 });
+      await waitFor(() => systemLines(again) === 2);
+      // (Its tools were served again as its CLI knows them: no word of tools being offline this time.)
+      expect(again.transcript(t.taskId).filter((i) => /are offline until it is reconnected/.test(i.text))).toHaveLength(1);
+      await again.shutdown();
+      expect(left(again)).toMatchObject({ runId: run.runId });
+      expect((await peekRun(agentRunner, run.runId, 0)).exit).toBeNull();
+      const all = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { method?: string });
+      expect(all.filter((m) => m.method === 'session/new')).toHaveLength(1);
+      expect(all.some((m) => m.method === 'session/load' || m.method === 'session/resume')).toBe(false);
+    } finally {
+      await ws.shutdown().catch(() => {});
+      const { stopRun } = await import('../../src/main/util/detached');
+      await stopRun(agentRunner, run.runId);
+      delete process.env.FAKE_ACP_LOG;
+      delete process.env.FAKE_ACP_DIR;
+    }
+  }, 60_000);
 });

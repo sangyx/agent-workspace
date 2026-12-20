@@ -38,7 +38,7 @@ import type { ModelOption,
   ToolCallInfo,
   TranscriptItem,
   TransientKind,
-  WorkspaceSnapshot, BtwEntry, ImageRef, AgentStatus, TaskUsage, ProviderLimits, LimitWindow } from '../shared/types';
+  WorkspaceSnapshot, BtwEntry, ImageRef, AgentStatus, TaskUsage, ProviderLimits, LimitWindow, LeftBridges } from '../shared/types';
 import { accountKey, NATIVE_PROVIDERS, CODING_PROVIDERS, commandsFor, commandsKey, findSlashCommand, type CodingProvider, type UpdateState } from '../shared/types';
 import { acpAgent, isAcpProvider } from '../shared/acp-agents';
 import { clipOutput, type FileDiff } from '../shared/content';
@@ -87,7 +87,7 @@ import { chapterDue, chapterStart, IDLE_NEW } from '../shared/chapters';
 import { browsePath, matchFiles, mentionText, splitMentions, type FileMatch } from '../shared/file-match';
 import { agentRefName, findAgentIn } from '../shared/agent-ref';
 import { peekRun, runAnswered, stopRun, writeRun, type RemoteRunner } from './util/detached';
-import { protocolOf, readLine, readOutput } from './away-run';
+import { lastAcpUpdate, protocolOf, readLine, readOutput } from './away-run';
 import { HEALTH_DEFAULTS, judgeAgent, leadReport, type AgentLook, type HealthConfig, type HealthFinding, type HealthKind } from '../shared/research-health';
 import type { WatchFile } from '../runtime/research-runtime';
 import { clearRuntimeState, ensureBridge, hostRuntimeDir, hostRuntimeTools, ensureRuntimeAt, linkRuntime, readHealth, runtimeBundle, takeRuntimeState, writeWatch, type RuntimeLink } from './research-watch';
@@ -332,7 +332,7 @@ export class Workspace {
     const cutoff = Date.now() - idleMs;
     for (const [taskId, live] of [...this.live]) {
       const t = this.findTask(taskId);
-      if (!t || t === this.store.data.mainAgent || live.turnActive || this.connecting.has(taskId) || this.hasOpenNative(taskId)) continue;
+      if (!t || t === this.store.data.mainAgent || live.turnActive || this.connecting.has(taskId) || this.hasOpenNative(taskId) || live.session.holdsWork?.()) continue;
       if (['running', 'starting'].includes(t.status) || t.retry) continue;
       if (!(t.researchAgent || t.researchManager || this.researchPlace(t))) continue;
       if (Date.parse(t.updatedAt) > cutoff || (live.lastUsed ?? 0) > cutoff) continue;
@@ -768,7 +768,7 @@ export class Workspace {
    */
   private leaveRunning(taskId: string, l: LiveSession, idle = false): boolean {
     const task = this.findTask(taskId);
-    if (!task?.host || task === this.store.data.mainAgent || !(idle || l.turnActive || this.hasOpenNative(taskId)) || !l.session.leave) return false;
+    if (!task?.host || task === this.store.data.mainAgent || !(idle || l.turnActive || this.hasOpenNative(taskId) || l.session.holdsWork?.()) || !l.session.leave) return false;
     const protocol = protocolOf(task.provider);
     if (!protocol) return false;
     const run = l.session.leave();
@@ -779,7 +779,8 @@ export class Workspace {
       const ev = readLine(protocol, line);
       if (ev?.kind === 'request' && !run.answered.includes(ev.request.key.slice(ev.request.key.indexOf(':') + 1)) && !pending.some((x) => x.key === ev.request.key)) pending.push({ key: ev.request.key, line });
     }
-    task.awayRun = { host: task.host, runId: run.runId, offset: run.offset, protocol, since: now(), ...(pending.length ? { pending } : {}), ...(idle && !l.turnActive ? { idle: true } : {}) };
+    const last = protocol === 'acp' ? lastAcpUpdate(run.recent) : undefined;
+    task.awayRun = { host: task.host, runId: run.runId, offset: run.offset, from: run.offset, protocol, since: now(), ...(pending.length ? { pending } : {}), ...(idle && !l.turnActive ? { idle: true } : {}), ...(last ? { last } : {}), ...(run.bridges ? { bridges: run.bridges } : {}) };
     if (task.awayRun.idle) {
       // Between turns: nothing to show; picked up quietly when the app is back (unless it was given a turn).
       this.store.save();
@@ -840,6 +841,12 @@ export class Workspace {
     }
     if (task.awayRun !== away) return;
     if (state.gone) return void this.finishAway(taskId, 'gone');
+    if (away.protocol === 'acp' && !away.noAdopt && !away.byRuntime) {
+      // (A run left by an earlier version says nothing of its last update: read from the end of its output, once.)
+      const lines = state.output ? ((away.carry ?? '') + state.output).split('\n') : away.last === undefined ? (await peekRun(this.runnerFor(away.host), away.runId, Math.max(0, away.offset - 16_000)).catch(() => ({ output: '' }))).output.split('\n') : [];
+      if (task.awayRun !== away) return;
+      away.last = lastAcpUpdate(lines) ?? away.last ?? '';
+    }
     const text = (away.carry ?? '') + state.output;
     const read = readOutput(away.protocol, away.carry ?? '', state.output);
     away.offset = state.offset;
@@ -873,9 +880,54 @@ export class Workspace {
     if (state.exit !== null) return void this.finishAway(taskId, 'exited', `exit ${state.exit}`);
     // Left between turns and still between them: nothing happened; taken back.
     if (away.idle) return void this.finishAway(taskId, 'idle');
+    // Antigravity keeps its prompt open while a command it started runs in the background or a check of its own is
+    // due: that turn has no end to wait for. Once it only waits (a model step closed, nothing since the last look),
+    // its CLI is taken up as it runs, so the conversation goes on and what it started keeps going.
+    if (task.provider === 'antigravity' && !away.noAdopt && !away.byRuntime && !away.pending?.length && away.last === 'usage_update' && !state.output) return void this.adoptAway(taskId);
     this.store.save();
     this.changed();
     again(this.opts.awayPollMs ?? 10_000);
+  }
+
+  /** What a connect takes up instead of starting a CLI: a run left on the agent's host, by task. */
+  private adopting = new Map<string, { runId: string; offset: number; seen: number; bridges?: LeftBridges }>();
+
+  /**
+   * A run left on its host is taken up as it runs: the app connects to the same CLI again (nothing is stopped
+   * or reloaded there), what it said since it was left comes into the conversation, and messages kept meanwhile go.
+   * If that fails, the run is watched until its turn ends, as before.
+   */
+  private async adoptAway(taskId: string): Promise<void> {
+    const task = this.findTask(taskId);
+    const away = task?.awayRun;
+    if (!task || !away) return;
+    const timer = this.awayTimers.get(taskId);
+    if (timer) clearTimeout(timer);
+    this.awayTimers.delete(taskId);
+    task.awayRun = undefined;
+    this.adopting.set(taskId, { runId: away.runId, offset: away.from ?? away.offset, seen: away.offset, ...(away.bridges ? { bridges: away.bridges } : {}) });
+    try {
+      await this.connect(taskId, true);
+    } catch (error) {
+      this.log('taking up the run left on the host failed', taskId, error);
+      if (!task.awayRun) {
+        task.awayRun = { ...away, noAdopt: true };
+        this.store.save();
+        this.awayTimers.set(taskId, setTimeout(() => void this.watchAway(taskId), this.opts.awayPollMs ?? 10_000));
+      }
+      return;
+    } finally {
+      this.adopting.delete(taskId);
+    }
+    for (const a of this.store.data.attention) if (a.taskId === taskId && a.state === 'open' && a.providerRequestId?.startsWith('away:')) this.closeAttention(a, 'expired', 'Connected to the agent again.');
+    task.status = 'idle';
+    task.summary = `Connected again on ${away.host}; what it started there keeps running.`;
+    task.updatedAt = now();
+    // (A run left by an earlier version did not say how its tools were served: they come back with its next start.)
+    this.appendSystem(taskId, `Connected again to ${task.alias} on ${away.host}; what it started there keeps running.${away.bridges ? '' : ' Its tools from the app (messages to other agents, research tools) are offline until it is reconnected.'}`);
+    this.store.save();
+    this.changed();
+    for (const q of away.queued ?? []) await this.send(taskId, q.text, q.via);
   }
 
   /** Each request a left run waits on, on the agent's card (once). */
@@ -2101,7 +2153,7 @@ export class Workspace {
         setTimeout(() => void this.backFromDaemon(task!.taskId), 0);
         continue;
       }
-      task.awayRun = { host, runId: l.runId, offset: 0, protocol, since: l.createdAt };
+      task.awayRun = { host, runId: l.runId, offset: 0, protocol, since: l.createdAt, byRuntime: true };
       setTimeout(() => void this.watchAway(task!.taskId), 0);
     }
     for (const item of inbox) {
@@ -3215,6 +3267,7 @@ export class Workspace {
         title: task.title,
         resumeNativeSessionId: resumeId,
         loadHistory: !!resumeId,
+        ...(resumeId && this.adopting.has(taskId) ? { adopt: this.adopting.get(taskId) } : {}),
         ...(resumeOptional ? { resumeOptional } : {}),
         // The main agent gets its role and the workspace tools; it never edits code itself.
         developerInstructions: isMain

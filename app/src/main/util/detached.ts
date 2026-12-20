@@ -15,6 +15,7 @@ import { EventEmitter } from 'node:events';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { LeftBridges } from '../../shared/types';
 import { shq } from './ssh';
 
 /** How commands reach the host: ssh in the app, a local shell in tests. */
@@ -35,6 +36,11 @@ export interface DetachedOptions {
   leaseMin?: number;
   /** Told when the connection goes and comes back (for a status line). */
   onLink?: (state: 'lost' | 'back') => void;
+  /**
+   * A run left on the host earlier, taken up again instead of starting one: the CLI there is not restarted;
+   * its output is read from `offset` on and input reaches it as before.
+   */
+  adopt?: { runId: string; offset: number };
 }
 
 /** How an attachment says the CLI ended, and with what code (last line of its stderr). */
@@ -57,6 +63,8 @@ export interface RunHandle {
   /** Its last lines of output, and the ids of the requests answered from here (to find what it still waits on). */
   recent: string[];
   answered: string[];
+  /** The tool bridges its session had (filled in by the session that leaves it). */
+  bridges?: LeftBridges;
 }
 
 /** The runs this app started, by the process object handed to the caller. */
@@ -170,7 +178,8 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
   const backoff = opts.backoff ?? [1000, 2000, 5000, 10_000, 30_000];
   // Longer than the host's lease (three days): a run given up on here has stopped there before another takes its place.
   const giveUpMs = opts.giveUpMs ?? 73 * 3600_000;
-  const id = randomUUID();
+  const adopt = opts.adopt && /^[0-9a-f-]{36}$/.test(opts.adopt.runId) ? opts.adopt : undefined;
+  const id = adopt?.runId ?? randomUUID();
   const proc = new EventEmitter() as EventEmitter & {
     stdin: PassThrough;
     stdout: PassThrough;
@@ -186,7 +195,7 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
   const stderr = new PassThrough();
   Object.assign(proc, { stdin, stdout, stderr, killed: false, exitCode: null, signalCode: null });
 
-  let received = 0;
+  let received = adopt?.offset ?? 0;
   /** Sees each piece of output passed on (set below). */
   let noteOut: (d: Buffer | string) => void = () => {};
   let attachment: ChildProcessWithoutNullStreams | null = null;
@@ -349,7 +358,9 @@ export function detachedSpawn(runner: RemoteRunner, command: string, opts: Detac
     return true;
   };
 
-  void runner
+  // Taken up again: nothing to start (a run that is gone ends the first connection, like a CLI that could not start).
+  if (adopt) setImmediate(attach);
+  else void runner
     .run(startScript(id, command, opts.leaseMin ?? 3 * 24 * 60), 60_000)
     .then((r) => {
       if (ended) return;

@@ -8,7 +8,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { acpCommandEnv, type AcpAgentSpec } from '../../shared/acp-agents';
-import type { AgentProvider, AttentionQuestion, ForkPoint, ModelOption, PermissionKind, NativeSessionInfo, PermissionMode, ProviderCapabilities, SlashCommand } from '../../shared/types';
+import type { AgentProvider, AttentionQuestion, BridgePin, ForkPoint, ModelOption, PermissionKind, NativeSessionInfo, PermissionMode, ProviderCapabilities, SlashCommand } from '../../shared/types';
 import { isSlashCommand, slashCommands } from '../../shared/types';
 import { transientKind } from '../retry';
 import { detachedSpawn, leaveRun, type RemoteRunner, type RunHandle, runOf } from '../util/detached';
@@ -91,8 +91,17 @@ export class AcpConnection {
     private proc: ChildProcessWithoutNullStreams,
     private label: string,
     private host?: string,
+    /**
+     * A CLI taken up as it runs (it was left on its host): its requests in the first `behind` bytes were dealt
+     * with while it was left, and are not asked again. Our ids start well past those of whoever held it before.
+     */
+    private behind = 0,
+    adopted = false,
   ) {
+    if (adopted) this.seq = Math.floor(Date.now() / 1000) % 1_000_000_000;
     createInterface({ input: proc.stdout }).on('line', (line) => {
+      const old = this.behind > 0;
+      if (old) this.behind -= Buffer.byteLength(line) + 1;
       if (!line.trim()) return;
       let msg: Rec;
       try {
@@ -100,6 +109,7 @@ export class AcpConnection {
       } catch {
         return; // a CLI's stray log line on stdout
       }
+      if (old && str(msg.method) && (typeof msg.id === 'string' || typeof msg.id === 'number')) return;
       this.receive(msg);
     });
     // stderr may hold private diagnostics: never forwarded; its tail only explains a failed start.
@@ -470,7 +480,7 @@ export class AcpAdapter implements ProviderAdapter {
     return mergeEnv(base, this.spec.env, extra);
   }
 
-  spawn(cwd: string, host?: string, extraEnv?: Record<string, string>): AcpConnection {
+  spawn(cwd: string, host?: string, extraEnv?: Record<string, string>, adopt?: { runId: string; offset: number; seen: number }): AcpConnection {
     const override = this.override();
     if (host) {
       const argv = (override ?? [this.spec.command, ...this.spec.args]).map(shq).join(' ');
@@ -478,8 +488,8 @@ export class AcpAdapter implements ProviderAdapter {
       const env = Object.entries(this.agentEnv({}, extraEnv)).map(([k, v]) => `export ${k}=${shq(v)}; `).join('');
       // `cd -P`: a logical $PWD through a symlinked folder would make the agent's workspace root the link.
       const command = `${this.remotePath()}; ${env}cd -P ${cwd === '~' ? '' : `-- ${shq(cwd)}`} 2>/dev/null; exec ${argv}`;
-      const proc = detachedSpawn(this.runner(host), command, { backoff: this.opts.backoff, giveUpMs: this.opts.giveUpMs, onLink: (s) => console.warn(`[ssh] ${host}: connection ${s}`) });
-      return new AcpConnection(proc, this.spec.label, host);
+      const proc = detachedSpawn(this.runner(host), command, { backoff: this.opts.backoff, giveUpMs: this.opts.giveUpMs, onLink: (s) => console.warn(`[ssh] ${host}: connection ${s}`), ...(adopt ? { adopt: { runId: adopt.runId, offset: adopt.offset } } : {}) });
+      return new AcpConnection(proc, this.spec.label, host, adopt ? Math.max(0, adopt.seen - adopt.offset) : 0, !!adopt);
     }
     const argv = override ?? (() => {
       const exe = this.executable();
@@ -572,8 +582,8 @@ export class AcpAdapter implements ProviderAdapter {
 
   /** A folder for sessions that are not about the agent's folder (side questions without session/fork). */
   /** A research's tools for an agent of this CLI: here, or on its host through a tunnel back. */
-  researchBridge(tools: WorkspaceTool[], host?: string, taskId?: string): Promise<McpBridge> {
-    return host ? startRemoteBridge(host, tools, 'research', taskId) : startMcpBridge(tools, { name: 'research' });
+  researchBridge(tools: WorkspaceTool[], host?: string, taskId?: string, again?: BridgePin): Promise<McpBridge> {
+    return host ? startRemoteBridge(host, tools, 'research', taskId, again) : startMcpBridge(tools, { name: 'research' });
   }
 
   scratchDir(host?: string): string {
@@ -853,6 +863,10 @@ class AcpSession implements ProviderSession {
   // Antigravity reports "MCP Tool <name>" with no server identity. Only recognize names
   // this session actually published, even if a different MCP server offers the same tools.
   private peerSuffix = '';
+  /** Prompts sent and not answered yet (a turn ended here for a kept message leaves its prompt open in the CLI). */
+  private openPrompts = 0;
+  /** Its CLI was taken up as it ran, with a prompt of before the app was closed still open in it. */
+  private tookUp = false;
   private lastCost?: number;
   /** The account's plan, as the CLI named it at the start (Antigravity's tier). */
   private plan?: string;
@@ -918,7 +932,10 @@ class AcpSession implements ProviderSession {
   async start(): Promise<void> {
     // The workspace skills, through the CLI's own configuration (acp-native.ts).
     const native = acpNative(this.adapter.spec, this.args.skills, this.adapter.versions.get(this.args.host ?? ''));
-    const conn = this.adapter.spawn(this.args.cwd, this.args.host, native.env);
+    // Its CLI still runs on its host (left there when the app was closed): taken up as it is. Asking it to load or
+    // resume the session would stop what it started in the background (Antigravity ends those commands and schedules).
+    const adopt = this.args.host && this.args.resumeNativeSessionId && !this.historyOnly ? this.args.adopt : undefined;
+    const conn = this.adapter.spawn(this.args.cwd, this.args.host, native.env, adopt);
     this.conn = conn;
     conn.onNotification = (method, p) => {
       if (method === 'session/update') this.update(p);
@@ -946,9 +963,10 @@ class AcpSession implements ProviderSession {
       const reader = this.provider === 'antigravity' ? contextReader(this.args) : undefined;
       const peers = [...(this.args.peerTools ?? []), ...(reader ? [reader] : [])];
       if (peers.length && !this.bridge) {
-        this.peerSuffix = this.provider === 'antigravity' && (this.args.messagingOnly || reader) ? '_' + randomUUID().replaceAll('-', '').slice(0, 16) : '';
+        // (Taken up as it runs: the names its CLI already knows.)
+        this.peerSuffix = adopt?.bridges ? (adopt.bridges.suffix ?? '') : this.provider === 'antigravity' && (this.args.messagingOnly || reader) ? '_' + randomUUID().replaceAll('-', '').slice(0, 16) : '';
         const registered = this.peerSuffix ? peers.map((t) => ({ ...t, name: t.name + this.peerSuffix })) : peers;
-        this.peerBridge = await startPeerBridge(registered, this.args.host).catch((error) => {
+        this.peerBridge = await startPeerBridge(registered, this.args.host, adopt?.bridges?.peer).catch((error) => {
           this.emit({ type: 'progress', text: `Agent messaging unavailable: ${(error as Error).message}` });
           return undefined;
         });
@@ -959,7 +977,7 @@ class AcpSession implements ProviderSession {
       if (own.length && !this.bridge) {
         const essential = own.some((t) => t.name.startsWith('research_'));
         try {
-          this.toolBridge = this.args.researchMcp ? hostToolServer(own, this.args.researchMcp) : await this.adapter.researchBridge(own, this.args.host, this.args.taskId);
+          this.toolBridge = this.args.researchMcp ? hostToolServer(own, this.args.researchMcp) : await this.adapter.researchBridge(own, this.args.host, this.args.taskId, adopt?.bridges?.tools);
         } catch (error) {
           if (essential) throw error;
         }
@@ -982,7 +1000,12 @@ class AcpSession implements ProviderSession {
       const resumeId = this.args.resumeNativeSessionId;
       let result: Rec | undefined;
       let resumed = false;
-      if (resumeId && (this.agentCaps.loadSession === true || sessionCaps.resume)) {
+      if (adopt && resumeId) {
+        // The session is open in that CLI: nothing to load. (Its models and modes are read at its next start.)
+        this.sessionId = resumeId;
+        resumed = true;
+        this.tookUp = true;
+      } else if (resumeId && (this.agentCaps.loadSession === true || sessionCaps.resume)) {
         this.sessionId = resumeId;
         try {
           // A conversation saved under the folder as given (before folders were resolved): retried with it.
@@ -1034,7 +1057,8 @@ class AcpSession implements ProviderSession {
       this.emit({ type: 'sessionStarted', nativeSessionId: this.sessionId!, resumed });
       this.refreshLimits();
     } catch (error) {
-      conn.kill();
+      // A CLI taken up as it runs is let go of again, never stopped: its work on the host goes on.
+      if (!adopt || !conn.leave()) conn.kill();
       this.bridge?.close();
       this.peerBridge?.close();
       this.toolBridge?.close();
@@ -1202,6 +1226,9 @@ class AcpSession implements ProviderSession {
     const conn = this.conn;
     if (!conn || conn.closed || !this.sessionId) return;
     this.working = true;
+    // (A prompt ends the one open before it.)
+    this.tookUp = false;
+    this.openPrompts++;
     const seq = ++this.turnSeq;
     // The step that ended the turn before this one says nothing about this one.
     this.lastUpdateKind = '';
@@ -1219,8 +1246,8 @@ class AcpSession implements ProviderSession {
     if (due) this.instructionsDue = undefined;
     this.applyEffort(this.args.effort ?? this.args.reasoningEffort ?? undefined)
       .then(() => conn.rpc('session/prompt', { sessionId: this.sessionId, prompt }, 0)).then(
-      (r) => { if (seq === this.turnSeq) this.finishTurn(rec(r)); },
-      (error: unknown) => { if (seq === this.turnSeq) this.finishTurn(undefined, error); },
+      (r) => { this.openPrompts--; if (seq === this.turnSeq) this.finishTurn(rec(r)); },
+      (error: unknown) => { this.openPrompts--; if (seq === this.turnSeq) this.finishTurn(undefined, error); },
     );
   }
 
@@ -1499,9 +1526,15 @@ class AcpSession implements ProviderSession {
     return this.conn?.run();
   }
 
+  holdsWork(): boolean {
+    return !this.closed && !!this.conn && !this.conn.closed && (this.tookUp || this.openPrompts > 0);
+  }
+
   leave(): RunHandle | undefined {
     const run = this.conn?.leave();
     if (!run) return undefined;
+    // What its CLI knows its tools by, to serve them again when the app is back.
+    run.bridges = { ...(this.peerSuffix ? { suffix: this.peerSuffix } : {}), ...(this.peerBridge?.pin ? { peer: this.peerBridge.pin } : {}), ...(this.toolBridge?.pin ? { tools: this.toolBridge.pin } : {}) };
     this.closed = true;
     this.stopTimers();
     // The research / workspace tools it was given were served from here: gone with the app.

@@ -21,6 +21,7 @@ import type {
   TransientKind,
   UsageTokens,
   LimitWindow,
+  LeftBridges,
 } from '../../shared/types';
 import type { WorkspaceTool } from '../main-agent';
 
@@ -125,6 +126,11 @@ export interface StartArgs {
   host?: string;
   /** Resume this provider-native session instead of creating one. */
   resumeNativeSessionId?: string;
+  /**
+   * Its CLI is still running on its host from before the app was closed (a run left there): taken up as it
+   * runs instead of started again. `seen`: how far its output was already looked at for requests.
+   */
+  adopt?: { runId: string; offset: number; seen: number; bridges?: LeftBridges };
   /** No such session to resume (it was never saved): start a new one instead of failing. */
   resumeOptional?: boolean;
   /** Replay saved history on resume when there is no local transcript cache. */
@@ -243,6 +249,11 @@ export interface ProviderSession {
   /** Its run on an SSH host (detached), while connected: for the research runtime there to look after. */
   run?(): RunHandle | undefined;
   leave?(): RunHandle | undefined;
+  /**
+   * Between turns as the app sees it, yet its CLI still has a prompt open (it waits on work it started in the
+   * background): closing the session would stop that work, so it is left running like one in a turn.
+   */
+  holdsWork?(): boolean;
 }
 
 export interface ForkSessionOpts {

@@ -88,3 +88,62 @@ it('sends a message at once when the agent only waits on background work, and ke
   expect(completed().length).toBe(before);
   await until(() => completed().length === before + 2);
 });
+
+it.runIf(process.platform !== 'win32')('takes up its CLI left running on a host without reloading the session, and a message reaches that same CLI', async () => {
+  const { spawn } = await import('node:child_process');
+  const { peekRun, stopRun } = await import('../../src/main/util/detached');
+  const env = { ...process.env, HOME: mkdtempSync(join(tmpdir(), 'amw-agy-home-')) };
+  const runner = {
+    spawn: (command: string) => spawn('sh', ['-c', command], { env, stdio: 'pipe' }),
+    run: (command: string) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        // Never the real CLI on this computer (its quota check would ask to sign in).
+        if (/'agy'/.test(command)) return resolve({ code: 1, stdout: '', stderr: '' });
+        const p = spawn('sh', ['-c', command], { env, stdio: 'pipe' });
+        let stdout = '';
+        let stderr = '';
+        p.stdout.on('data', (d) => (stdout += d));
+        p.stderr.on('data', (d) => (stderr += d));
+        p.on('close', (code) => resolve({ code: code ?? 255, stdout, stderr }));
+      }),
+  };
+  const adapter = new AcpAdapter(antigravity, { command: ['node', FAKE], handoverMs: 150, runner: () => runner });
+  const cwd = mkdtempSync(join(tmpdir(), 'amw-agy-acp-work-'));
+  const before: ProviderEvent[] = [];
+  const s1 = adapter.createSession({ cwd, host: 'testhost', title: 'left', permissionMode: 'auto' }, (e) => before.push(e));
+  await s1.start();
+  const id = s1.nativeSessionId()!;
+  // It started a job and waits on it (its prompt stays open); the app quits and leaves it running.
+  await s1.send('agy-wait: start the cache job');
+  await until(() => before.some((e) => e.type === 'usage'));
+  expect(s1.holdsWork!()).toBe(true);
+  const run = s1.leave!()!;
+  expect(run.runId).toMatch(/^[0-9a-f-]{36}$/);
+
+  // The app is back: the same CLI, as it runs.
+  const events: ProviderEvent[] = [];
+  const s2 = adapter.createSession({ cwd, host: 'testhost', title: 'left', permissionMode: 'auto', resumeNativeSessionId: id, adopt: { runId: run.runId, offset: run.offset, seen: run.offset, bridges: run.bridges } }, (e) => events.push(e));
+  try {
+    await s2.start();
+    expect(s2.nativeSessionId()).toBe(id);
+    // Its open prompt is work to keep: closing it now would stop what it started.
+    expect(s2.holdsWork!()).toBe(true);
+    await s2.send('hello again');
+    await until(() => events.some((e) => e.type === 'turnCompleted'));
+    const log = logged();
+    // One CLI all along: the session was made once and never loaded or resumed; the new prompt ended the open one.
+    expect(log.filter((m) => m.method === 'session/new')).toHaveLength(1);
+    expect(log.some((m) => m.method === 'session/load' || m.method === 'session/resume')).toBe(false);
+    expect(log.filter((m) => m.method === 'session/prompt')).toHaveLength(2);
+    expect(log.filter((m) => m.method === 'initialize')).toHaveLength(2);
+    expect(events.some((e) => e.type === 'transcriptItem' && e.role === 'assistant' && !!e.text)).toBe(true);
+    expect((await peekRun(runner, run.runId, 0)).gone).toBe(false);
+    // Taking it up failed (the run is gone): nothing is started in its place.
+    const lost = adapter.createSession({ cwd, host: 'testhost', title: 'left', permissionMode: 'auto', resumeNativeSessionId: id, adopt: { runId: '00000000-0000-4000-8000-000000000000', offset: 0, seen: 0 } }, () => {});
+    await expect(lost.start()).rejects.toThrow();
+    expect(logged().filter((m) => m.method === 'session/new')).toHaveLength(1);
+  } finally {
+    await s2.close();
+    await stopRun(runner, run.runId);
+  }
+}, 40_000);

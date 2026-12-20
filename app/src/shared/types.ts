@@ -392,6 +392,30 @@ export interface AwayRun {
   queued?: Array<{ text: string; via: TranscriptItem['via'] }>;
   /** Left between turns (a research's lead, so the research runtime there can tell it what goes wrong). */
   idle?: boolean;
+  /** Bytes of its output the app had read when it left (what came after is new to the conversation). */
+  from?: number;
+  /** ACP: the kind of its last session update (`usage_update`: a model step ended, nothing since). */
+  last?: string;
+  /** The tool bridges it was given, to serve them again when its CLI is taken up as it runs. */
+  bridges?: LeftBridges;
+  /** Started by the research runtime on its host while the app was closed (the app never held its CLI). */
+  byRuntime?: boolean;
+  /** Taking its CLI up as it runs failed once: watched until its turn ends, as before. */
+  noAdopt?: boolean;
+}
+
+/** A tool bridge to a CLI on a host, as that CLI knows it: where its tunnel ends there, and what it answers to. */
+export interface BridgePin {
+  localPort: number;
+  remotePort: number;
+  token: string;
+}
+
+/** The tool bridges of a CLI left running on its host (and the suffix its peer tools were registered under). */
+export interface LeftBridges {
+  suffix?: string;
+  peer?: BridgePin;
+  tools?: BridgePin;
 }
 
 /** A Codex agent left at work in its host's app-server daemon as the app quit: connected again when the app starts. */
