@@ -41,6 +41,10 @@ The rate $g_v$ is learned.`);
     // KaTeX keeps the TeX source in a MathML annotation; outside it, none may remain as prose.
     expect(html.replace(/<annotation[\s\S]*?<\/annotation>/g, '')).not.toContain(String.raw`\begin{align}`);
     expect(html).toContain('The rate');
+    // \label is dropped (KaTeX would print it in red) and no automatic (1) is added.
+    const shown = html.replace(/<annotation[\s\S]*?<\/annotation>/g, '');
+    expect(shown).not.toContain('label'); expect(shown).not.toContain('receiver'); expect(shown).not.toContain('class="tag"');
+    expect(render(String.raw`\begin{equation}a=b\tag{7}\label{eq:a}\end{equation}`)).toContain('class="tag"');
     // Already fenced or inside code: left alone.
     const fenced = '$$\n\\begin{align}a&=b\\end{align}\n$$';
     expect(normalizeMathMarkdown(fenced)).toBe(fenced);

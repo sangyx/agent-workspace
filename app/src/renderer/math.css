@@ -20,3 +20,19 @@
   overflow-wrap: anywhere;
   font-family: var(--mono, monospace);
 }
+
+/* KaTeX names an equation number "tag"; undo the app's chip style of the same name. */
+.katex .tag {
+  display: inline;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+}

@@ -47,6 +47,11 @@ export function normalizeMathMarkdown(source: string): string {
       const skip = environment ? endMark.length : 2;
       let body = environment ? text.slice(at, end + skip) : text.slice(at + 2, end);
       if (!body.trim()) continue;
+      // A chat reply has no document-wide counter: every block would be numbered (1). Keep only explicit \tag numbers.
+      if (environment && !environment.endsWith('*}') && !/\\tag\b/.test(body)) {
+        const name = environment.slice(7, -1);
+        body = body.replace(environment, `\\begin{${name}*}`).replace(new RegExp(`\\\\end\\{${name}\\}$`), `\\end{${name}*}`);
+      }
       const dollarRuns = body.match(/\$+/g) ?? [];
       // A single-dollar span padded with spaces reads as prose (see remarkMathPresentation), so "\( x \)" gets a longer fence.
       const plain = !dollarRuns.length && !/^\s|\s$/.test(body);
@@ -103,4 +108,8 @@ function remarkMathPresentation() {
 
 export const mathRemarkPlugins: PluggableList = [remarkMath, remarkMathPresentation];
 // TeX cannot load remote URLs/HTML; runaway macro expansion and layout size are capped.
-export const mathRehypePlugins: PluggableList = [[rehypeKatex, { trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 12 }]];
+export const mathRehypePlugins: PluggableList = [[rehypeKatex, {
+  trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 12,
+  // Paper-style TeX carries \label for cross-references; KaTeX has none, so the label is dropped instead of printed in red.
+  macros: { '\\label': '\\@secondoftwo{#1}{}' },
+}]];
