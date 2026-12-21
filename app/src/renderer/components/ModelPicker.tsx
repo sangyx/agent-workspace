@@ -232,7 +232,8 @@ export function modelName(id: string): string {
   return id;
 }
 
-const matches = (o: ModelOption, id?: string) => !!id && (o.id === id || o.resolves === id);
+/** (A model offered with effort levels also stands for its variants by effort: Antigravity's `gemini-4-neon-high`.) */
+const matches = (o: ModelOption, id?: string) => !!id && (o.id === id || o.resolves === id || !!o.efforts?.some((e) => id === `${o.id}-${e}`));
 
 /**
  * In the agent's header: the model it runs on; a click lists the models its CLI offers
@@ -297,10 +298,12 @@ export function ModelPicker({ task, placement = 'down' }: { task: Task; placemen
   const listed = models?.find((o) => matches(o, current) && !o.isDefault) ?? models?.find((o) => matches(o, current));
   // One tick: the pick, else the default entry (when it is what runs), else what runs.
   const onId = task.model ?? (models?.find((o) => o.isDefault && (matches(o, current) || !current)) ?? models?.find((o) => matches(o, current)))?.id;
-  const activeOption = models?.find((o) => o.id === onId) ?? listed ?? models?.find((o) => o.isDefault);
+  const activeOption = models?.find((o) => o.id === onId) ?? (onId ? models?.find((o) => matches(o, onId)) : undefined) ?? listed ?? models?.find((o) => o.isDefault);
   const efforts = activeOption?.efforts && activeOption.efforts.length >= 2 ? activeOption.efforts : undefined;
   const defaultEffort = activeOption?.defaultEffort ?? (efforts ? (efforts.includes('high') ? 'high' : efforts[Math.floor(efforts.length / 2)]) : undefined);
-  const effectiveEffort = pendingEffort ? pendingEffort.value : (task.effort ?? null);
+  // A model chosen earlier as one of its variants by effort: that effort, until another is picked.
+  const variantEffort = activeOption?.efforts?.find((e) => task.model === `${activeOption.id}-${e}`) ?? null;
+  const effectiveEffort = pendingEffort ? pendingEffort.value : (task.effort ?? variantEffort);
   const currentEffort = efforts ? (effectiveEffort && efforts.includes(effectiveEffort) ? effectiveEffort : defaultEffort ?? efforts[0]) : undefined;
   const label = listed?.label ?? (current ? modelName(current) : t('Default model'));
   // Only Codex keeps a running turn on its model: picked meanwhile, it applies from the next turn.

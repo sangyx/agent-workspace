@@ -147,3 +147,36 @@ it.runIf(process.platform !== 'win32')('takes up its CLI left running on a host 
     await stopRun(runner, run.runId);
   }
 }, 40_000);
+
+it('offers reasoning effort for models listed once per effort level, and switches to the matching variant', async () => {
+  process.env.FAKE_ACP_VARIANTS = '1';
+  try {
+    const adapter = new AcpAdapter(antigravity, { command: ['node', FAKE] });
+    // Before any agent starts: one model with its efforts, and the model without levels as it is.
+    const listed = await adapter.listModels();
+    expect(listed.map((m) => m.id)).toEqual(['neon', 'orchestrator']);
+    expect(listed[0]).toMatchObject({ label: 'Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' });
+    expect(listed[1].efforts).toBeUndefined();
+
+    const cwd = mkdtempSync(join(tmpdir(), 'amw-agy-acp-work-'));
+    const events: ProviderEvent[] = [];
+    // A model saved earlier as one of its variants, and an effort picked since.
+    const s = adapter.createSession({ cwd, title: 'effort', permissionMode: 'auto', model: 'neon-medium', effort: 'xhigh' }, (e) => events.push(e));
+    open.push(s);
+    await s.start();
+    const setModels = () => logged().filter((m) => m.method === 'session/set_model').map((m) => m.params.modelId);
+    expect(setModels().at(-1)).toBe('neon-xhigh');
+    await s.setEffort!('low');
+    expect(setModels().at(-1)).toBe('neon-low');
+    expect(events.filter((e) => e.type === 'model').at(-1)).toMatchObject({ model: 'neon' });
+    // To the model without levels and back: the effort is kept for the model that has them.
+    await s.setModel!('orchestrator');
+    expect(setModels().at(-1)).toBe('orchestrator');
+    await s.setEffort!('high');
+    await s.setModel!('neon');
+    expect(setModels().at(-1)).toBe('neon-high');
+    expect(setModels()).toEqual(['neon-xhigh', 'neon-low', 'orchestrator', 'neon-high']);
+  } finally {
+    delete process.env.FAKE_ACP_VARIANTS;
+  }
+});

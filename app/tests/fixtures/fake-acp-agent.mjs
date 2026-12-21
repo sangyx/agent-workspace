@@ -105,7 +105,10 @@ function session(id) {
   return sessions.get(id);
 }
 const save = (s) => writeFileSync(file(s.id), JSON.stringify({ ...s, updated: Date.now() }));
-const config = (s) => ({
+// FAKE_ACP_VARIANTS=1: one model per effort level in the older `models` field (as Antigravity lists them).
+const VARIANTS = ['neon-low', 'neon-medium', 'neon-high', 'neon-xhigh', 'orchestrator'];
+const variants = process.env.FAKE_ACP_VARIANTS === '1';
+const config = (s) => variants ? { models: { currentModelId: s.model, availableModels: VARIANTS.map((id) => ({ modelId: id, name: id === 'orchestrator' ? 'Orchestrator' : `Neon (${id.slice(5).replace('xhigh', 'XHigh').replace(/^./, (c) => c.toUpperCase())})` })) } } : ({
   configOptions: [{ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: s.model, options: MODELS }, ...(process.env.FAKE_ACP_REASONING === '1' ? [{ id: 'thought_level', name: 'Reasoning effort', category: 'thought_level', type: 'select', currentValue: s.effort ?? 'medium', options: ['low', 'medium', 'high'].map(value => ({ value, name: value })) }] : [])],
   ...(withModes
     ? {
@@ -384,7 +387,7 @@ async function handle(msg) {
         agentInfo: { name: 'Fake ACP', version: '9.9.9' },
       });
     case 'session/new': {
-      const s = { id: `fake-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, cwd: p.cwd, model: 'fake-small', mode: 'default', history: [], turns: 0, mcpServers: p.mcpServers ?? [] };
+      const s = { id: `fake-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, cwd: p.cwd, model: variants ? 'neon-high' : 'fake-small', mode: 'default', history: [], turns: 0, mcpServers: p.mcpServers ?? [] };
       sessions.set(s.id, s);
       save(s);
       if (process.env.FAKE_ACP_HIDE_USAGE !== '1') update(s, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'usage', description: 'Show account quota' }] }, false);
@@ -434,6 +437,13 @@ async function handle(msg) {
       const s = session(p.sessionId);
       s.mode = p.modeId;
       update(s, { sessionUpdate: 'current_mode_update', currentModeId: p.modeId }, false);
+      return reply({});
+    }
+    case 'session/set_model': {
+      const s = session(p.sessionId);
+      if (!variants || !VARIANTS.includes(p.modelId)) return fail(-32602, 'Unknown model');
+      s.model = p.modelId;
+      save(s);
       return reply({});
     }
     case 'session/set_config_option': {

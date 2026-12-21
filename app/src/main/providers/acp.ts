@@ -273,8 +273,52 @@ function choiceValues(option?: Rec): Rec[] {
   return arr(option?.options).flatMap(value => Array.isArray(rec(value).options) ? arr(rec(value).options) : [value]).map(rec);
 }
 
+/** Effort levels a CLI may name its model variants by (Antigravity: `gemini-4-neon-high`, "Gemini Neon (High)"), lowest first. */
+const EFFORT_SUFFIXES = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const SUFFIX_ID = new RegExp(`^(.+)-(${EFFORT_SUFFIXES.join('|')})$`, 'i');
+const SUFFIX_LABEL = /^(.*?)\s*\((Minimal|Low|Medium|High|XHigh|Max)\)\s*$/i;
+
+/** A model's variants by effort, when its CLI lists one model per effort level: base id → the efforts it has. */
+export type EffortVariants = Record<string, string[]>;
+
+/**
+ * A model list with one entry per effort level (Antigravity's) folded into one model each, with its efforts to
+ * choose from; models with a single variant stay as they are.
+ */
+export function foldEffortVariants(list: ModelOption[]): { list: ModelOption[]; variants: EffortVariants } {
+  const groups = new Map<string, { label: string; efforts: string[]; description?: string }>();
+  for (const m of list) {
+    const id = SUFFIX_ID.exec(m.id);
+    if (!id) continue;
+    const g = groups.get(id[1]) ?? { label: SUFFIX_LABEL.exec(m.label)?.[1] || id[1], efforts: [], description: m.description };
+    g.efforts.push(id[2].toLowerCase());
+    groups.set(id[1], g);
+  }
+  const variants: EffortVariants = {};
+  for (const [base, g] of groups) if (g.efforts.length >= 2) variants[base] = EFFORT_SUFFIXES.filter((e) => g.efforts.includes(e));
+  const out: ModelOption[] = [];
+  for (const m of list) {
+    const id = SUFFIX_ID.exec(m.id);
+    const base = id?.[1];
+    if (!base || !variants[base]) {
+      out.push(m);
+      continue;
+    }
+    if (out.some((o) => o.id === base)) continue;
+    const efforts = variants[base];
+    out.push({ id: base, label: groups.get(base)!.label, ...(groups.get(base)!.description ? { description: groups.get(base)!.description } : {}), efforts, defaultEffort: efforts.includes('high') ? 'high' : efforts[efforts.length - 1] });
+  }
+  return { list: out, variants };
+}
+
+/** A variant's model and effort (`gemini-4-neon-high` → gemini-4-neon, high), when that model has variants. */
+export function splitVariant(id: string, variants: EffortVariants): { base: string; effort: string } | undefined {
+  const m = SUFFIX_ID.exec(id);
+  return m && variants[m[1]]?.includes(m[2].toLowerCase()) ? { base: m[1], effort: m[2].toLowerCase() } : undefined;
+}
+
 /** Pulls the model choice out of a session/new (or load, config) result: a `model` config option, or the older `models` field. */
-function modelsOf(result: Rec): { kind: 'config'; configId: string; current: string; list: ModelOption[] } | { kind: 'legacy'; current: string; list: ModelOption[] } | undefined {
+function modelsOf(result: Rec): { kind: 'config'; configId: string; current: string; list: ModelOption[] } | { kind: 'legacy'; current: string; list: ModelOption[]; variants?: EffortVariants; full?: string } | undefined {
   const opts = arr(result.configOptions).map(rec);
   const cfg = opts.find((o) => o.category === 'model' && o.type === 'select') ?? opts.find((o) => o.id === 'model' && o.type === 'select');
   if (cfg) {
@@ -294,15 +338,17 @@ function modelsOf(result: Rec): { kind: 'config'; configId: string; current: str
     };
   }
   const legacy = rec(result.models);
-  if (Array.isArray(legacy.availableModels))
-    return {
-      kind: 'legacy',
-      current: str(legacy.currentModelId),
-      list: arr(legacy.availableModels)
-        .map(rec)
-        .filter((m) => str(m.modelId))
-        .map((m) => ({ id: str(m.modelId), label: str(m.name) || str(m.modelId), description: str(m.description) || undefined })),
-    };
+  if (Array.isArray(legacy.availableModels)) {
+    const raw = arr(legacy.availableModels)
+      .map(rec)
+      .filter((m) => str(m.modelId))
+      .map((m) => ({ id: str(m.modelId), label: str(m.name) || str(m.modelId), description: str(m.description) || undefined }));
+    const folded = foldEffortVariants(raw);
+    const full = str(legacy.currentModelId);
+    if (!Object.keys(folded.variants).length) return { kind: 'legacy', current: full, list: raw };
+    // One model per effort level: shown as one model with its efforts; `full` is the variant in use.
+    return { kind: 'legacy', current: splitVariant(full, folded.variants)?.base ?? full, list: folded.list, variants: folded.variants, full };
+  }
   return undefined;
 }
 
@@ -855,10 +901,11 @@ class AcpSession implements ProviderSession {
   private requests = new Map<string, PendingPermission>();
   /** Folders outside its own the user let it edit for this session (ALLOW_FOLDER). */
   private allowedFolders = new Set<string>();
-  private model?: { kind: 'config'; configId: string; current: string; list: ModelOption[] } | { kind: 'legacy'; current: string; list: ModelOption[] };
+  private model?: { kind: 'config'; configId: string; current: string; list: ModelOption[] } | { kind: 'legacy'; current: string; list: ModelOption[]; variants?: EffortVariants; full?: string };
   /** The model the session started on, before any pick: what "the CLI's default" means here. */
   private defaultModel?: string;
-  private effort?: { configId: string; current: string; values: string[]; labels?: Record<string, string> };
+  /** `bySuffix`: the effort is part of the model id (one model per effort level), set by switching model. */
+  private effort?: { configId: string; current: string; values: string[]; labels?: Record<string, string>; bySuffix?: true };
   private defaultEffort?: string;
   private permModes?: Partial<Record<PermissionMode, string>>;
   /** Main agent: the bridge serving its workspace tools. */
@@ -1126,11 +1173,12 @@ class AcpSession implements ProviderSession {
     const before = this.model?.current;
     this.model = m;
     if (atStart && this.defaultModel === undefined) this.defaultModel = m.current;
+    if (m.kind === 'legacy' && m.variants) this.suffixEffort(m.full ?? m.current, atStart);
     const eff = this.effort;
     const list = m.list.map((o) => ({
       ...o,
       isDefault: o.id === this.defaultModel,
-      ...(eff
+      ...(eff && !eff.bySuffix
         ? {
             efforts: o.reasoningEfforts ?? eff.values,
             ...(eff.labels ? { effortLabels: eff.labels } : {}),
@@ -1148,11 +1196,47 @@ class AcpSession implements ProviderSession {
   }
 
   /** At once (the next prompt runs on it); unset: the model the session started on. */
+  /** The effort of the model variant in use, when the CLI names variants by effort. */
+  private suffixEffort(full: string, atStart = false): void {
+    const m = this.model;
+    if (m?.kind !== 'legacy' || !m.variants) return;
+    const v = splitVariant(full, m.variants);
+    if (!v) {
+      this.effort = undefined;
+      return;
+    }
+    this.effort = { configId: '', current: v.effort, values: m.variants[v.base], bySuffix: true };
+    if (atStart && this.defaultEffort === undefined) this.defaultEffort = v.effort;
+  }
+
+  /** The variant to switch to for a model (or a variant id saved earlier) and an effort, when variants are named by effort. */
+  private variantFor(model: string, effort?: string): string | undefined {
+    const m = this.model;
+    if (m?.kind !== 'legacy' || !m.variants) return undefined;
+    const saved = splitVariant(model, m.variants);
+    const base = saved?.base ?? model;
+    const efforts = m.variants[base];
+    if (!efforts) return undefined;
+    const want = [effort, saved?.effort, this.effort?.current, this.defaultEffort, 'high'].find((e) => !!e && efforts.includes(e)) ?? efforts[efforts.length - 1];
+    return `${base}-${want}`;
+  }
+
+  private async switchVariant(full: string): Promise<void> {
+    const m = this.model;
+    if (!this.conn || !this.sessionId || m?.kind !== 'legacy' || full === m.full) return;
+    await this.conn.rpc('session/set_model', { sessionId: this.sessionId, modelId: full });
+    this.model = { ...m, full };
+    this.suffixEffort(full);
+    this.setCurrentModel(splitVariant(full, m.variants ?? {})?.base ?? full);
+  }
+
   async setModel(model: string | undefined): Promise<void> {
     this.args.model = model;
     if (!this.conn || this.conn.closed || !this.sessionId) return;
     if (!this.model) throw new Error(`${this.label} does not offer a model choice.`);
     const target = model ?? this.defaultModel;
+    const variant = target ? this.variantFor(target, this.args.effort ?? this.args.reasoningEffort ?? undefined) : undefined;
+    if (variant) return this.switchVariant(variant);
     if (!target || target === this.model.current) return;
     if (this.model.kind === 'config') {
       const r = rec(await this.conn.rpc('session/set_config_option', { sessionId: this.sessionId, configId: this.model.configId, value: target }));
@@ -1160,12 +1244,25 @@ class AcpSession implements ProviderSession {
       else this.setCurrentModel(target);
     } else {
       await this.conn.rpc('session/set_model', { sessionId: this.sessionId, modelId: target });
+      // (A model without effort levels among ones that have them: no effort while it runs.)
+      if (this.model.kind === 'legacy' && this.model.variants) {
+        this.model = { ...this.model, full: target };
+        this.suffixEffort(target);
+      }
       this.setCurrentModel(target);
     }
   }
 
   async setEffort(effort: string | undefined): Promise<void> {
-    if (effort && !this.effort?.values.includes(effort)) throw new Error(`${this.label} does not offer reasoning effort: ${effort}.`);
+    if (effort && !this.effort?.values.includes(effort)) {
+      // (A model without effort levels, among others that have them: kept for when one that has them is chosen.)
+      if (this.effort?.bySuffix || (this.model?.kind === 'legacy' && this.model.variants)) {
+        this.args.effort = effort;
+        this.args.reasoningEffort = undefined;
+        return;
+      }
+      throw new Error(`${this.label} does not offer reasoning effort: ${effort}.`);
+    }
     if (!this.working) await this.applyEffort(effort);
     this.args.effort = effort;
     this.args.reasoningEffort = undefined;
@@ -1179,6 +1276,11 @@ class AcpSession implements ProviderSession {
     if (!this.conn || this.conn.closed || !this.sessionId || !this.effort) return;
     const target = effort ?? this.defaultEffort;
     if (!target || target === this.effort.current) return;
+    if (this.effort.bySuffix) {
+      const variant = this.model ? this.variantFor(this.model.current, target) : undefined;
+      if (variant) await this.switchVariant(variant);
+      return;
+    }
     const r = rec(await this.conn.rpc('session/set_config_option', { sessionId: this.sessionId, configId: this.effort.configId, value: target }));
     if (Array.isArray(r.configOptions)) this.readModels(r);
     else this.effort = { ...this.effort, current: target };
