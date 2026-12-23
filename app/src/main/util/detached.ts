@@ -113,8 +113,11 @@ function startScript(id: string, command: string, leaseMin: number): string {
   // The run itself, written to a file (quoted heredoc: taken literally) and started with nohup.
   const run = [
     'D="$1"',
-    // The keeper: holds the pipe open for writing; and the lease: nobody connected for leaseMin minutes, the CLI stops.
-    `( exec 3>"$D/in"; while :; do sleep 60 3>&-; if [ -n "$(find "$D/alive" -mmin +${leaseMin} 2>/dev/null)" ]; then kill "$(cat "$D/pid" 2>/dev/null)" 2>/dev/null; break; fi; done ) &`,
+    'echo $$ > "$D/runner"',
+    // The keeper: holds the pipe open for writing; and the lease: nobody connected or looked after it for leaseMin
+    // minutes, the CLI stops. `alive` tracks desktop app proximity (`appNear`), while `lease` is also renewed by the
+    // host research runtime so long multi-day unattended studies are never killed prematurely.
+    `( exec 3>"$D/in"; while :; do sleep 60 3>&-; if [ -n "$(find "$D/alive" -mmin +${leaseMin} 2>/dev/null)" ] && { [ ! -e "$D/lease" ] || [ -n "$(find "$D/lease" -mmin +${leaseMin} 2>/dev/null)" ]; }; then kill "$(cat "$D/pid" 2>/dev/null)" 2>/dev/null; break; fi; done ) &`,
     'echo $! > "$D/keeper"',
     // The CLI reads through cat, not from the pipe file itself: Claude Code on macOS can miss a long first line that
     // reaches a FIFO in pieces (as input over ssh does), and then waits forever. Waited for on its own (cat lasts
@@ -133,11 +136,11 @@ function startScript(id: string, command: string, leaseMin: number): string {
   const eof = `AMW_RUN_${randomBytes(8).toString('hex')}`;
   return [
     `B=${BASE}; D="$B/${id}"`,
-    // Runs nobody came back for (the app gone for good): cleared once nothing has connected for four days, judged by
-    // their "alive" file (touched while connected or looked after), never by the folder's age: a run may go on for days.
+    // Runs nobody came back for (the app gone for good): cleared once neither `alive` nor `lease` was touched for four
+    // days, never by the folder's age: a run may go on for days or weeks while looked after by the host runtime.
     // Only clear dirs without `alive` if older than 10 min so concurrent starts never race.
-    'mkdir -p "$B" && for r in "$B"/*/; do [ -d "$r" ] || continue; if { [ ! -e "$r/alive" ] && [ -n "$(find "$r" -maxdepth 0 -mmin +10 2>/dev/null)" ]; } || [ -n "$(find "$r/alive" -mmin +5760 2>/dev/null)" ]; then kill "$(cat "$r/pid" 2>/dev/null)" "$(cat "$r/keeper" 2>/dev/null)" 2>/dev/null; rm -rf "$r"; fi; done 2>/dev/null',
-    'mkdir "$D" && mkfifo "$D/in" && : > "$D/out" && : > "$D/inlog" && touch "$D/alive" || exit 70',
+    'mkdir -p "$B" && for r in "$B"/*/; do [ -d "$r" ] || continue; if { [ ! -e "$r/alive" ] && [ -n "$(find "$r" -maxdepth 0 -mmin +10 2>/dev/null)" ]; } || { [ -n "$(find "$r/alive" -mmin +5760 2>/dev/null)" ] && { [ ! -e "$r/lease" ] || [ -n "$(find "$r/lease" -mmin +5760 2>/dev/null)" ]; }; }; then kill "$(cat "$r/pid" 2>/dev/null)" "$(cat "$r/keeper" 2>/dev/null)" 2>/dev/null; rm -rf "$r"; fi; done 2>/dev/null',
+    'mkdir "$D" && mkfifo "$D/in" && : > "$D/out" && : > "$D/inlog" && touch "$D/alive" "$D/lease" || exit 70',
     `cat > "$D/run.sh" <<'${eof}'\n${run}\n${eof}`,
     'nohup sh "$D/run.sh" "$D" </dev/null >/dev/null 2>&1 &',
     'echo started',
@@ -157,7 +160,7 @@ function attachScript(id: string, offset: number, input: boolean, inFrom = -1): 
     'exec 3<&0 4>&2 2>/dev/null',
     // One connection at a time: one that went without the host noticing (a laptop asleep) lets go of the pipe.
     '[ -f conn ] && kill $(cat conn) 2>/dev/null',
-    'touch alive',
+    'touch alive lease',
     `tail -c +${offset + 1} -f out & t=$!`,
     // With input: forwarded into the pipe. Without (the caller ended it): only the rest of the output.
     ...(input
@@ -171,7 +174,7 @@ function attachScript(id: string, offset: number, input: boolean, inFrom = -1): 
     // Until the CLI ends, or our side goes (its stdin closes: cat ends; or tail cannot write), or the CLI is
     // gone without a word (killed outright, the host restarted): nothing will write its exit code then.
     'alive() { [ ! -f pid ] || kill -0 "$(cat pid)" 2>/dev/null; }',
-    'while [ ! -f exit ] && kill -0 $c 2>/dev/null && alive; do sleep 1; touch alive; done',
+    'while [ ! -f exit ] && kill -0 $c 2>/dev/null && alive; do sleep 1; touch alive lease; done',
     `if [ ! -f exit ] && ! alive; then sleep 1; [ -f exit ] || { kill $t $c 2>/dev/null; cd /; rm -rf "$D"; exit ${GONE}; }; fi`,
     // The CLI ended: its last words and its exit code (whatever it is: 255 or 75 too), as a marker. The
     // rest of its output is fetched by byte count after this, and the folder removed then.
@@ -463,7 +466,7 @@ export interface RunState {
 export async function peekRun(runner: RemoteRunner, runId: string, offset: number, max = 2_000_000): Promise<RunState> {
   if (!/^[0-9a-f-]{36}$/.test(runId)) throw new Error('Not a run id.');
   const r = await runner.run(
-    [`D=${BASE}/${runId}`, 'cd "$D" 2>/dev/null || { echo GONE; exit 0; }', 'touch alive', 'if [ -f exit ]; then echo "EXIT $(cat exit)"; elif [ -f pid ] && ! kill -0 "$(cat pid)" 2>/dev/null; then echo "EXIT 255"; else echo RUNNING; fi', `tail -c +${offset + 1} out | head -c ${max}`].join('\n'),
+    [`D=${BASE}/${runId}`, 'cd "$D" 2>/dev/null || { echo GONE; exit 0; }', 'touch alive lease', 'if [ -f exit ]; then echo "EXIT $(cat exit)"; elif [ -f pid ] && ! kill -0 "$(cat pid)" 2>/dev/null; then echo "EXIT 255"; else echo RUNNING; fi', `tail -c +${offset + 1} out | head -c ${max}`].join('\n'),
     30_000,
   );
   if (r.code !== 0) throw new Error(r.stderr.trim() || `Could not read the run (exit ${r.code}).`);

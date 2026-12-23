@@ -463,6 +463,7 @@ export function createElectronWorkspaceHost(
       },
       'theme:reset': () => themeService.reset(),
     "workspace:snapshot": () => workspace.snapshot(),
+    "briefing:dismiss": () => workspace.dismissBriefing(),
     "transcript:get": (i: { taskId: string }) => workspace.transcript(i.taskId),
     "project:pickDirectory": async () => {
       const r = await dialog.showOpenDialog(win(), {
@@ -481,6 +482,10 @@ export function createElectronWorkspaceHost(
     "research:get": (i: { researchId: string }) => workspace.researchLoad(i.researchId),
     "research:save": (i: { researchId: string; doc: ResearchDoc }) => workspace.researchSave(i.researchId, i.doc),
     "research:notes": (i: { researchId: string }) => workspace.researchLoadNotes(i.researchId),
+    "research:approvals": (i: { researchId: string }) => workspace.researchLoadApprovals(i.researchId),
+    "research:cleanupCandidates": (i: { researchId: string }) => workspace.researchCleanupCandidates(i.researchId),
+    "research:retire": (i: { researchId: string; nodeIds: string[]; forceWorktree?: boolean; archiveNodes?: boolean; deleteNodes?: boolean }) =>
+      workspace.researchRetire(i.researchId, { nodeIds: i.nodeIds, forceWorktree: i.forceWorktree, archiveNodes: i.archiveNodes, deleteNodes: i.deleteNodes }),
     "research:message": (i: { researchId: string; nodeIds: string[]; text: string; images?: ImageRef[] }) =>
       workspace.researchMessage(i.researchId, i.nodeIds, i.text, i.images),
     "research:dissolve": (i: { researchId: string }) => workspace.researchDissolve(i.researchId),

@@ -123,6 +123,8 @@ export interface Task {
   /** The memory this session has been given and at which version (its updatedAt), and what it said: what
    *  the next message brings it is the difference (new, changed, no longer applying). */
   memorySeen?: Record<string, { at: string; body: string }>;
+  /** Timestamp of the latest side-channel team approval already synced into this agent's main context. */
+  approvalSeenAt?: string;
   /** Mock-provider script name; ignored by native providers. */
   mockScript?: string;
   /** Slash commands the native CLI says this session accepts (latest list it sent); for the composer's "/" menu. */
@@ -131,6 +133,8 @@ export interface Task {
   researchManager?: boolean;
   /** Started by a research (its lead, an aspect's or an experiment's agent): it does not write the CLI's own memory. */
   researchAgent?: boolean;
+  /** Programs whose commands the user allowed in its current session ("Allow git commands for this session"). */
+  allowPrograms?: { session: string; programs: string[] };
   /** Overrides settings.permissionMode for this agent. */
   permissionMode?: PermissionMode;
   /** Null selects the model default; unset leaves provider settings alone. */
@@ -310,6 +314,8 @@ export interface AttentionQuestion {
   isSecret?: boolean;
   /** Free-text answer allowed besides the options. */
   allowOther?: boolean;
+  /** True when the user may submit without answering this question. */
+  optional?: boolean;
 }
 
 export const GEMINI_WEB_MODELS = ['Carbon', 'Neon', 'Helium', 'Hydrogen', 'auto'] as const;
@@ -422,6 +428,30 @@ export interface LeftBridges {
 export interface DaemonLeft {
   host: string;
   since: string;
+}
+
+/** One item in the "while you were away" catch-up briefing shown when the app reconnects to remote hosts. */
+export interface AwayBriefingItem {
+  at?: string;
+  taskId?: string;
+  alias?: string;
+  host?: string;
+  researchId?: string;
+  text: string;
+  detail?: string;
+  kind?: string;
+}
+
+/** Structured summary of remote work that ran while the desktop app was closed. */
+export interface AwayBriefing {
+  since: string;
+  hosts: string[];
+  active: AwayBriefingItem[];
+  started: AwayBriefingItem[];
+  completed: AwayBriefingItem[];
+  approvals: AwayBriefingItem[];
+  waiting: AwayBriefingItem[];
+  alerts: AwayBriefingItem[];
 }
 
 export interface TranscriptItem {
@@ -660,6 +690,10 @@ export interface Settings {
   onboarding?: { started?: boolean; dismissed?: boolean; voiceSkipped?: boolean; remoteSkipped?: boolean; languageChosen?: boolean };
   /** Overview tiles: 1, 2, 4, 6 or 9; unset or 0 = automatic (every agent that is busy or recently was). */
   overviewSlots?: number;
+  /** Task IDs explicitly pinned to the Overview by the user (always shown, including team members). */
+  overviewPinned?: string[];
+  /** Custom tile order in the Overview (task IDs), updated when the user drags tiles to rearrange them. */
+  overviewOrder?: string[];
   /** When true every voice route needs a click, even if high confidence. */
   alwaysConfirmVoice: boolean;
   /** Open the mic on launch, like joining a call. */
@@ -892,6 +926,8 @@ export interface WorkspaceSnapshot {
   /** What is kept an eye on (shared/monitors.ts), and each one's latest reading by id. */
   monitors?: import('./monitors').Monitor[];
   monitorReadings?: Record<string, import('./monitors').MonitorReading>;
+  /** Catch-up briefing of what happened on remote SSH hosts while the desktop app was away. */
+  awayBriefing?: AwayBriefing;
 }
 
 export interface DispatchResult {

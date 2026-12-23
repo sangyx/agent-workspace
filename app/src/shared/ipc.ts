@@ -69,6 +69,8 @@ const researchNode = z.object({
   provenance: z
     .object({ commit: short.optional(), branch: short.optional(), dirty: z.boolean().optional(), cwd: z.string().max(2000).optional(), host: short.optional(), command: z.string().max(2000).optional(), log: z.string().max(2000).optional(), at: z.string().max(40) })
     .optional(),
+  archived: z.boolean().optional(),
+  retiredAt: z.string().max(40).optional(),
   createdAt: z.string().max(40),
 });
 const researchDoc = z.object({
@@ -91,6 +93,15 @@ export const ipcSchemas = {
   'research:get': z.object({ researchId: id }),
   'research:save': z.object({ researchId: id, doc: researchDoc }),
   'research:notes': z.object({ researchId: id }),
+  'research:approvals': z.object({ researchId: id }),
+  'research:cleanupCandidates': z.object({ researchId: id }),
+  'research:retire': z.object({
+    researchId: id,
+    nodeIds: z.array(id).min(1).max(500),
+    forceWorktree: z.boolean().optional(),
+    archiveNodes: z.boolean().optional(),
+    deleteNodes: z.boolean().optional(),
+  }),
   'research:message': z
     .object({ researchId: id, nodeIds: z.array(id).max(200), text, images: z.array(imageRef).max(10).optional() })
     .refine((v) => v.text.trim() || v.images?.length, { message: 'Nothing to send.' }),
@@ -106,6 +117,7 @@ export const ipcSchemas = {
   'research:view': z.object({ researchId: id, key: id, text: z.string().min(1).max(100_000) }),
   'research:create': z.object({ projectId: id, dir: z.string().max(200).optional(), title: z.string().min(1).max(300), goal: text, sample: z.boolean() }),
   'workspace:snapshot': z.object({}),
+  'briefing:dismiss': z.object({}),
   'update:check': z.object({}),
   'update:install': z.object({}),
   'transcript:get': z.object({ taskId: id }),
@@ -330,7 +342,7 @@ export const ipcSchemas = {
   'memory:scanImports': z.object({}),
   'memory:import': z.object({ items: z.array(z.object({ key: z.string().min(1).max(5000), scope: z.enum(['global', 'project']), projectId: id.optional() })).min(1).max(1000) }),
   'memory:syncNow': z.object({}),
-  'settings:update': z.object({ appearance: appearanceSchema.optional(), recognition: recognitionSchema.optional(), liveVoice: liveVoiceSchema.optional(), chatAppearance: chatAppearanceSchema.optional(), onboarding: z.object({ started: z.boolean().optional(), dismissed: z.boolean().optional(), voiceSkipped: z.boolean().optional(), remoteSkipped: z.boolean().optional(), languageChosen: z.boolean().optional() }).optional(), overviewSlots: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(4), z.literal(6), z.literal(9)]).optional(), alwaysConfirmVoice: z.boolean().optional(), autoListen: z.boolean().optional(), language: z.enum(['en', 'zh']).optional(), permissionMode: z.enum(['auto', 'edits', 'ask']).optional(), mainAgent: z.enum(['off', ...CODING_PROVIDERS] as ['off', ...CodingProvider[]]).optional(), defaultProvider: z.enum(['auto', ...CODING_PROVIDERS] as ['auto', ...CodingProvider[]]).optional(), sttModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), routerModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), voicePauseMs: z.number().int().min(800).max(8000).optional(), micMode: z.enum(['open', 'toggle', 'hold', 'both']).optional(), micShortcut: z.string().regex(/^((Meta|Control|Alt|Shift)\+){0,4}(Space|[A-Z0-9]|F([1-9]|1[0-9])|Up|Down|Left|Right)$/).optional(), mainChapters: z.enum(['auto', 'off']).optional(), memorySync: z.boolean().optional(), openTurns: z.number().int().min(0).max(5).optional(), toolsOpen: z.enum(['folded', 'failed', 'all']).optional(), idleAfterDays: z.number().int().min(0).max(30).optional(), mainCallsPerTurn: z.number().int().min(5).max(100).optional(), mainForksPerTurn: z.number().int().min(1).max(5).optional(), commandTimeoutMin: z.number().int().min(1).max(120).optional(), keepAwake: z.boolean().optional() }),
+  'settings:update': z.object({ appearance: appearanceSchema.optional(), recognition: recognitionSchema.optional(), liveVoice: liveVoiceSchema.optional(), chatAppearance: chatAppearanceSchema.optional(), onboarding: z.object({ started: z.boolean().optional(), dismissed: z.boolean().optional(), voiceSkipped: z.boolean().optional(), remoteSkipped: z.boolean().optional(), languageChosen: z.boolean().optional() }).optional(), overviewSlots: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(4), z.literal(6), z.literal(9)]).optional(), overviewPinned: z.array(id).max(200).optional(), overviewOrder: z.array(id).max(200).optional(), alwaysConfirmVoice: z.boolean().optional(), autoListen: z.boolean().optional(), language: z.enum(['en', 'zh']).optional(), permissionMode: z.enum(['auto', 'edits', 'ask']).optional(), mainAgent: z.enum(['off', ...CODING_PROVIDERS] as ['off', ...CodingProvider[]]).optional(), defaultProvider: z.enum(['auto', ...CODING_PROVIDERS] as ['auto', ...CodingProvider[]]).optional(), sttModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), routerModel: z.string().regex(/^[\w.:-]{1,80}$/).optional(), voicePauseMs: z.number().int().min(800).max(8000).optional(), micMode: z.enum(['open', 'toggle', 'hold', 'both']).optional(), micShortcut: z.string().regex(/^((Meta|Control|Alt|Shift)\+){0,4}(Space|[A-Z0-9]|F([1-9]|1[0-9])|Up|Down|Left|Right)$/).optional(), mainChapters: z.enum(['auto', 'off']).optional(), memorySync: z.boolean().optional(), openTurns: z.number().int().min(0).max(5).optional(), toolsOpen: z.enum(['folded', 'failed', 'all']).optional(), idleAfterDays: z.number().int().min(0).max(30).optional(), mainCallsPerTurn: z.number().int().min(5).max(100).optional(), mainForksPerTurn: z.number().int().min(1).max(5).optional(), commandTimeoutMin: z.number().int().min(1).max(120).optional(), keepAwake: z.boolean().optional() }),
   'theme:get': z.object({}),
   'theme:set': z.object({ theme: z.enum(BUILTIN_THEMES) }),
   'theme:setShell': z.object({ shell: z.enum(THEME_SHELLS) }),

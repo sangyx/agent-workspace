@@ -2,6 +2,60 @@
 
 Entries from v0.16.2 on are written by release-please from the Conventional Commit titles of merged pull requests (see CONTRIBUTING.md). Earlier releases: [GitHub releases](https://github.com/Flitternie/agent-workspace/releases).
 
+## [0.25.6](https://github.com/Flitternie/agent-workspace/compare/v0.25.5...v0.25.6) (2026-12-23)
+
+
+### Features
+
+* **overview,research:** customizable Overview blocks (pinning, drag-and-drop reordering, and hiding unpinned team members from Overview & Away Briefing), unified team pending approvals queue with one-click Approve all, and lead self-governance MCP tools (`research_members`, enhanced `research_retire` with aspect/subtree/zombie/`stop_running` support, and lossless tree reorganization via `research_update(parent)`) ([#197](https://github.com/Flitternie/agent-workspace/pull/197)) ([fc64da1](https://github.com/Flitternie/agent-workspace/commit/fc64da1))
+
+
+### Bug Fixes
+
+* **research:** keep team permission approvals out of main conversation history online (no main-chat fallback when side-channel review fails, Tier-0 auto-allow for multi-line pure read-only shell scripts), offline (Codex daemon Tier-0 auto-allow and ephemeral read-only `thread/fork` side-channel approvals), and in chat UI (collapse legacy delegated approval turns with a direct link to Approvals) ([#199](https://github.com/Flitternie/agent-workspace/pull/199)) ([1b9ede1](https://github.com/Flitternie/agent-workspace/commit/1b9ede1))
+
+## [0.25.5](https://github.com/Flitternie/agent-workspace/compare/v0.25.4...v0.25.5) (2026-12-22)
+
+
+### Bug Fixes
+
+* **research:** fix stale Codex side-approval fork, tail-clip team memory, inject latest user instructions, guard against unilateral denials on external or re-authorized actions, and auto-allow space-prefixed internal MCP tools ([#192](https://github.com/Flitternie/agent-workspace/pull/192)) ([419c270](https://github.com/Flitternie/agent-workspace/commit/419c270837d29b355acc3f9f12a615ef6b2644db))
+
+## [0.25.4](https://github.com/Flitternie/agent-workspace/compare/v0.25.3...v0.25.4) (2026-12-21)
+
+
+### Features
+
+* **runtime:** full offline SSH research continuity, host monitors, live catch-up, away briefing, and leak-free side-channel team approvals ([#188](https://github.com/Flitternie/agent-workspace/pull/188)) ([69692da](https://github.com/Flitternie/agent-workspace/commit/69692da7d3fa6a82212f4aa8c0e6d0dfdceef380))
+
+## [0.25.3](https://github.com/Flitternie/agent-workspace/compare/v0.25.2...v0.25.3) (2026-12-21)
+
+
+### Features
+
+* **acp:** align ACP auto-mode with Claude Code via worktree git sandbox, allow_always memory, and task-intent classifier ([#184](https://github.com/Flitternie/agent-workspace/pull/184)) ([6692801](https://github.com/Flitternie/agent-workspace/commit/6692801747c273c3163d6438ef21c427ef6eb928))
+
+## [0.25.2](https://github.com/Flitternie/agent-workspace/compare/v0.25.1...v0.25.2) (2026-12-21)
+
+
+### Features
+
+* smarter ACP auto-permissions, side-channel team approvals log, and long-running member cleanup & archiving ([#181](https://github.com/Flitternie/agent-workspace/pull/181)) ([c41f1dc](https://github.com/Flitternie/agent-workspace/commit/c41f1dca251d8111b7bffa098dbcc348ef5abc0b))
+
+## [0.25.1](https://github.com/Flitternie/agent-workspace/compare/v0.25.0...v0.25.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **acp:** fold companion Other fields and respect optional question fields ([#175](https://github.com/Flitternie/agent-workspace/issues/175)) ([9b59b2d](https://github.com/Flitternie/agent-workspace/commit/9b59b2d5e0e5b7c58e0be7f007cda8f89cd7b76b))
+* **acp:** stream Antigravity subagent steps and results from transcript logs ([#177](https://github.com/Flitternie/agent-workspace/issues/177)) ([bed5d8e](https://github.com/Flitternie/agent-workspace/commit/bed5d8e288164ec86125698c1ea9b2c74b1259ae))
+* **antigravity:** fewer approvals and history on the phone while away ([#172](https://github.com/Flitternie/agent-workspace/issues/172)) ([83ed46d](https://github.com/Flitternie/agent-workspace/commit/83ed46d2e386412cd16078a91835fa0b3a1e9a51))
+
+
+### Performance
+
+* use less power with a large workspace ([#171](https://github.com/Flitternie/agent-workspace/issues/171)) ([f31ee03](https://github.com/Flitternie/agent-workspace/commit/f31ee032cddd93e438d7093c274d15d92f96383b))
+
 ## [0.25.0](https://github.com/Flitternie/agent-workspace/compare/v0.24.0...v0.25.0) (2026-12-06)
 
 ### Features

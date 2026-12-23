@@ -29,7 +29,7 @@ import { AgentMemoryPanel, MemoryChip, RememberButton, RememberDialog } from './
 import { estimateTokens, PinChip, PinDialog, PinnedContextPanel } from './PinnedContext';
 import { extractTranscriptSelection, formatTranscriptItemsForPin } from '../pin-selection';
 import { menuAt, useContextMenu } from './ContextMenu';
-import { agentMenuItems, canFork, EditableAgentName, RemoveAgentDialog, type AgentField } from './AgentMenu';
+import { agentMenuItems, canFork, EditableAgentName, isOverviewPinned, RemoveAgentDialog, toggleOverviewPin, type AgentField } from './AgentMenu';
 import { RetryNotice } from './Retry';
 import { UsageChips } from './SessionUsage';
 import { FindBar } from './FindBar';
@@ -42,6 +42,7 @@ import { MainLanes, MainLanesMini } from './MainLanes';
 import { mainLanes } from '../../shared/main-lanes';
 import { chapters } from '../../shared/chapters';
 import { sessionMap, type MapGrouping } from '../../shared/session-map';
+import { partitionApprovalTurns } from '../../shared/research';
 import { sessionChanges, turnChanges } from '../turn-changes';
 import { ChangesPanel, type FilesFilter } from './ChangesPanel';
 import { SideTabs, type SideTabSpec, type ToolChoice } from './SideTabs';
@@ -59,7 +60,21 @@ import { activeSlashCommand, composerMenu } from '../../shared/commandMenu';
 import { fileKey, readActive, readTabs, saveActive, savedPreview, savePreview, saveTabs, tabFile, tabTool, toolKey, withTab, type PreviewState, type TabKey, type ToolTab } from '../preview-store';
 import { draftText, setDraftText, setDraftImages, useDraft } from '../drafts';
 
-export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapshot: WorkspaceSnapshot; task: Task; transcript: TranscriptItem[]; now: number; onOpen?: (taskId: string) => void }) {
+export function FocusView({
+  snapshot,
+  task,
+  transcript,
+  now,
+  onOpen,
+  onOpenResearchApprovals,
+}: {
+  snapshot: WorkspaceSnapshot;
+  task: Task;
+  transcript: TranscriptItem[];
+  now: number;
+  onOpen?: (taskId: string) => void;
+  onOpenResearchApprovals?: (researchId: string) => void;
+}) {
   const directoryWarning = warningText(task.sharedCwdWarning || '');
   /** An @name that is another agent (dropped from the sidebar), and that agent's name as shown. */
   const isAgentRef = (ref: string) => !!findAgentIn(snapshot.tasks, ref);
@@ -93,6 +108,7 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
   const connected = snapshot.connectedTaskIds.includes(task.taskId);
   const session = snapshot.sessions.find((s) => s.localId === task.sessionLocalId);
   const project = snapshot.projects.find((p) => p.projectId === task.projectId);
+  const researchTeam = snapshot.research.find((r) => r.taskIds.includes(task.taskId));
   // The side column: the tabs the user opened (tools and files), one shown, or closed (its tabs kept). Per agent.
   const [tabs, setTabsState] = useState<TabKey[]>(() => readTabs(task.taskId));
   const [active, setActiveState] = useState<TabKey | null>(() => readActive(task.taskId));
@@ -591,6 +607,17 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
                 onToggle={() => toggleTool('memory')}
               />
               <PinChip task={task} open={sideKind === 'pins'} onToggle={() => toggleTool('pins')} />
+              {researchTeam && onOpenResearchApprovals ? (
+                <button
+                  type="button"
+                  className="meta-link"
+                  title={t('View team approval log')}
+                  onClick={() => onOpenResearchApprovals(researchTeam.id)}
+                  data-testid="focus-open-approvals"
+                >
+                  <Icon name="approve" size={12} /> {t('Approvals')}
+                </button>
+              ) : null}
               <UsageChips task={task} limits={snapshot.limits?.[accountKey(task)]} now={now} only={['tokens']} />
               {/* Its folder: a click opens it as a tree in the side column (under the composer instead, in skins that put it there). */}
               {/* (Not the coordinator's: it belongs to no project, and its folder is the app's own.) */}
@@ -718,7 +745,16 @@ export function FocusView({ snapshot, task, transcript, now, onOpen }: { snapsho
             ) : null}
             <PreviewContext.Provider value={previewCtx}>
               <ErrorBoundary compact resetKey={task.taskId}>
-                <Transcript items={transcript} main={isMainAgent(task)} task={task} snapshot={snapshot} onOpen={onOpen} onForkFrom={forkable ? forkFrom : undefined} onPinned={() => openTool('pins')} />
+                <Transcript
+                  items={transcript}
+                  main={isMainAgent(task)}
+                  task={task}
+                  snapshot={snapshot}
+                  onOpen={onOpen}
+                  onForkFrom={forkable ? forkFrom : undefined}
+                  onPinned={() => openTool('pins')}
+                  onOpenApprovals={researchTeam && onOpenResearchApprovals ? () => onOpenResearchApprovals(researchTeam.id) : undefined}
+                />
               </ErrorBoundary>
             </PreviewContext.Provider>
             {/* Requests wait at the end of the conversation, where the agent asked, above the reply box. */}
@@ -1127,7 +1163,20 @@ function TaskName({ task, tasks, snapshot }: { task: Task; tasks: Task[]; snapsh
       className={`task-name${editing ? ' editing' : ''}`}
       data-testid="focus-title"
       onDoubleClick={() => editing || setEditing('name')}
-      onContextMenu={(e) => editing || menu.open(menuAt(e, agentMenuItems(task, { onRename: setEditing, onRemove: () => setRemoving(true) })))}
+      onContextMenu={(e) =>
+        editing ||
+        menu.open(
+          menuAt(
+            e,
+            agentMenuItems(task, {
+              onRename: setEditing,
+              onRemove: () => setRemoving(true),
+              pinned: isOverviewPinned(snapshot.settings, task.taskId),
+              onTogglePin: () => void toggleOverviewPin(snapshot, task.taskId).catch(() => {}),
+            }),
+          ),
+        )
+      }
       title={editing ? undefined : t('Double-click to rename')}
     >
       <EditableAgentName task={task} tasks={tasks} editing={editing} onDone={() => setEditing(null)} />
@@ -1141,7 +1190,25 @@ function TaskName({ task, tasks, snapshot }: { task: Task; tasks: Task[]; snapsh
 // conversation itself only when what it shows changes.
 // Turns drawn on opening, and added each time the top is reached.
 const RECENT_TURNS = 6;
-const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpen, onForkFrom, onPinned }: { items: TranscriptItem[]; main?: boolean; task: Task; snapshot: WorkspaceSnapshot; onOpen?: (taskId: string) => void; onForkFrom?: (prompt: string) => void; onPinned?: () => void }) {
+const Transcript = memo(function Transcript({
+  items,
+  main,
+  task,
+  snapshot,
+  onOpen,
+  onForkFrom,
+  onPinned,
+  onOpenApprovals,
+}: {
+  items: TranscriptItem[];
+  main?: boolean;
+  task: Task;
+  snapshot: WorkspaceSnapshot;
+  onOpen?: (taskId: string) => void;
+  onForkFrom?: (prompt: string) => void;
+  onPinned?: () => void;
+  onOpenApprovals?: () => void;
+}) {
   const commands = useMemo(() => commandsFor(snapshot.commands, task), [snapshot.commands, task]);
   // A fork starts before one of the user's prompts after the first (the first is a new agent).
   const firstPrompt = items.find((x) => x.role === 'user')?.id;
@@ -1531,9 +1598,42 @@ const Transcript = memo(function Transcript({ items, main, task, snapshot, onOpe
             {t('Show earlier messages')}
           </button>
         ) : null}
-        {turns.map((turn, i) => {
-          if (i < start) return null;
+        {partitionApprovalTurns(turns).map((part) => {
+          // Turns before the window drawn so far are not drawn (an approvals run wholly before it neither).
+          if (part.kind === 'turn' ? part.index < start : part.startIndex + part.turns.length <= start) return null;
           const entries = (list: TranscriptItem[]) => groupNotices(groupTranscript(list, main), main).map(renderEntry);
+          if (part.kind === 'approvals') {
+            return (
+              <details key={`ap-${part.turns[0]?.user?.id ?? part.startIndex}`} className="turn-fold approval-turns-fold" data-testid="approval-turns-fold">
+                <summary>
+                  <Icon name="chevron" size={11} />
+                  <Icon name="approve" size={12} />
+                  <span>{t(part.turns.length === 1 ? '{n} team approval hidden from chat' : '{n} team approvals hidden from chat', { n: part.turns.length })}</span>
+                  {onOpenApprovals ? (
+                    <button
+                      type="button"
+                      className="link small approval-turns-link"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onOpenApprovals();
+                      }}
+                    >
+                      {t('Approvals')}
+                    </button>
+                  ) : null}
+                </summary>
+                <div className="turn-steps">
+                  {part.turns.map((turn, j) => (
+                    <Fragment key={turn.user?.id ?? `ap-${part.startIndex}-${j}`}>
+                      {entries([...(turn.user ? [turn.user] : []), ...turn.steps, ...(turn.final ? [turn.final] : [])].sort((x, y) => order.get(x.id)! - order.get(y.id)!))}
+                    </Fragment>
+                  ))}
+                </div>
+              </details>
+            );
+          }
+          const { turn, index: i } = part;
           if (!foldsTurn(turn, i, turns.length, snapshot.settings.openTurns ?? OPEN_TURNS)) return <Fragment key={turn.user?.id ?? `t${i}`}>{entries([...(turn.user ? [turn.user] : []), ...turn.steps, ...(turn.final ? [turn.final] : [])].sort((x, y) => order.get(x.id)! - order.get(y.id)!))}</Fragment>;
           // An earlier turn: the message, what the agent did folded into one line, and its answer.
           return (

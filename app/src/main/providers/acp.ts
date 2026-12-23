@@ -1,5 +1,6 @@
 import { autoAgentTool, contextReader } from '../peer-tools';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { allowedProgram, autoAllow, isDestructiveCommand, programOf, programOption, toolCommand } from './acp-approvals';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -25,6 +26,7 @@ import type { ApprovalResponse, Delivery, ForkSessionOpts, HistoryImage, ImageIn
 import { conversationCopy, COPY_NOTE, parseCopy, type SaidLine } from '../../shared/conversation-copy';
 import { cleanUserText } from './user-text';
 import { AcpSubtasks } from './subtasks';
+import { AntigravitySubagentWatcher, parseAntigravitySubagent } from './antigravity-subagent';
 
 // Any CLI with an Agent Client Protocol server (agentclientprotocol.com, protocol version 1): JSON-RPC
 // 2.0, one message per line, over the CLI's stdin/stdout; this app is the client. The CLI keeps its
@@ -532,10 +534,10 @@ export class AcpAdapter implements ProviderAdapter {
     return mergeEnv(base, this.spec.env, extra);
   }
 
-  spawn(cwd: string, host?: string, extraEnv?: Record<string, string>, adopt?: { runId: string; offset: number; seen: number }): AcpConnection {
+  spawn(cwd: string, host?: string, extraEnv?: Record<string, string>, extraArgs: string[] = [], adopt?: { runId: string; offset: number; seen: number }): AcpConnection {
     const override = this.override();
     if (host) {
-      const argv = (override ?? [this.spec.command, ...this.spec.args]).map(shq).join(' ');
+      const argv = (override ?? [this.spec.command, ...this.spec.args, ...extraArgs]).map(shq).join(' ');
       // (The host's own value of a merged variable is not known here: ours, as given.)
       const env = Object.entries(this.agentEnv({}, extraEnv)).map(([k, v]) => `export ${k}=${shq(v)}; `).join('');
       // `cd -P`: a logical $PWD through a symlinked folder would make the agent's workspace root the link.
@@ -546,7 +548,7 @@ export class AcpAdapter implements ProviderAdapter {
     const argv = override ?? (() => {
       const exe = this.executable();
       if (!exe) throw new Error(`${this.spec.label} CLI not found on PATH.`);
-      return [exe, ...this.spec.args];
+      return [exe, ...this.spec.args, ...extraArgs];
     })();
     const [exe, ...args] = argv;
     const base = childEnv();
@@ -821,6 +823,8 @@ interface PendingPermission {
   rpcId: string | number;
   options: Array<{ optionId: string; name: string; kind: string }>;
   toolCallId?: string;
+  /** The shell command being requested (if execute), so native `allow_always` also teaches session program rules. */
+  command?: string;
   /** The folder its "allow this folder" option allows for the rest of the session. */
   folder?: string;
   /** A form (elicitation/create): its fields, answered by name. */
@@ -835,33 +839,146 @@ interface FormField {
   name: string;
   type: string;
   multi?: boolean;
-  /** The offered values, and the field for an answer of one's own instead (OpenCode: `<name>_custom`). */
+  /** The offered values, and the field for an answer of one's own instead (OpenCode: `<name>_custom`, Antigravity: `<name>_other` / `Other`). */
   values?: string[];
   other?: string;
+  /** True when the schema marks this field as optional (not listed in `required`). */
+  optional?: boolean;
   /** Option labels (what the question card answers with) to the values. */
   labels?: Record<string, string>;
 }
 
+const OTHER_DESC_RE = /^(?:optional\s+)?(?:free-form|custom)\s+answer\s+(?:to|for):\s*(.+)$/i;
+const OTHER_TITLE_RE = /^(?:other|custom)$/i;
+const OTHER_HINT_RE = /\b(?:other|custom|free-form|own answer)\b/i;
+
+function isPlainStringProp(raw: unknown): boolean {
+  const p = rec(raw);
+  const type = str(p.type) || 'string';
+  return type === 'string' && !arr(p.enum).length && !arr(p.oneOf).length && !arr(p.anyOf).length;
+}
+
+function propChoices(p: Rec): { type: string; multi: boolean; choices: string[]; titles: Rec[] } {
+  const type = str(p.type) || 'string';
+  const items = rec(p.items);
+  const multi = type === 'array';
+  const choices = arr(multi ? (items.enum ?? arr(items.anyOf).map((o) => rec(o).const)) : (p.enum ?? arr(p.oneOf).map((o) => rec(o).const))).filter((v) => typeof v === 'string') as string[];
+  const titles = arr(multi ? items.anyOf : p.oneOf).map(rec);
+  return { type, multi, choices, titles };
+}
+
 export function formQuestions(schema: Rec): { questions: AttentionQuestion[]; fields: FormField[] } {
   const props = rec(schema.properties);
+  const entries = Object.entries(props);
+  const required = Array.isArray(schema.required) ? new Set(schema.required.filter((x): x is string => typeof x === 'string')) : undefined;
+
+  // Match companion free-form "Other" fields (OpenCode `<name>_custom`, Antigravity `<name>_other`
+  // or `title: "Other"` / `Optional free-form answer to: <question>`) to their choice question.
+  const foldedOther = new Map<string, string>();
+  const consumed = new Set<string>();
+  const claim = (parent: string, cand: string) => {
+    foldedOther.set(parent, cand);
+    consumed.add(cand);
+  };
+  for (let i = 0; i < entries.length; i++) {
+    const [name, raw] = entries[i];
+    if (consumed.has(name)) continue;
+    const p = rec(raw);
+    const { type, choices } = propChoices(p);
+    if (type === 'boolean' || !choices.length) continue;
+
+    // 1. Naming-convention suffix on the same base name.
+    const suffixMatch = [`${name}_custom`, `${name}_other`, `${name}Custom`, `${name}Other`].find((k) => k in props && !consumed.has(k) && isPlainStringProp(props[k]));
+    if (suffixMatch) {
+      claim(name, suffixMatch);
+      continue;
+    }
+
+    // 2. Description explicitly referencing this question ("Optional free-form answer to: <question>").
+    const targets = new Set([str(p.description).trim().toLowerCase(), str(p.title).trim().toLowerCase()].filter(Boolean));
+    const descMatch = entries.find(([candName, candRaw]) => {
+      if (candName === name || consumed.has(candName) || !isPlainStringProp(candRaw)) return false;
+      const m = OTHER_DESC_RE.exec(str(rec(candRaw).description).trim());
+      return !!m && targets.has(m[1].trim().toLowerCase());
+    });
+    if (descMatch) {
+      claim(name, descMatch[0]);
+      continue;
+    }
+
+    // 3. Adjacent optional plain-string field titled "Other" / "Custom".
+    const next = entries[i + 1];
+    if (next && !consumed.has(next[0]) && isPlainStringProp(next[1]) && (!required || !required.has(next[0]))) {
+      const np = rec(next[1]);
+      const ndesc = str(np.description).trim();
+      if (OTHER_TITLE_RE.test(str(np.title).trim()) && (!ndesc || OTHER_HINT_RE.test(ndesc))) {
+        claim(name, next[0]);
+      }
+    }
+  }
+
   const questions: AttentionQuestion[] = [];
   const fields: FormField[] = [];
-  for (const [name, raw] of Object.entries(props)) {
-    if (name.endsWith('_custom') && props[name.slice(0, -'_custom'.length)]) continue; // folded into its question
+  for (const [name, raw] of entries) {
+    if (consumed.has(name)) continue; // folded into its question
     const p = rec(raw);
-    const type = str(p.type) || 'string';
-    const items = rec(p.items);
-    const multi = type === 'array';
-    const choices = arr(multi ? (items.enum ?? arr(items.anyOf).map((o) => rec(o).const)) : (p.enum ?? arr(p.oneOf).map((o) => rec(o).const))).filter((v) => typeof v === 'string') as string[];
-    const titles = arr(multi ? items.anyOf : p.oneOf).map(rec);
+    const { type, multi, choices, titles } = propChoices(p);
     const label = (v: string) => str(titles.find((t) => t.const === v)?.title) || v;
     const options = type === 'boolean' ? [{ id: 'true', label: 'Yes' }, { id: 'false', label: 'No' }] : choices.map((v) => ({ id: v, label: label(v) }));
-    const other = props[`${name}_custom`] ? `${name}_custom` : undefined;
-    questions.push({ id: name, question: str(p.description) || str(p.title) || name, header: str(p.title) || undefined, options, multiSelect: multi || undefined, allowOther: !options.length || !!other || undefined });
+    const other = foldedOther.get(name);
+    const optional = required ? !required.has(name) : false;
+    const allowOther = !options.length || !!other;
+    questions.push({
+      id: name,
+      question: str(p.description) || str(p.title) || name,
+      header: str(p.title) || undefined,
+      options,
+      multiSelect: multi || undefined,
+      allowOther,
+      ...(optional ? { optional: true } : {}),
+    });
     const labels = Object.fromEntries(options.filter((o) => o.label !== o.id).map((o) => [o.label, o.id]));
-    fields.push({ name, type, multi, ...(choices.length ? { values: choices } : {}), ...(other ? { other } : {}), ...(Object.keys(labels).length && type !== 'boolean' ? { labels } : {}) });
+    fields.push({
+      name,
+      type,
+      multi,
+      ...(choices.length ? { values: choices } : {}),
+      ...(other ? { other } : {}),
+      ...(optional ? { optional: true } : {}),
+      ...(Object.keys(labels).length && type !== 'boolean' ? { labels } : {}),
+    });
   }
   return { questions, fields };
+}
+
+/** Formats user answers back into the ACP `elicitation/create` `content` object. */
+export function formAnswers(form: FormField[], answers: Record<string, string>): Rec {
+  const content: Rec = {};
+  for (const f of form) {
+    const given = answers[f.name];
+    if (given === undefined || (f.optional && !given.trim())) continue;
+    if (f.multi) {
+      const whole = f.labels?.[given] ?? given;
+      if (f.values?.includes(whole)) {
+        content[f.name] = [whole];
+        continue;
+      }
+      const parts = given.split(/\s*,\s*/).map((x) => f.labels?.[x] ?? x).filter(Boolean);
+      if (f.other && f.values) {
+        const picked = parts.filter((x) => f.values!.includes(x));
+        const custom = parts.filter((x) => !f.values!.includes(x));
+        if (picked.length) content[f.name] = picked;
+        if (custom.length) content[f.other] = custom.join(', ');
+      } else {
+        content[f.name] = parts;
+      }
+      continue;
+    }
+    const v = f.labels?.[given] ?? given;
+    if (f.other && f.values && !f.values.includes(v)) content[f.other] = v;
+    else content[f.name] = f.type === 'boolean' ? /^(true|yes)$/i.test(v) : f.type === 'number' || f.type === 'integer' ? Number(v) : v;
+  }
+  return content;
 }
 
 class AcpSession implements ProviderSession {
@@ -899,6 +1016,8 @@ class AcpSession implements ProviderSession {
   private tools = new Map<string, AcpTool>();
   private declined = new Set<string>();
   private requests = new Map<string, PendingPermission>();
+  /** Programs whose commands the user let it run for this session (ALLOW_PROGRAM). */
+  private allowedPrograms = new Set<string>();
   /** Folders outside its own the user let it edit for this session (ALLOW_FOLDER). */
   private allowedFolders = new Set<string>();
   private model?: { kind: 'config'; configId: string; current: string; list: ModelOption[] } | { kind: 'legacy'; current: string; list: ModelOption[]; variants?: EffortVariants; full?: string };
@@ -933,6 +1052,8 @@ class AcpSession implements ProviderSession {
   private skipAck = false;
   /** Its sub-agents (helper tool calls, OpenCode's child sessions). */
   private subtasks = new AcpSubtasks();
+  /** Tails Antigravity sub-agents' JSONL transcripts for live steps and reports. */
+  private agySubagents: AntigravitySubagentWatcher;
   /** The CLI retried a model request in this turn (OpenCode's opencode/retry). */
   private retried = false;
   /** The turn under way is one the agent started by itself (OpenCode, when a background sub-agent reports back): no prompt answers it. */
@@ -957,6 +1078,25 @@ class AcpSession implements ProviderSession {
     private historyOnly = false,
   ) {
     this.provider = adapter.provider;
+    for (const p of args.allowPrograms ?? []) this.allowedPrograms.add(p);
+    this.agySubagents = new AntigravitySubagentWatcher({
+      host: args.host,
+      runner: args.host ? () => adapter.runner(args.host!) : undefined,
+      cwd: () => this.workdir,
+      parentSessionId: () => this.sessionId,
+      onEvent: (id, ev) => {
+        if (this.closed || this.historyOnly) return;
+        this.lastUpdateAt = Date.now();
+        this.stallSaid = false;
+        const events =
+          ev.kind === 'step'
+            ? this.subtasks.step(id, ev.text)
+            : ev.kind === 'report'
+              ? this.subtasks.report(id, ev.text)
+              : this.subtasks.finish(id, ev.kind === 'done' ? 'done' : 'failed', ev.text);
+        for (const e of events) this.emit(e);
+      },
+    });
   }
 
   private get label(): string {
@@ -988,7 +1128,12 @@ class AcpSession implements ProviderSession {
     // Its CLI still runs on its host (left there when the app was closed): taken up as it is. Asking it to load or
     // resume the session would stop what it started in the background (Antigravity ends those commands and schedules).
     const adopt = this.args.host && this.args.resumeNativeSessionId && !this.historyOnly ? this.args.adopt : undefined;
-    const conn = this.adapter.spawn(this.args.cwd, this.args.host, native.env, adopt);
+    // Antigravity (`agy acp --add-dir`) needs worktree shared `.git` dirs in its terminal sandbox so local git works without BypassSandbox.
+    const addDirs =
+      this.adapter.spec.id === 'antigravity' && this.args.sandboxDirs?.length
+        ? (await Promise.all(this.args.sandboxDirs.map((d) => this.adapter.physicalCwd(d, this.args.host)))).flatMap((d) => ['--add-dir', d])
+        : [];
+    const conn = this.adapter.spawn(this.args.cwd, this.args.host, native.env, addDirs, adopt);
     this.conn = conn;
     conn.onNotification = (method, p) => {
       if (method === 'session/update') this.update(p);
@@ -1049,8 +1194,8 @@ class AcpSession implements ProviderSession {
       const systemPrompt = instructions && sessionCaps.systemPrompt
         ? { systemPrompt: { mode: 'append', content: [{ type: 'text', text: instructions }] } }
         : {};
-      // Symlinks resolved here too, as the agent sees its folder.
-      const extra = await Promise.all([...native.additionalDirectories, ...(this.args.additionalDirectories ?? [])].map((d) => this.adapter.physicalCwd(d, this.args.host)));
+      // Symlinks resolved here too, as the agent sees its folder. Include sandboxDirs (e.g. worktree `.git`) for CLI sandbox access.
+      const extra = await Promise.all([...native.additionalDirectories, ...(this.args.additionalDirectories ?? []), ...(this.args.sandboxDirs ?? [])].map((d) => this.adapter.physicalCwd(d, this.args.host)));
       const dirs = sessionCaps.additionalDirectories && extra.length ? { additionalDirectories: [...new Set(extra)] } : {};
       const cwd = await this.adapter.physicalCwd(this.args.cwd, this.args.host);
       this.realCwd = cwd;
@@ -1130,6 +1275,7 @@ class AcpSession implements ProviderSession {
     this.working = false;
     this.background = false;
     this.stopTimers();
+    this.agySubagents.close();
     this.bridge?.close();
     this.bridge = undefined;
     this.peerBridge?.close();
@@ -1469,6 +1615,8 @@ class AcpSession implements ProviderSession {
     const retried = this.retried || !!rec(rec(result?._meta)[RETRY_META]).attempt;
     const stopped = str(result?.stopReason) === 'cancelled' || this.interruptRequested;
     if (stopped) this.stoppedAt = Date.now();
+    this.agySubagents.flushLocal();
+    this.agySubagents.stopAll();
     // A standalone Antigravity warning is a failed turn. The CLI already retried rate limits.
     const diagnostic = !stopped && this.provider === 'antigravity'
       ? (error instanceof Error ? error.message : this.lastAgentText).trim()
@@ -1555,18 +1703,17 @@ class AcpSession implements ProviderSession {
     if (!r || !this.conn) throw new Error(`This ${this.label} request is no longer pending.`);
     if (r.form) {
       const answers = response.answers;
-      const content: Rec = {};
-      for (const f of r.form) {
-        const given = answers?.[f.name];
-        if (given === undefined) continue;
-        const v = f.multi ? given.split(/\s*,\s*/).map((x) => f.labels?.[x] ?? x).join(',') : (f.labels?.[given] ?? given);
-        if (f.other && f.values && !f.multi && !f.values.includes(v)) content[f.other] = v;
-        else content[f.name] = f.type === 'boolean' ? /^(true|yes)$/i.test(v) : f.type === 'number' || f.type === 'integer' ? Number(v) : f.multi ? v.split(',').filter(Boolean) : v;
-      }
+      const content = answers ? formAnswers(r.form, answers) : {};
       this.conn.reply(r.rpcId, answers ? { action: 'accept', content } : { action: 'decline' });
       this.requests.delete(requestId);
       this.emit({ type: 'requestResolved', requestId, reason: answers ? 'answered' : 'declined' });
       return;
+    }
+    // The app's own "allow this program": allowed once now, and its commands from now on, in this session.
+    const program = allowedProgram(response.decision);
+    if (program) {
+      this.allowedPrograms.add(program);
+      response = { ...response, decision: (r.options.find((o) => o.kind === 'allow_once') ?? r.options.find((o) => o.kind.startsWith('allow')))?.optionId };
     }
     // The app's own "allow this folder": allowed once now, and edits under the folder from now on.
     if (response.decision === ALLOW_FOLDER && r.folder) {
@@ -1574,6 +1721,12 @@ class AcpSession implements ProviderSession {
       response = { ...response, decision: (r.options.find((o) => o.kind === 'allow_once') ?? r.options.find((o) => o.kind.startsWith('allow')))?.optionId };
     }
     const chosen = r.options.find((o) => o.optionId === response.decision);
+    // When the user picks the CLI's own "allow always" for a safe command (e.g. Antigravity's narrow prefix rule),
+    // also remember the program for this session so flag/chain/multiline variations stop re-prompting.
+    if (!program && chosen?.kind === 'allow_always' && r.command && !isDestructiveCommand(r.command)) {
+      const p = programOf(r.command);
+      if (p) this.allowedPrograms.add(p);
+    }
     // Anything but an offered option is a refusal (the agent's own reject option, else "cancelled").
     const reject = r.options.find((o) => o.kind === 'reject_once') ?? r.options.find((o) => o.kind.startsWith('reject'));
     const pick = chosen ?? reject;
@@ -1650,6 +1803,7 @@ class AcpSession implements ProviderSession {
     run.bridges = { ...(this.peerSuffix ? { suffix: this.peerSuffix } : {}), ...(this.peerBridge?.pin ? { peer: this.peerBridge.pin } : {}), ...(this.toolBridge?.pin ? { tools: this.toolBridge.pin } : {}) };
     this.closed = true;
     this.stopTimers();
+    this.agySubagents.close();
     // The research / workspace tools it was given were served from here: gone with the app.
     this.bridge?.close();
     this.peerBridge?.close();
@@ -1660,6 +1814,7 @@ class AcpSession implements ProviderSession {
   async close(): Promise<void> {
     this.closed = true;
     this.stopTimers();
+    this.agySubagents.close();
     this.conn?.kill();
     this.bridge?.close();
     this.peerBridge?.close();
@@ -1725,15 +1880,24 @@ class AcpSession implements ProviderSession {
       return void this.conn?.reply(rpcId, { outcome: choice ? { outcome: 'selected', optionId: choice.optionId } : { outcome: 'cancelled' } });
     }
     const edits = tool.kind === 'edit' ? editPaths(tool) : [];
-    const inAllowed = edits.length > 0 && edits.every((path) => [...this.allowedFolders].some((f) => inside(path, f)));
-    if (allow && (ours || inAllowed || this.autoAllowed(tool))) return void this.conn?.reply(rpcId, { outcome: { outcome: 'selected', optionId: allow.optionId } });
+    const mode = this.args.permissionMode ?? 'auto';
+    const allowedRoots = [
+      ...this.allowedFolders,
+      ...(mode !== 'ask' ? (this.args.additionalDirectories ?? []) : []),
+    ];
+    const inAllowed = edits.length > 0 && edits.every((path) => allowedRoots.some((f) => inside(path, f)));
+    // What only looks (and standard local checks in "auto"), and commands of a program the user allowed for this session (acp-approvals.ts).
+    const asked = { kind: tool.kind, command: tool.kind === 'execute' ? toolCommand(tool) : undefined };
+    const byRule = autoAllow(asked, mode, this.allowedPrograms);
+    if (allow && (ours || inAllowed || this.autoAllowed(tool) || byRule)) return void this.conn?.reply(rpcId, { outcome: { outcome: 'selected', optionId: allow.optionId } });
+    const program = allow ? programOption(asked, options.some((o) => o.kind === 'allow_always')) : undefined;
     // An edit outside its folder, and the agent offers no "always" (Antigravity): the app offers the folder for this session.
     const outside = edits.filter((path) => !inside(path, this.workdir));
     const near = allow && outside.length && !options.some((o) => o.kind === 'allow_always') ? commonFolder(outside.map((path) => dirname(isAbsolute(path) ? path : resolve(this.workdir, path)))) : undefined;
     // Never a whole disk or home folder at once.
     const folder = near && near !== '/' && near !== homedir() && !(this.args.host && /^\/(home|Users)\/[^/]+\/?$/.test(near)) ? near : undefined;
     const requestId = `acp-${String(rpcId)}-${toolCallId ?? randomUUID().slice(0, 6)}`;
-    this.requests.set(requestId, { rpcId, options, toolCallId, ...(folder ? { folder } : {}) });
+    this.requests.set(requestId, { rpcId, options, toolCallId, ...(asked.command ? { command: asked.command } : {}), ...(folder ? { folder } : {}) });
     const display = this.displayPeerCall(tool);
     const info = acpToolInfo(display, this.workdir);
     this.emit({
@@ -1744,6 +1908,7 @@ class AcpSession implements ProviderSession {
       options: [
         ...options.map((o) => ({ id: o.optionId, label: o.name || o.optionId, kind: PERMISSION_KINDS.find((k) => k === o.kind) })),
         ...(folder ? [{ id: ALLOW_FOLDER, label: 'Allow this folder for this session', kind: 'allow_always' as const }] : []),
+        ...(program ? [program] : []),
       ],
       highRisk: tool.kind === 'delete',
       toolCallId,
@@ -1938,6 +2103,10 @@ class AcpSession implements ProviderSession {
     if (!this.replaying && !this.historyOnly && AcpSubtasks.isAgentTool(tool.name)) {
       const output = arr(tool.content).map((c) => (rec(c).type === 'content' ? acpBlockText(rec(c).content) : '')).filter(Boolean).join('\n');
       for (const e of this.subtasks.tool(tool, output)) this.emit(e);
+      if (tool.name === 'invoke_subagent' && tool.status === 'completed') {
+        const info = parseAntigravitySubagent(tool.rawOutput, output, !!this.args.host);
+        if (info?.logPath) this.agySubagents.watch(tool.id, info.logPath);
+      }
     }
     return tool;
   }
