@@ -18,6 +18,7 @@ import type {
   ProviderCapabilities,
   RetryKind,
   TranscriptRole,
+  ReplyModel,
   TransientKind,
   UsageTokens,
   LimitWindow,
@@ -43,6 +44,7 @@ export type ProviderEvent =
   | { type: 'sessionStarted'; nativeSessionId: string; resumed: boolean }
   | {
       type: 'transcriptItem';
+      replyModel?: ReplyModel;
       itemId: string;
       role: TranscriptRole;
       text: string;

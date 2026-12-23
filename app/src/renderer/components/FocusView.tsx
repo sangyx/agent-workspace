@@ -23,6 +23,8 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { AgentName, Alias, attentionHeadline, displayName, Icon, isMainAgent, Kbd, PROVIDER_LABEL, ProviderTag, StatusDot, systemText, warningText } from './bits';
 import { Markdown } from './Markdown';
 import { ModelPicker } from './ModelPicker';
+import { ReplyFooter } from './ReplyFooter';
+import { gradeCheck } from '../quick-check';
 import { useStatusBarSlot } from '../theme-host';
 import { useActiveSkin, type SkinFocusSlotProps } from '../skins';
 import { AgentMemoryPanel, MemoryChip, RememberButton, RememberDialog } from './SessionMemory';
@@ -1421,6 +1423,24 @@ const Transcript = memo(function Transcript({
     seen.observe(button);
     return () => seen.disconnect();
   }, [start, showEarlier, scroll.ref]);
+  // Quick checks are scored here, against their own seeded answer key (never sent to the model).
+  const checks = useMemo(() => {
+    const out = new Map<string, string>();
+    let previous: number | undefined;
+    for (const { user, steps, final, live } of turns) {
+      if (!user || !final || live || !user.text.startsWith('Quick check #')) continue;
+      const assisted = steps.some((s) => s.role === 'tool' || s.role === 'user');
+      const sample = gradeCheck(user.text, final.text);
+      if (!sample || assisted) {
+        out.set(final.id, t('Unscored · check the prompt, answer format or tool use'));
+        continue;
+      }
+      const comparison = previous === undefined ? '' : t(' · Previous sample {score}/5', { score: previous });
+      out.set(final.id, t('Sample {score}/5', { score: sample.score }) + comparison + t(' · Answer key {answers}', { answers: sample.answers.join(', ') }));
+      previous = sample.score;
+    }
+    return out;
+  }, [turns]);
   const renderEntry = (entry: TranscriptItem | TranscriptItem[] | { notices: TranscriptItem[] }) => {
           if (Array.isArray(entry)) return <ToolGroup key={entry[0].id} items={entry} main={main} />;
           if ('notices' in entry) return <NoticeGroup key={entry.notices[0].id} notices={entry.notices} />;
@@ -1577,6 +1597,10 @@ const Transcript = memo(function Transcript({
                   </div>
                 );
               })()}
+              {item.role === 'assistant' && !item.streaming && item.text.trim() && (
+                <ReplyFooter model={item.replyModel} check={checks.get(item.id)}
+                  taskId={item === turns.at(-1)?.final && task.status !== 'running' && task.status !== 'starting' ? task.taskId : undefined} />
+              )}
               {item.streaming ? <span className="cursor" aria-hidden /> : null}
             </div>
           );
