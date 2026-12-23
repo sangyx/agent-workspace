@@ -4906,9 +4906,7 @@ export class Workspace {
       // conversation is in, to read; the conversation here keeps the short name.
       const message = slash
         ? await this.expandAgentMentions(task, text.trim())
-        : [handover, update, reminder, pinBlock, approvalBlock, ...ran, openNote, await this.expandAgentMentions(task, text)].filter(Boolean).join('
-
-');
+        : [handover, update, reminder, pinBlock, approvalBlock, ...ran, openNote, await this.expandAgentMentions(task, text)].filter(Boolean).join('\n\n');
       live.slashCommand = controlCommand ? `/${matchedCommand.name}` : undefined;
       live.slashPrevSummary = controlCommand ? task.summary : undefined;
       live.slashTurnSawReply = false;

@@ -202,7 +202,9 @@ async function prompt(s, text) {
     const toolCallId = 'call_' + n;
     const title = 'MCP Tool ' + peer[2];
     update(s, { sessionUpdate: 'tool_call', toolCallId, name: peer[1], title, kind: 'execute', status: 'pending' });
-    const choice = await permission(s, { toolCallId, title, kind: 'execute' }, [OPTIONS[0], OPTIONS[2]]);
+    // (As Antigravity sends an MCP call: its server and tool name in rawInput.)
+    const rawInput = peer[1] === 'call_mcp_tool' ? { ServerName: 'agents', ToolName: peer[2] } : undefined;
+    const choice = await permission(s, { toolCallId, title, kind: 'execute', ...(rawInput ? { rawInput } : {}) }, [OPTIONS[0], OPTIONS[2]]);
     update(s, { sessionUpdate: 'tool_call_update', toolCallId, status: choice === 'once' ? 'completed' : 'failed' });
     await stream(s, 'agent_message_chunk', choice);
     return 'end_turn';

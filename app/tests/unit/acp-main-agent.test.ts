@@ -251,6 +251,8 @@ it('recognizes only live Antigravity messaging and project reads in Auto, includ
       expect(await probe(name)).toHaveLength(0);
       expect(events.some((e) => e.type === 'transcriptItem' && e.role === 'tool' && e.toolStatus === 'completed')).toBe(true);
     }
+    // A name from an earlier start of the session (another tag) on our own server is still ours.
+    expect(await probe(reader.replace(/[0-9a-f]{16}$/, 'a'.repeat(16)))).toHaveLength(0);
     expect(await probe('read_project_context')).toHaveLength(1);
     expect(await probe(reader + '0')).toHaveLength(1);
     expect(await probe(reader, 'run_command')).toHaveLength(1);

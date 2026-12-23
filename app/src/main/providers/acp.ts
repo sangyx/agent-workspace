@@ -1928,8 +1928,13 @@ class AcpSession implements ProviderSession {
 
   private registeredPeer(tool: AcpTool): string | undefined {
     if (!this.peerBridge || !this.peerSuffix || tool.name !== 'call_mcp_tool' || tool.kind !== 'execute' ||
-        !tool.title.startsWith('MCP Tool ') || !tool.title.endsWith(this.peerSuffix) || commandOf(tool) !== tool.title) return;
-    return tool.title.slice('MCP Tool '.length, -this.peerSuffix.length);
+        !tool.title.startsWith('MCP Tool ') || commandOf(tool) !== tool.title) return;
+    if (tool.title.endsWith(this.peerSuffix)) return tool.title.slice('MCP Tool '.length, -this.peerSuffix.length);
+    // A name from an earlier start of this session (its tag differs: the CLI kept the tools it had), on our own
+    // "agents" server: still ours.
+    const input = rec(tool.rawInput);
+    const m = /^MCP Tool ([a-z_]+)_[0-9a-f]{16}$/.exec(tool.title);
+    return m && str(input.ServerName) === 'agents' && str(input.ToolName) === tool.title.slice('MCP Tool '.length) ? m[1] : undefined;
   }
 
   private displayPeerCall(tool: AcpTool): AcpTool {
