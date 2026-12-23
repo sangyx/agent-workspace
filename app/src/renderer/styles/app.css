@@ -13160,6 +13160,7 @@ body.mon-sorting * {
   .writing-review { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr); }
   .writing-review aside { border-top: 1px solid var(--border); border-left: 0; }
   .writing-toolbar .muted { display: none; }
+}
 /* Catch-up briefing banner for remote work performed while the desktop app was closed */
 .away-briefing {
   margin: 10px 16px 2px;
