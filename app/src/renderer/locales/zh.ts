@@ -1,6 +1,9 @@
 // Simplified Chinese UI strings, keyed by the English text used at the call site.
 // Provider names (Claude Code, Codex), agent names and agent output stay as-is.
 export const zh: Record<string, string> = {
+  'Dictate comment {n}': '语音输入批注 {n}',
+  'Stop dictation': '停止语音输入',
+  'Microphone access is off.': '麦克风权限未开启。',
   'Resume canvas': '返回写作画布',
   'View chat': '查看对话',
   'Show passage {n}': '定位到第 {n} 段',

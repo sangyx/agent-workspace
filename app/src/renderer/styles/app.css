@@ -13153,6 +13153,10 @@ body.mon-sorting * {
   max-height: 7em;
   overflow: auto;
 }
+/* Dictation into a comment: a small mic under the box; on while it listens. */
+.writing-notes .dictate { display: flex; align-items: center; gap: 8px; margin-top: 4px; min-height: 26px; }
+.writing-notes .dictate-btn.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.writing-notes .dictate .error-text { color: var(--danger, #c0392b); }
 .writing-notes textarea {
   width: 100%;
   margin-top: 8px;

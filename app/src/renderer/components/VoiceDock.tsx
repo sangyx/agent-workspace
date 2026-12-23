@@ -15,6 +15,7 @@ import { defaultShortcut, matches, PressGesture, recording, released, shortcutLa
 import { AgentName, Alias, displayName, Icon, Kbd, labelOf, PROVIDER_LABEL, systemText } from './bits';
 import { providerTooltip } from './ProviderPicker';
 import { t as tr } from '../i18n';
+import { DICTATION_EVENT } from './DictateButton';
 
 type MicState = 'off' | 'starting' | 'listening' | 'speaking' | 'denied' | 'unavailable';
 type EntryPhase = 'listening' | 'transcribing' | 'routing' | 'review' | 'sending' | 'sent' | 'dismissed' | 'error';
@@ -569,6 +570,24 @@ export function VoiceDock({
       setEntries((list) => list.filter((x) => x.id !== d.id));
     }
   }, []);
+
+  // A field taking dictation (a writing-canvas comment) has the microphone meanwhile: the bar lets go of it, and
+  // takes it back afterwards if it was open.
+  const resumeAfterDictation = useRef(false);
+  useEffect(() => {
+    const onDictation = (e: Event) => {
+      if ((e as CustomEvent<boolean>).detail) {
+        if (!wantMic.current) return;
+        resumeAfterDictation.current = true;
+        stopMic();
+      } else if (resumeAfterDictation.current) {
+        resumeAfterDictation.current = false;
+        void startMic();
+      }
+    };
+    window.addEventListener(DICTATION_EVENT, onDictation);
+    return () => window.removeEventListener(DICTATION_EVENT, onDictation);
+  }, [startMic, stopMic]);
 
   const live = mic === 'listening' || mic === 'speaking';
   const toggleMic = useCallback(() => (wantMic.current ? stopMic() : void startMic()), [startMic, stopMic]);

@@ -4,6 +4,8 @@ import { draftText, setDraftText, useDraft } from '../drafts';
 import { t } from '../i18n';
 import { mathSelection, passageRange, revisionRequest, selectedPassage, type Passage, type WritingComment } from '../writing-comments';
 import { Icon } from './bits';
+import { DictateButton } from './DictateButton';
+import { joinSpeech } from '../voice/compose';
 import { Modal } from './Dialogs';
 import { Markdown } from './Markdown';
 
@@ -160,6 +162,10 @@ export function WritingCanvas({ taskId, itemId, text, initial, close }: {
                 <textarea rows={3} aria-label={t('Comment {n}', { n: i + 1 })} placeholder={t('What should change?')}
                   value={c.note} onFocus={() => setActive(i)}
                   onChange={(e) => setComments(comments.map((item, j) => j === i ? { ...item, note: e.target.value } : item))} />
+                <DictateButton label={t('Dictate comment {n}', { n: i + 1 })} onText={(said) => {
+                  setActive(i);
+                  setComments((list) => list.map((item, j) => (j === i ? { ...item, note: joinSpeech(item.note, said) } : item)));
+                }} />
               </section>
             ))}
           </div>
