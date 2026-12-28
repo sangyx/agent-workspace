@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { fillSlots, IDLE_AFTER_MS, isSetAside, needsYou, overviewCandidates, overviewVisibility, pickBatchAllowOption, rank, recentConversations, recentConversationTeams, RECENT_MS, reorderIds, researchMemberIds, slotsFor, teams, tierOf, visibleOrder } from '../../src/shared/agent-order';
-import type { AttentionItem, Task } from '../../src/shared/types';
+import { fillSlots, IDLE_AFTER_MS, isSetAside, needsYou, overviewCandidates, overviewVisibility, pickBatchAllowOption, projectAgents, rank, RECENT_MS, recentConversations, recentConversationTeams, reorderIds, researchMemberIds, slotsFor, teams, tierOf, visibleOrder } from '../../src/shared/agent-order';
+import { hiddenProvidersFor, isProviderHidden, setProviderHidden, visibleCodingProviders, type AttentionItem, type Task } from '../../src/shared/types';
 
 const NOW = Date.parse('2026-11-14T12:00:00Z');
 const ago = (msAgo: number) => new Date(NOW - msAgo).toISOString();
@@ -28,6 +28,22 @@ function ask(taskId: string, kind: AttentionItem['kind'], minutesAgo: number): A
 }
 
 describe('agent order', () => {
+  it('keeps team members and old CLI branches out of project lists even before remote team metadata arrives', () => {
+    const tasks = [task('solo'), task('lead', { researchAgent: true }), task('worker', { researchAgent: true }),
+      task('old-cli', { researchAgent: true, setAside: true }), task('manager', { researchManager: true }),
+      task('remembered', { researchId: 'p1::team' }), task('imported')];
+    expect(projectAgents(tasks, []).map((item) => item.taskId)).toEqual(['solo', 'imported']);
+    const research = [{ id: 'p1::team', projectId: 'p1', leadTaskId: 'lead', taskIds: ['lead', 'worker', 'imported'] }];
+    expect(projectAgents(tasks, research).map((item) => item.taskId)).toEqual(['solo']);
+    const hidden = researchMemberIds([], tasks);
+    expect(hidden.has('worker')).toBe(true);
+    expect(hidden.has('old-cli')).toBe(true);
+    expect(overviewVisibility([], undefined, tasks)('worker')).toBe(false);
+    expect(overviewVisibility(research, undefined, tasks)('lead')).toBe(true);
+    expect(overviewVisibility([], new Set(['worker']), tasks)('worker')).toBe(true);
+    expect(tasks).toHaveLength(7);
+  });
+
   it('puts what waits on you first (longest waiting first), then work in progress (first started on top), then the rest (latest first)', () => {
     const tasks = [
       task('idleLate', { statusSince: ago(1 * H) }),
@@ -282,6 +298,62 @@ describe('agent order', () => {
         options: [{ id: 'accept', label: 'Allow once', kind: 'allow_once' }],
       }),
     ).toBeUndefined();
+  });
+
+  it('hides agents explicitly removed from Overview without archiving or affecting sidebar', () => {
+    const research = [{ id: 'r1', leadTaskId: 'lead1', taskIds: ['lead1', 'exp1'] }];
+    const lead = task('lead1', { status: 'running', statusSince: ago(1 * H) });
+    const solo = task('solo', { status: 'running', statusSince: ago(2 * H) });
+    const hidden = new Set(['solo', 'lead1']);
+
+    // Removed from Overview: neither appears in Overview candidates or away briefing, yet neither is archived (`setAside`).
+    expect(overviewCandidates([lead, solo], [], NOW, undefined, { hiddenIds: hidden })).toEqual([]);
+    expect(isSetAside(solo, [])).toBe(false);
+    expect(isSetAside(lead, [])).toBe(false);
+    const vis = overviewVisibility(research, undefined, [lead, solo], hidden);
+    expect(vis('solo')).toBe(false);
+    expect(vis('lead1', 'r1')).toBe(false);
+
+    // Restoring `solo` brings it immediately back into Overview without touching `lead1`.
+    const stillHidden = new Set(['lead1']);
+    expect(overviewCandidates([lead, solo], [], NOW, undefined, { hiddenIds: stillHidden }).map((t) => t.taskId)).toEqual(['solo']);
+    expect(overviewVisibility(research, undefined, [lead, solo], stillHidden)('solo')).toBe(true);
+  });
+
+  it('hides and restores local and remote CLIs independently via hiddenProviders', () => {
+    const caps = [
+      { provider: 'claude' as const, available: true },
+      { provider: 'codex' as const, available: true },
+      { provider: 'antigravity' as const, available: true },
+      { provider: 'opencode' as const, available: false },
+    ];
+    // Default: claude, codex, and installed ACP CLIs show.
+    expect(visibleCodingProviders({}, caps)).toEqual(['claude', 'codex', 'antigravity']);
+
+    // Hide claude locally and codex on remote host `neptune`.
+    let hidden = setProviderHidden(undefined, 'claude', true);
+    hidden = setProviderHidden(hidden, 'codex', true, 'neptune');
+    const settings = { hiddenProviders: hidden };
+
+    expect(isProviderHidden(settings, 'claude')).toBe(true);
+    expect(isProviderHidden(settings, 'claude', 'neptune')).toBe(false);
+    expect(isProviderHidden(settings, 'codex', 'neptune')).toBe(true);
+    expect(isProviderHidden(settings, 'codex')).toBe(false);
+    expect(isProviderHidden(settings, 'mock')).toBe(false);
+    expect(hiddenProvidersFor(settings)).toEqual(['claude']);
+    expect(hiddenProvidersFor(settings, 'neptune')).toEqual(['codex']);
+
+    expect(visibleCodingProviders(settings, caps)).toEqual(['codex', 'antigravity']);
+    expect(visibleCodingProviders(settings, caps, 'neptune')).toEqual(['claude', 'antigravity']);
+    // alwaysInclude keeps an existing agent's own provider available when forking it.
+    expect(visibleCodingProviders(settings, caps, undefined, { alwaysInclude: ['claude'] })).toEqual(['claude', 'codex', 'antigravity']);
+
+    // Restoring removes the entry cleanly (pruning empty host keys).
+    hidden = setProviderHidden(hidden, 'claude', false);
+    expect(hidden.local).toBeUndefined();
+    expect(hidden.neptune).toEqual(['codex']);
+    hidden = setProviderHidden(hidden, 'codex', false, 'neptune');
+    expect(hidden).toEqual({});
   });
 });
 

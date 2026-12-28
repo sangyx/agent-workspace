@@ -198,14 +198,18 @@ export function visibleOrder(list: Team[], expanded: (team: Team) => boolean): T
   return list.filter(expanded).flatMap((team) => team.members);
 }
 
+export function projectAgents(tasks: Task[], research: ReadonlyArray<{ taskIds: string[] }>): Task[] {
+  const members = new Set(research.flatMap((team) => team.taskIds));
+  return tasks.filter((task) => !members.has(task.taskId) && !task.researchAgent && !task.researchManager && !task.researchId);
+}
+
 /** Task IDs of non-lead team members (agents belonging to an active research team other than its lead). */
 export function researchMemberIds(
   research: ReadonlyArray<{ projectId?: string; taskIds: string[]; leadTaskId?: string }>,
-  tasks?: ReadonlyArray<Pick<Task, 'taskId' | 'projectId' | 'researchAgent'>>,
+  tasks?: ReadonlyArray<Pick<Task, 'taskId' | 'projectId' | 'researchAgent' | 'researchManager' | 'researchId'>>,
 ): Set<string> {
   const leads = new Set(research.map((r) => r.leadTaskId).filter((x): x is string => !!x));
   const members = new Set<string>();
-  const researchProjects = new Set(research.map((r) => r.projectId).filter((x): x is string => !!x));
   for (const r of research) {
     for (const id of r.taskIds) {
       if (!leads.has(id)) members.add(id);
@@ -213,7 +217,7 @@ export function researchMemberIds(
   }
   if (tasks) {
     for (const t of tasks) {
-      if (t.researchAgent && researchProjects.has(t.projectId) && !leads.has(t.taskId)) {
+      if ((t.researchAgent || t.researchManager || t.researchId) && !leads.has(t.taskId)) {
         members.add(t.taskId);
       }
     }
@@ -223,18 +227,21 @@ export function researchMemberIds(
 
 /**
  * Predicate for whether a task (or an away-briefing item) should appear in the Overview.
- * Non-lead research team members stay inside their team page unless explicitly pinned to the Overview.
+ * Explicitly hidden tasks stay out of the Overview until restored; non-lead research team members
+ * stay inside their team page unless explicitly pinned to the Overview.
  */
 export function overviewVisibility(
   research: ReadonlyArray<{ id: string; projectId?: string; taskIds: string[]; leadTaskId?: string }>,
   pinnedIds?: ReadonlySet<string>,
-  tasks?: ReadonlyArray<Pick<Task, 'taskId' | 'projectId' | 'researchAgent'>>,
+  tasks?: ReadonlyArray<Pick<Task, 'taskId' | 'projectId' | 'researchAgent' | 'researchManager' | 'researchId'>>,
+  hiddenIds?: ReadonlySet<string>,
 ): (taskId?: string, researchId?: string) => boolean {
   const leads = new Set(research.map((r) => r.leadTaskId).filter((x): x is string => !!x));
   const members = researchMemberIds(research, tasks);
   const activeResearches = new Set(research.map((r) => r.id));
   return (taskId?: string, researchId?: string) => {
     if (!taskId) return true;
+    if (hiddenIds?.has(taskId)) return false;
     if (pinnedIds?.has(taskId)) return true;
     if (leads.has(taskId)) return true;
     if (members.has(taskId)) return false;
@@ -264,12 +271,14 @@ export function overviewCandidates(
   open: AttentionItem[],
   now: number,
   archivedProjects?: ReadonlySet<string>,
-  opts?: { pinnedIds?: ReadonlySet<string>; hiddenMemberIds?: ReadonlySet<string> },
+  opts?: { pinnedIds?: ReadonlySet<string>; hiddenMemberIds?: ReadonlySet<string>; hiddenIds?: ReadonlySet<string> },
 ): Task[] {
   const pinnedIds = opts?.pinnedIds;
   const hiddenMemberIds = opts?.hiddenMemberIds;
+  const hiddenIds = opts?.hiddenIds;
   return rank(tasks, open).filter((t) => {
     if (isSetAside(t, open, archivedProjects)) return false;
+    if (hiddenIds?.has(t.taskId)) return false;
     if (pinnedIds?.has(t.taskId)) return true;
     if (hiddenMemberIds?.has(t.taskId)) return false;
     return tierOf(t, open) <= 2 || now - activeAt(t) < RECENT_MS;

@@ -178,6 +178,7 @@ export interface StartArgs {
   noEdits?: boolean;
   /** Programs whose commands the user allowed for this session (acp-approvals.ts), kept across reconnections. */
   allowPrograms?: string[];
+  allowFolders?: string[];
   title: string;
 }
 
@@ -197,6 +198,7 @@ export interface ProviderSession {
   readonly canSteer?: boolean;
   /** Known after sessionStarted. */
   nativeSessionId(): string | undefined;
+  isConnected?(): boolean;
   start(): Promise<void>;
   /**
    * Sends a user message. Idle: starts a turn. Working: steers the current turn

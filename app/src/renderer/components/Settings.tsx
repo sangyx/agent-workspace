@@ -18,7 +18,7 @@ import { ConfirmDialog } from './Dialogs';
 import { INSTALL_SCRIPT } from '../../shared/install';
 import { ACP_AGENTS, isAcpProvider, type AcpAgentSpec, type AcpProvider } from '../../shared/acp-agents';
 import { choiceControl } from '../choice-layout';
-import { CODING_PROVIDERS } from '../../shared/types';
+import { CODING_PROVIDERS, hiddenProvidersFor, isProviderHidden, setProviderHidden, visibleCodingProviders, type CodingProvider } from '../../shared/types';
 import { MemorySettings } from './MemorySettings';
 
 export const LANGUAGES: Array<{ id: Language; label: string }> = [
@@ -38,10 +38,23 @@ export const INSTALL_COMMAND: Record<'claude' | 'codex', string> = INSTALL_SCRIP
  * command) and sign in without a browser on that machine. Codex shows its device code here; Claude
  * Code gives a link whose page shows a code to paste back. The terminal stays as a fallback.
  */
-function HostAgentSetup({ host, provider, state }: { host: string; provider: 'claude' | 'codex'; state: 'missing' | 'signed_out' }) {
-  type Phase = 'idle' | 'confirm' | 'installing' | 'signing' | 'sent';
+function HostAgentSetup({
+  host,
+  provider,
+  state,
+  switchMode = false,
+  onClose,
+}: {
+  host: string;
+  provider: 'claude' | 'codex';
+  state: 'missing' | 'signed_out';
+  switchMode?: boolean;
+  onClose?: () => void;
+}) {
+  type Phase = 'idle' | 'confirm' | 'installing' | 'signing' | 'sent' | 'logging_out';
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState('');
+  const [note, setNote] = useState('');
   const [link, setLink] = useState<{ url?: string; code?: string }>({});
   const [paste, setPaste] = useState('');
   const [manual, setManual] = useState(false);
@@ -61,17 +74,58 @@ function HostAgentSetup({ host, provider, state }: { host: string; provider: 'cl
   };
   const signIn = () => {
     setError('');
+    setNote('');
     setLink({});
     setPhase('signing');
     call('ssh:login', { host, provider })
       .then((l) => {
         setLink(l);
         if (!l.url) setError(t('{host} did not give a sign-in link. Try in its terminal:', { host }));
+        void call('provider:loginWait', { provider, host })
+          .then((r) => {
+            setPhase('idle');
+            setLink({});
+            if (r.ok) {
+              setNote(t('Account updated. Paused sessions are reconnecting automatically.'));
+              if (switchMode && onClose) setTimeout(onClose, 1400);
+            } else if (r.error && !/cancel/i.test(r.error)) {
+              setError(r.error);
+            }
+          })
+          .catch(() => setPhase('idle'));
       })
       .catch((e) => {
         setPhase('idle');
         setError(errorText(e));
       });
+  };
+  const signOut = () => {
+    setError('');
+    setNote('');
+    setPhase('logging_out');
+    call('provider:logout', { provider, host })
+      .then((r) => {
+        setPhase('idle');
+        if (!r.ok) setError(r.error ?? t('Could not sign out.'));
+        else onClose?.();
+      })
+      .catch((e) => {
+        setPhase('idle');
+        setError(errorText(e));
+      });
+  };
+  const reconnectNow = () => {
+    setError('');
+    setNote('');
+    call('provider:refreshAccount', { provider, host })
+      .then((r) =>
+        setNote(
+          r.recycled || r.resumed
+            ? t('Reconnected {n} session(s) and resumed {m} paused turn(s).', { n: r.recycled, m: r.resumed })
+            : t('Account credentials refreshed.'),
+        ),
+      )
+      .catch((e) => setError(errorText(e)));
   };
   const cancel = () => {
     setPhase('idle');
@@ -85,7 +139,7 @@ function HostAgentSetup({ host, provider, state }: { host: string; provider: 'cl
       .catch((e) => setError(errorText(e)));
   };
   return (
-    <div className="host-setup" data-testid={state === 'missing' ? 'host-install' : 'host-signin'} data-provider={provider} data-phase={phase}>
+    <div className={switchMode ? 'account-switch-panel' : 'host-setup'} data-testid={state === 'missing' ? 'host-install' : switchMode ? `host-switch-${provider}` : 'host-signin'} data-provider={provider} data-phase={phase}>
       {state === 'missing' ? (
         phase === 'installing' ? (
           <span className="host-setup-line">
@@ -157,10 +211,51 @@ function HostAgentSetup({ host, provider, state }: { host: string; provider: 'cl
             {t('Cancel')}
           </button>
         </div>
+      ) : switchMode ? (
+        <>
+          <div className="account-switch-head">
+            <span className="account-switch-title">
+              <strong>{name}</strong>
+              <span className="muted mono">{host}</span>
+            </span>
+            {onClose ? (
+              <button type="button" className="icon-btn" onClick={onClose} title={t('Close')} aria-label={t('Close')}>
+                <Icon name="x" size={13} />
+              </button>
+            ) : null}
+          </div>
+          <div className="account-switch-primary">
+            <button type="button" className="btn btn-sm btn-primary" disabled={phase === 'logging_out'} onClick={signIn} data-testid="host-signin-start">
+              {provider === 'codex' ? t('Sign in with device code') : t('Sign in on {host}', { host })}
+            </button>
+          </div>
+          <div className="account-switch-footer">
+            <div className="account-switch-utils">
+              <button
+                type="button"
+                className="account-quiet-btn"
+                disabled={phase === 'logging_out'}
+                title={t('Reload credentials, recycle idle sessions, and resume paused turns')}
+                onClick={reconnectNow}
+                data-testid={`host-reconnect-${provider}`}
+              >
+                <Icon name="refresh" size={12} />
+                {t('Reconnect sessions')}
+              </button>
+              <button type="button" className={`account-quiet-btn${manual ? ' on' : ''}`} onClick={() => setManual((m) => !m)}>
+                <Icon name="terminal" size={12} />
+                {t('Manual command')}
+              </button>
+            </div>
+            <button type="button" className="account-quiet-btn danger" disabled={phase === 'logging_out'} onClick={signOut} data-testid={`host-logout-${provider}`}>
+              {phase === 'logging_out' ? t('Signing out…') : t('Sign out')}
+            </button>
+          </div>
+        </>
       ) : (
         <span className="host-setup-line">
           {t('{provider} on {host} is not signed in.', { provider: name, host })}
-          <button className="btn btn-sm btn-primary" onClick={signIn} data-testid="host-signin-start">
+          <button className="btn btn-sm btn-primary" disabled={phase === 'logging_out'} onClick={signIn} data-testid="host-signin-start">
             {t('Sign in')}
           </button>
           <button className="link small" onClick={() => setManual((m) => !m)}>
@@ -173,7 +268,274 @@ function HostAgentSetup({ host, provider, state }: { host: string; provider: 'cl
           {t('In a terminal on {host} (“Open in Terminal”):', { host })} <CopyCommand command={state === 'missing' ? INSTALL_COMMAND[provider] : REMOTE_SIGN_IN[provider]} />
         </div>
       ) : null}
+      {note ? <div className="small ok-text">{note}</div> : null}
       {error ? <div className="error-text small">{error}</div> : null}
+    </div>
+  );
+}
+
+/** Local Claude Code / Codex in-app sign-in, account switching, sign-out, and session reconnect. */
+function LocalAccountPanel({
+  provider,
+  signedIn,
+  onClose,
+}: {
+  provider: 'claude' | 'codex';
+  signedIn: boolean;
+  onClose?: () => void;
+}) {
+  type Phase = 'idle' | 'signing' | 'apikey' | 'logging_out';
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [link, setLink] = useState<{ url?: string; code?: string }>({});
+  const [apiKey, setApiKey] = useState('');
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+  const [manual, setManual] = useState(false);
+  const run = useRef(0);
+
+  const start = (method: 'claudeai' | 'console' | 'chatgpt' | 'device') => {
+    const mine = ++run.current;
+    setError('');
+    setNote('');
+    setLink({});
+    setPhase('signing');
+    call('provider:login', { provider, method })
+      .then((l) => {
+        if (mine !== run.current) return;
+        setLink(l);
+        void call('provider:loginWait', { provider })
+          .then((r) => {
+            if (mine !== run.current) return;
+            setPhase('idle');
+            setLink({});
+            if (r.ok) {
+              setNote(t('Account updated. Paused sessions are reconnecting automatically.'));
+              if (signedIn && onClose) setTimeout(onClose, 1400);
+            } else if (r.error && !/cancel/i.test(r.error)) {
+              setError(r.error);
+            }
+          })
+          .catch(() => {
+            if (mine === run.current) setPhase('idle');
+          });
+      })
+      .catch((e) => {
+        if (mine !== run.current) return;
+        setPhase('idle');
+        setError(errorText(e));
+      });
+  };
+
+  const cancel = () => {
+    run.current++;
+    setPhase('idle');
+    setLink({});
+    setError('');
+    void call('provider:loginCancel', { provider }).catch(() => {});
+  };
+
+  const submitApiKey = () => {
+    if (apiKey.trim().length < 8) return;
+    setError('');
+    setNote('');
+    call('provider:loginApiKey', { key: apiKey.trim() })
+      .then((r) => {
+        if (!r.ok) return setError(r.error ?? t('Codex refused the key.'));
+        setApiKey('');
+        setPhase('idle');
+        setNote(t('Account updated. Paused sessions are reconnecting automatically.'));
+        if (signedIn && onClose) setTimeout(onClose, 1400);
+      })
+      .catch((e) => setError(errorText(e)));
+  };
+
+  const signOut = () => {
+    setError('');
+    setNote('');
+    setPhase('logging_out');
+    call('provider:logout', { provider })
+      .then((r) => {
+        setPhase('idle');
+        if (!r.ok) setError(r.error ?? t('Could not sign out.'));
+        else onClose?.();
+      })
+      .catch((e) => {
+        setPhase('idle');
+        setError(errorText(e));
+      });
+  };
+
+  const reconnectNow = () => {
+    setError('');
+    setNote('');
+    call('provider:refreshAccount', { provider })
+      .then((r) =>
+        setNote(
+          r.recycled || r.resumed
+            ? t('Reconnected {n} session(s) and resumed {m} paused turn(s).', { n: r.recycled, m: r.resumed })
+            : t('Account credentials refreshed.'),
+        ),
+      )
+      .catch((e) => setError(errorText(e)));
+  };
+
+  return (
+    <div className="account-switch-panel" data-testid={`local-account-panel-${provider}`}>
+      {phase === 'signing' ? (
+        <div className="host-setup-confirm">
+          {link.code ? (
+            <>
+              <span>{t('Open the link on this computer and enter the code:')}</span>
+              <code className="device-code">{link.code}</code>
+            </>
+          ) : (
+            <span className="host-setup-line">
+              <span className="spinner" aria-hidden /> {t('Finish signing in in your browser. Paused sessions reconnect automatically once done.')}
+            </span>
+          )}
+          <div className="account-switch-primary">
+            {link.url ? (
+              <a className="btn btn-sm" href={link.url} target="_blank" rel="noreferrer">
+                {t('Open the sign-in page')}
+              </a>
+            ) : null}
+            <button type="button" className="btn btn-sm btn-ghost" onClick={cancel}>
+              {t('Cancel')}
+            </button>
+          </div>
+        </div>
+      ) : phase === 'apikey' ? (
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitApiKey();
+          }}
+        >
+          <input
+            type="password"
+            className="input grow"
+            placeholder={t('Paste OpenAI API key (sk-…)')}
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            autoFocus
+            data-testid="codex-apikey-input"
+          />
+          <button type="submit" className="btn btn-sm btn-primary" disabled={apiKey.trim().length < 8}>
+            {t('Save & sign in')}
+          </button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setPhase('idle')}>
+            {t('Cancel')}
+          </button>
+        </form>
+      ) : (
+        <>
+          <div className="account-switch-primary">
+            {provider === 'codex' ? (
+              <>
+                <button type="button" className="btn btn-sm btn-primary" disabled={phase === 'logging_out'} onClick={() => start('chatgpt')} data-testid="local-codex-chatgpt">
+                  {t('Sign in with ChatGPT')}
+                </button>
+                <button type="button" className="btn btn-sm" disabled={phase === 'logging_out'} onClick={() => start('device')} data-testid="local-codex-device">
+                  {t('Device code')}
+                </button>
+                <button type="button" className="btn btn-sm" disabled={phase === 'logging_out'} onClick={() => setPhase('apikey')} data-testid="local-codex-apikey">
+                  {t('API key')}
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="btn btn-sm btn-primary" disabled={phase === 'logging_out'} onClick={() => start('claudeai')} data-testid="local-claude-ai">
+                  {t('Sign in with Claude.ai')}
+                </button>
+                <button type="button" className="btn btn-sm" disabled={phase === 'logging_out'} onClick={() => start('console')} data-testid="local-claude-console">
+                  {t('Anthropic Console')}
+                </button>
+              </>
+            )}
+          </div>
+          <div className="account-switch-footer">
+            <div className="account-switch-utils">
+              {signedIn ? (
+                <button
+                  type="button"
+                  className="account-quiet-btn"
+                  disabled={phase === 'logging_out'}
+                  title={t('Reload credentials, recycle idle sessions, and resume paused turns')}
+                  onClick={reconnectNow}
+                  data-testid={`local-reconnect-${provider}`}
+                >
+                  <Icon name="refresh" size={12} />
+                  {t('Reconnect sessions')}
+                </button>
+              ) : null}
+              <button type="button" className={`account-quiet-btn${manual ? ' on' : ''}`} onClick={() => setManual((m) => !m)}>
+                <Icon name="terminal" size={12} />
+                {t('Manual command')}
+              </button>
+            </div>
+            {signedIn ? (
+              <button type="button" className="account-quiet-btn danger" disabled={phase === 'logging_out'} onClick={signOut} data-testid={`local-logout-${provider}`}>
+                {phase === 'logging_out' ? t('Signing out…') : t('Sign out')}
+              </button>
+            ) : null}
+          </div>
+          {manual ? (
+            <div className="muted small account-manual-cmd">
+              {t('Run in a terminal, then click Recheck:')} <CopyCommand command={SIGN_IN[provider]} />
+            </div>
+          ) : null}
+        </>
+      )}
+      {note ? <div className="small ok-text">{note}</div> : null}
+      {error ? <div className="error-text small">{error}</div> : null}
+    </div>
+  );
+}
+
+/** One built-in local CLI row (Claude Code / Codex) with inline sign-in, account switch, sign-out, and hide. */
+function LocalProviderRow({
+  provider,
+  cap,
+  onHide,
+}: {
+  provider: 'claude' | 'codex';
+  cap?: ProviderCapabilities;
+  onHide: () => void;
+}) {
+  const state = readiness(cap);
+  const [switching, setSwitching] = useState(false);
+  return (
+    <div className="settings-row" data-testid={`provider-${provider}`}>
+      <div className="settings-row-main">
+        <strong>{PROVIDER_LABEL[provider]}</strong>
+        {cap?.version ? <span className="muted small mono"> {shortVersion(cap.version)}</span> : null}
+        <ReadinessBadge state={state} method={cap?.auth?.method} />
+        {state === 'ready' ? (
+          <button
+            type="button"
+            className={`btn btn-sm provider-switch-btn${switching ? ' on' : ''}`}
+            title={t('Switch {name} account', { name: PROVIDER_LABEL[provider] })}
+            data-testid={`provider-switch-${provider}`}
+            onClick={() => setSwitching((v) => !v)}
+          >
+            {switching ? t('Close') : t('Switch account')}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="icon-btn provider-hide-btn"
+          title={t('Remove from list (nothing is uninstalled; you can add it back anytime)')}
+          aria-label={t('Remove {name}', { name: PROVIDER_LABEL[provider] })}
+          data-testid={`provider-hide-${provider}`}
+          onClick={onHide}
+        >
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      {state === 'ready' && switching ? <LocalAccountPanel provider={provider} signedIn onClose={() => setSwitching(false)} /> : null}
+      {state === 'signed_out' ? <LocalAccountPanel provider={provider} signedIn={false} /> : null}
+      {state === 'missing' ? <div className="small">{t('Install the {name} CLI so it is on your PATH, then click Recheck.', { name: PROVIDER_LABEL[provider] })}</div> : null}
     </div>
   );
 }
@@ -239,12 +601,13 @@ export function ReadinessBadge({ state, method, missing = 'Not installed', compa
  * browser itself here, or gives a link whose page shows a code to paste back (on a host, or when
  * asked). The row updates itself once the machine is rechecked.
  */
-export function AcpSignIn({ spec, host }: { spec: AcpAgentSpec; host?: string }) {
+export function AcpSignIn({ spec, host, switchMode = false, onClose }: { spec: AcpAgentSpec; host?: string; switchMode?: boolean; onClose?: () => void }) {
   type Phase = 'idle' | 'starting' | 'terminal' | 'browser' | 'code' | 'sent';
   const [phase, setPhase] = useState<Phase>('idle');
   const [url, setUrl] = useState('');
   const [paste, setPaste] = useState('');
   const [error, setError] = useState('');
+  const [note, setNote] = useState('');
   const [manual, setManual] = useState(false);
   // Each start supersedes the last: an earlier one's ending (cancelled) changes nothing.
   const run = useRef(0);
@@ -255,7 +618,10 @@ export function AcpSignIn({ spec, host }: { spec: AcpAgentSpec; host?: string })
       .then((r) => {
         if (mine !== run.current) return;
         setPhase('idle');
-        if (!r.ok && r.error && r.error !== 'Cancelled.') setError(r.error);
+        if (r.ok && switchMode) {
+          setNote(t('Account updated. Paused sessions are reconnecting automatically.'));
+          if (onClose) setTimeout(onClose, 1400);
+        } else if (!r.ok && r.error && r.error !== 'Cancelled.') setError(r.error);
       })
       .catch((e) => {
         if (mine !== run.current) return;
@@ -265,6 +631,7 @@ export function AcpSignIn({ spec, host }: { spec: AcpAgentSpec; host?: string })
   const start = (mode?: 'code') => {
     const mine = ++run.current;
     setError('');
+    setNote('');
     setPaste('');
     setPhase('starting');
     call('acp:login', { ...target, ...(mode ? { mode } : {}) })
@@ -294,18 +661,68 @@ export function AcpSignIn({ spec, host }: { spec: AcpAgentSpec; host?: string })
       .then(() => setPhase('sent'))
       .catch((e) => setError(errorText(e)));
   };
-    return (
-    <div className="host-setup" data-testid="acp-signin" data-provider={spec.id} data-phase={phase}>
+  return (
+    <div className={switchMode ? 'account-switch-panel' : 'host-setup'} data-testid={switchMode ? `acp-switch-${spec.id}` : 'acp-signin'} data-provider={spec.id} data-phase={phase}>
       {phase === 'idle' || phase === 'starting' ? (
-        <span className="host-setup-line">
-          {host ? t('{provider} on {host} is not signed in.', { provider: spec.label, host }) : t('{provider} is not signed in.', { provider: spec.label })}
-          <button className="btn btn-sm btn-primary" disabled={phase === 'starting'} onClick={() => start()} data-testid="acp-signin-start">
-            {spec.signIn?.terminal ? t('Sign in…') : t('Sign in')}
-          </button>
-          <button className="link small" onClick={() => setManual((m) => !m)}>
-            {t('Sign in myself')}
-          </button>
-        </span>
+        switchMode ? (
+          <>
+            {host ? (
+              <div className="account-switch-head">
+                <span className="account-switch-title">
+                  <strong>{spec.label}</strong>
+                  <span className="muted mono">{host}</span>
+                </span>
+                {onClose ? (
+                  <button type="button" className="icon-btn" onClick={onClose} title={t('Close')} aria-label={t('Close')}>
+                    <Icon name="x" size={13} />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            <div className="account-switch-primary">
+              <button type="button" className="btn btn-sm btn-primary" disabled={phase === 'starting'} onClick={() => start()} data-testid="acp-signin-start">
+                {spec.signIn?.terminal ? t('Sign in in Terminal') : t('Sign in in browser')}
+              </button>
+            </div>
+            <div className="account-switch-footer">
+              <div className="account-switch-utils">
+                <button
+                  type="button"
+                  className="account-quiet-btn"
+                  title={t('Reload credentials, recycle idle sessions, and resume paused turns')}
+                  onClick={() =>
+                    void call('provider:refreshAccount', { provider: spec.id as CodingProvider, ...(host ? { host } : {}) })
+                      .then((r) =>
+                        setNote(
+                          r.recycled || r.resumed
+                            ? t('Reconnected {n} session(s) and resumed {m} paused turn(s).', { n: r.recycled, m: r.resumed })
+                            : t('Account credentials refreshed.'),
+                        ),
+                      )
+                      .catch((e) => setError(errorText(e)))
+                  }
+                >
+                  <Icon name="refresh" size={12} />
+                  {t('Reconnect sessions')}
+                </button>
+                <button type="button" className={`account-quiet-btn${manual ? ' on' : ''}`} onClick={() => setManual((m) => !m)}>
+                  <Icon name="terminal" size={12} />
+                  {t('Manual command')}
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <span className="host-setup-line">
+            {host ? t('{provider} on {host} is not signed in.', { provider: spec.label, host }) : t('{provider} is not signed in.', { provider: spec.label })}
+            <button className="btn btn-sm btn-primary" disabled={phase === 'starting'} onClick={() => start()} data-testid="acp-signin-start">
+              {spec.signIn?.terminal ? t('Sign in in Terminal') : t('Sign in')}
+            </button>
+            <button className="link small" onClick={() => setManual((m) => !m)}>
+              {t('Sign in myself')}
+            </button>
+          </span>
+        )
       ) : phase === 'terminal' ? (
         <span className="host-setup-line" data-testid="acp-signin-terminal">
           {t('Finish signing in in the Terminal window, then click Recheck.')}
@@ -357,6 +774,7 @@ export function AcpSignIn({ spec, host }: { spec: AcpAgentSpec; host?: string })
           {host ? t('In a terminal on {host} (“Open in Terminal”):', { host }) : t('To sign in, run in a terminal:')} <CopyCommand command={spec.login} />
         </div>
       ) : null}
+      {note ? <div className="small ok-text">{note}</div> : null}
       {error ? <div className="error-text small" data-testid="acp-signin-error">{error}</div> : null}
     </div>
   );
@@ -366,16 +784,41 @@ export function AcpSignIn({ spec, host }: { spec: AcpAgentSpec; host?: string })
  * A CLI reached through ACP (OpenCode, Antigravity…): installed or not, signed in or not (read with
  * its own commands), how to install it, and signing in from here.
  */
-export function AcpAgentRow({ spec, cap, testId }: { spec: AcpAgentSpec; cap?: ProviderCapabilities; testId?: string }) {
+export function AcpAgentRow({ spec, cap, testId, onHide }: { spec: AcpAgentSpec; cap?: ProviderCapabilities; testId?: string; onHide?: () => void }) {
   const state = readiness(cap);
+  const [switching, setSwitching] = useState(false);
   return (
     <div className="settings-row" data-testid={testId ?? `provider-${spec.id}`}>
       <div className="settings-row-main">
         <strong>{spec.label}</strong>
         {cap?.version ? <span className="muted small mono"> {shortVersion(cap.version)}</span> : null}
         <ReadinessBadge state={state} method={cap?.auth?.method} installedOnly={!cap?.auth} />
+        {state === 'ready' && spec.signIn ? (
+          <button
+            type="button"
+            className={`btn btn-sm provider-switch-btn${switching ? ' on' : ''}`}
+            title={t('Switch {name} account', { name: spec.label })}
+            data-testid={`provider-switch-${spec.id}`}
+            onClick={() => setSwitching((v) => !v)}
+          >
+            {switching ? t('Close') : t('Switch account')}
+          </button>
+        ) : null}
+        {onHide ? (
+          <button
+            type="button"
+            className="icon-btn provider-hide-btn"
+            title={t('Remove from list (nothing is uninstalled; you can add it back anytime)')}
+            aria-label={t('Remove {name}', { name: spec.label })}
+            data-testid={`provider-hide-${spec.id}`}
+            onClick={onHide}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        ) : null}
       </div>
-      {state === 'ready' && !cap?.auth ? (
+      {state === 'ready' && switching && spec.signIn ? <AcpSignIn spec={spec} switchMode onClose={() => setSwitching(false)} /> : null}
+      {state === 'ready' && !cap?.auth && !switching ? (
         <div className="muted small">
           {t('To sign in, run in a terminal:')} <code className="nowrap">{spec.login}</code>
         </div>
@@ -763,7 +1206,7 @@ export function RemoteHosts({ snapshot, autoRecheck = false }: { snapshot: Works
   // While a connected machine still lacks an agent (installing or signing in over there), look again
   // now and then so it ticks off by itself (first-run guide).
   const incomplete = snapshot.remoteHosts
-    .filter((h) => h.ssh === 'ok' && !CODING_PROVIDERS.some((p) => readiness(h.capabilities.find((x) => x.provider === p)) === 'ready'))
+    .filter((h) => h.ssh === 'ok' && !CODING_PROVIDERS.some((p) => !isProviderHidden(snapshot.settings, p, h.host) && readiness(h.capabilities.find((x) => x.provider === p)) === 'ready'))
     .map((h) => h.host)
     .join(',');
   useEffect(() => {
@@ -778,6 +1221,7 @@ export function RemoteHosts({ snapshot, autoRecheck = false }: { snapshot: Works
   const [error, setError] = useState<{ host: string; text: string } | null>(null);
   const [picking, setPicking] = useState(false);
   const [query, setQuery] = useState('');
+  const [switching, setSwitching] = useState<{ host: string; provider: CodingProvider } | null>(null);
   useEffect(() => {
     call('ssh:hosts', {})
       .then(setHosts)
@@ -813,13 +1257,14 @@ export function RemoteHosts({ snapshot, autoRecheck = false }: { snapshot: Works
         const host = status.host;
         const state = SSH_STATE[status.ssh];
         const addr = address(hosts.find((e) => e.host === host));
-        const signedOut = status.ssh === 'ok' ? (['claude', 'codex'] as const).filter((p) => readiness(status.capabilities.find((x) => x.provider === p)) === 'signed_out') : [];
-        const acpSignedOut = status.ssh === 'ok' ? ACP_AGENTS.filter((a) => readiness(status.capabilities.find((x) => x.provider === a.id)) === 'signed_out') : [];
-        const missing = status.ssh === 'ok' ? (['claude', 'codex'] as const).filter((p) => readiness(status.capabilities.find((x) => x.provider === p)) === 'missing') : [];
+        const hiddenOnHost = hiddenProvidersFor(snapshot.settings, host);
+        const notHidden = (p: CodingProvider) => !hiddenOnHost.includes(p);
+        const signedOut = status.ssh === 'ok' ? (['claude', 'codex'] as const).filter((p) => notHidden(p) && readiness(status.capabilities.find((x) => x.provider === p)) === 'signed_out') : [];
+        const acpSignedOut = status.ssh === 'ok' ? ACP_AGENTS.filter((a) => notHidden(a.id) && readiness(status.capabilities.find((x) => x.provider === a.id)) === 'signed_out') : [];
+        const missing = status.ssh === 'ok' ? (['claude', 'codex'] as const).filter((p) => notHidden(p) && readiness(status.capabilities.find((x) => x.provider === p)) === 'missing') : [];
         // Nothing usable there yet: say how to install, and offer a terminal on that machine.
-        const noAgent = status.ssh === 'ok' && !CODING_PROVIDERS.some((p) => readiness(status.capabilities.find((x) => x.provider === p)) === 'ready');
-        // Claude Code and Codex always; an ACP CLI once it is installed there.
-        const shown = CODING_PROVIDERS.filter((p) => p === 'claude' || p === 'codex' || status.capabilities.find((x) => x.provider === p)?.available);
+        const shown = visibleCodingProviders(snapshot.settings, status.capabilities, host);
+        const noAgent = status.ssh === 'ok' && shown.length > 0 && !shown.some((p) => readiness(status.capabilities.find((x) => x.provider === p)) === 'ready');
         return (
           <div key={host} className="settings-row" data-testid={`host-${host}`}>
             <div className="settings-row-main">
@@ -856,14 +1301,73 @@ export function RemoteHosts({ snapshot, autoRecheck = false }: { snapshot: Works
                   const c = status.capabilities.find((x) => x.provider === p);
                   const r = readiness(c);
                   const detail = r === 'ready' ? (isAcpProvider(p) && !c?.auth ? t('Installed') : c?.auth?.method ? t('Signed in · {method}', { method: c.auth.method }) : t('Ready')) : r === 'signed_out' ? t('Not signed in') : t('Not installed');
+                  const acpSpec = isAcpProvider(p) ? ACP_AGENTS.find((a) => a.id === p) : undefined;
+                  const canSwitch = r === 'ready' && (!acpSpec || !!acpSpec.signIn);
+                  const isSwitching = switching?.host === host && switching.provider === p;
                   return (
-                    <span key={p} className={`badge badge-${r}`} title={r === 'ready' && c?.version ? `${PROVIDER_LABEL[p]} ${shortVersion(c.version)} · ${detail}` : detail} data-testid="readiness" data-provider={p} data-state={r}>
+                    <span key={p} className={`badge badge-${r} host-agent-badge`} title={r === 'ready' && c?.version ? `${PROVIDER_LABEL[p]} ${shortVersion(c.version)} · ${detail}` : detail} data-testid="readiness" data-provider={p} data-state={r}>
                       <Icon name={r === 'ready' ? 'check' : 'alert'} size={12} />
                       {PROVIDER_LABEL[p]}
                       {r !== 'ready' ? <span className="host-version">· {detail}</span> : null}
+                      {canSwitch ? (
+                        <button
+                          type="button"
+                          className={`host-agent-switch${isSwitching ? ' on' : ''}`}
+                          title={t('Switch {name} account on {host}', { name: PROVIDER_LABEL[p], host })}
+                          aria-label={t('Switch {name} account on {host}', { name: PROVIDER_LABEL[p], host })}
+                          data-testid={`host-${host}-switch-${p}`}
+                          onClick={() => setSwitching(isSwitching ? null : { host, provider: p })}
+                        >
+                          <Icon name="refresh" size={11} />
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="host-agent-hide"
+                        title={t('Remove {name} from {host} (nothing changes on the machine)', { name: PROVIDER_LABEL[p], host })}
+                        aria-label={t('Remove {name}', { name: PROVIDER_LABEL[p] })}
+                        data-testid={`host-${host}-hide-${p}`}
+                        onClick={() =>
+                          void act(host, () =>
+                            call('settings:update', { hiddenProviders: setProviderHidden(snapshot.settings.hiddenProviders, p, true, host) }),
+                          )
+                        }
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
                     </span>
                   );
                 })}
+                {!shown.length ? <span className="muted small">{t('All CLIs on {host} are hidden.', { host })}</span> : null}
+              </div>
+            ) : null}
+            {status.ssh === 'ok' && switching?.host === host ? (
+              switching.provider === 'claude' || switching.provider === 'codex' ? (
+                <HostAgentSetup key={`switch-${switching.provider}`} host={host} provider={switching.provider} state="signed_out" switchMode onClose={() => setSwitching(null)} />
+              ) : (() => {
+                const spec = ACP_AGENTS.find((a) => a.id === switching.provider);
+                return spec ? <AcpSignIn key={`switch-${spec.id}`} spec={spec} host={host} switchMode onClose={() => setSwitching(null)} /> : null;
+              })()
+            ) : null}
+            {status.ssh === 'ok' && hiddenOnHost.length ? (
+              <div className="hidden-providers-bar host-hidden-providers" data-testid={`hidden-providers-${host}`}>
+                <span className="muted small">{t('Removed:')}</span>
+                {hiddenOnHost.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className="btn btn-sm hidden-provider-chip"
+                    title={t('Add {name} back on {host}', { name: PROVIDER_LABEL[p], host })}
+                    data-testid={`host-${host}-restore-${p}`}
+                    onClick={() =>
+                      void act(host, () =>
+                        call('settings:update', { hiddenProviders: setProviderHidden(snapshot.settings.hiddenProviders, p, false, host) }),
+                      )
+                    }
+                  >
+                    <Icon name="plus" size={11} /> {PROVIDER_LABEL[p]}
+                  </button>
+                ))}
               </div>
             ) : null}
             {signedOut.map((p) => (
@@ -1400,36 +1904,55 @@ export function SettingsPage({
                   'Uses the coding agents already signed in on this computer. The app never reads their credentials.',
                 )}
               </p>
-              {(['claude', 'codex'] as const).map((p) => {
-                const c = snapshot.capabilities.find((x) => x.provider === p);
-                const state = readiness(c);
+              {(() => {
+                const hideLocal = (p: CodingProvider, hidden: boolean) => update({ hiddenProviders: setProviderHidden(s.hiddenProviders, p, hidden) });
+                const activeBuiltins = (['claude', 'codex'] as const).filter((p) => !isProviderHidden(s, p));
+                const activeAcp = ACP_AGENTS.filter((a) => !isProviderHidden(s, a.id));
+                const hiddenLocal = CODING_PROVIDERS.filter((p) => isProviderHidden(s, p));
                 return (
-                  <div key={p} className="settings-row" data-testid={`provider-${p}`}>
-                    <div className="settings-row-main">
-                      <strong>{PROVIDER_LABEL[p]}</strong>
-                      {c?.version ? <span className="muted small mono"> {shortVersion(c.version)}</span> : null}
-                      <ReadinessBadge state={state} method={c?.auth?.method} />
-                    </div>
-                    {state === 'signed_out' ? (
-                      <div className="small">
-                        {t('Sign in once in a terminal, then click Recheck:')} <code>{SIGN_IN[p]}</code>
+                  <>
+                    {activeBuiltins.map((p) => (
+                      <LocalProviderRow
+                        key={p}
+                        provider={p}
+                        cap={snapshot.capabilities.find((x) => x.provider === p)}
+                        onHide={() => hideLocal(p, true)}
+                      />
+                    ))}
+                    {activeAcp.map((a) => (
+                      <AcpAgentRow key={a.id} spec={a} cap={snapshot.capabilities.find((x) => x.provider === a.id)} onHide={() => hideLocal(a.id, true)} />
+                    ))}
+                    {!activeBuiltins.length && !activeAcp.length ? (
+                      <div className="muted small">{t('All CLIs on this computer are hidden. Add one back below to use it.')}</div>
+                    ) : null}
+                    {hiddenLocal.length ? (
+                      <div className="hidden-providers-bar" data-testid="hidden-providers-local">
+                        <span className="muted small">{t('Removed CLIs:')}</span>
+                        {hiddenLocal.map((p) => (
+                          <button
+                            key={p}
+                            type="button"
+                            className="btn btn-sm hidden-provider-chip"
+                            title={t('Add {name} back', { name: PROVIDER_LABEL[p] })}
+                            data-testid={`provider-restore-${p}`}
+                            onClick={() => hideLocal(p, false)}
+                          >
+                            <Icon name="plus" size={12} /> {PROVIDER_LABEL[p]}
+                          </button>
+                        ))}
                       </div>
                     ) : null}
-                    {state === 'missing' ? <div className="small">{t('Install the {name} CLI so it is on your PATH, then click Recheck.', { name: PROVIDER_LABEL[p] })}</div> : null}
-                  </div>
+                  </>
                 );
-              })}
-              {ACP_AGENTS.map((a) => (
-                <AcpAgentRow key={a.id} spec={a} cap={snapshot.capabilities.find((x) => x.provider === a.id)} />
-              ))}
+              })()}
             </Section>
             <Section id="main" {...secProps}>
               <p className="muted small">
                 {t('Who you talk to when no agent is selected: it passes instructions on, starts agents and answers status questions.')}
               </p>
               {(() => {
-                // Claude Code and Codex always; an ACP CLI once installed. Many choices: a dropdown (choice-layout.ts).
-                const choices = [...CODING_PROVIDERS.filter((p) => p === 'claude' || p === 'codex' || snapshot.capabilities.find((x) => x.provider === p)?.available), 'off' as const];
+                // Claude Code and Codex always; an ACP CLI once installed, minus hidden CLIs. Many choices: a dropdown (choice-layout.ts).
+                const choices = [...visibleCodingProviders(s, snapshot.capabilities), 'off' as const];
                 const current = s.mainAgent ?? (snapshot.main?.provider as (typeof CODING_PROVIDERS)[number] | undefined) ?? 'off';
                 const usable = (p: (typeof choices)[number]) => p === 'off' || readiness(snapshot.capabilities.find((x) => x.provider === p)) === 'ready';
                 const label = (p: (typeof choices)[number]) => (p === 'off' ? t('Off') : PROVIDER_LABEL[p]);
@@ -1466,7 +1989,7 @@ export function SettingsPage({
             <Section id="newcli" {...secProps}>
               <p className="muted small">{t('New agents, a team’s agents and the agents the coordinator starts run on this one unless another is chosen.')}</p>
               {(() => {
-                const clis = CODING_PROVIDERS.filter((p) => p === 'claude' || p === 'codex' || snapshot.capabilities.find((x) => x.provider === p)?.available);
+                const clis = visibleCodingProviders(s, snapshot.capabilities);
                 const ready = (p: (typeof clis)[number]) => readiness(snapshot.capabilities.find((x) => x.provider === p)) === 'ready';
                 const value = s.defaultProvider ?? 'auto';
                 return (

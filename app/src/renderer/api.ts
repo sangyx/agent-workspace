@@ -70,6 +70,7 @@ export interface Outputs {
   'task:create': Task;
   'task:send': DispatchResult;
   'research:get': ResearchDoc | null;
+  'research:refresh': void;
   'research:save': ResearchDoc;
   'research:create': ResearchDoc;
   'research:message': { taskId: string; alias: string };
@@ -153,7 +154,7 @@ export interface Outputs {
   'files:delete': { trashed?: string };
   'files:restore': void;
   'files:agent': FileMatch & { name: string };
-  'fs:listDirs': { dir: string; names: string[] };
+  'fs:listDirs': { dir: string; names: string[]; exists: boolean };
   'sessions:discoverHost': NativeSessionInfo[];
   'task:importSession': Task;
   'attention:respond': void;
@@ -198,8 +199,11 @@ export interface Outputs {
   'theme:reset': ThemePayload;
   'capabilities:refresh': void;
   'provider:login': { url?: string; code?: string };
+  'provider:loginWait': { ok: boolean; error?: string };
   'provider:loginCancel': void;
   'provider:loginApiKey': { ok: boolean; error?: string };
+  'provider:logout': { ok: boolean; error?: string };
+  'provider:refreshAccount': { recycled: number; resumed: number };
   'apps:detect': { claude: boolean; chatgpt: boolean };
   'apps:installed': Array<{ id: string; name: string; kind: 'editor' | 'git' | 'terminal' | 'files'; lines: boolean; icon?: string }>;
   'apps:open': void;

@@ -2,6 +2,59 @@
 
 Entries from v0.16.2 on are written by release-please from the Conventional Commit titles of merged pull requests (see CONTRIBUTING.md). Earlier releases: [GitHub releases](https://github.com/Flitternie/agent-workspace/releases).
 
+## [0.25.11](https://github.com/Flitternie/agent-workspace/compare/v0.25.10...v0.25.11) (2026-12-28)
+
+### Features
+
+- **Create new folders directly when starting an agent or team (local & SSH).** The macOS folder picker now includes the native New Folder button; typing any non-existent path in the project chooser (local or over SSH) offers **Create & use folder** with one-click subfolder shortcuts, and the New Team folder field offers an explicit **Create folder** option instead of "No folder matches." ([#212](https://github.com/Flitternie/agent-workspace/pull/212))
+- **Agents draft their own phone notifications.** When a paired phone has notifications enabled, agents receive a no-approval `notify_phone` tool to write clear lock-screen summaries of what finished and what needs your decision; fallbacks strip Markdown to plain text and include the project name in the title. ([#209](https://github.com/Flitternie/agent-workspace/pull/209))
+
+### Bug Fixes
+
+- **Routine team monitor approvals and team sidebar icons.** Team leads can start bounded progress monitors and review member monitor checks online and offline (while keeping user-only policies, arbitrary scripts, and out-of-scope requests with the user), with single-request binding and 30-minute expiry. Sidebar team marks now stay visible even when a theme hides individual agent avatars. ([#210](https://github.com/Flitternie/agent-workspace/pull/210))
+
+## [0.25.10](https://github.com/Flitternie/agent-workspace/compare/v0.25.9...v0.25.10) (2026-12-27)
+
+### Bug Fixes
+
+- **Remote teams stay visible.** If a server is unreachable, the sidebar keeps the last known teams and offers a retry. Team members stay out of the standalone project list while the connection recovers.
+- **Session approvals survive reconnects.** Resuming the same Antigravity conversation restores approved program and folder scopes. Matching requests already in the queue also use those grants.
+- **Continue on another CLI.** When you continue the same conversation in the same working directory, the approval reviewer can use your previous instructions and scoped grants. New tasks, isolated worktrees and rewound conversations start independently.
+
+## [0.25.9](https://github.com/Flitternie/agent-workspace/compare/v0.25.8...v0.25.9) (2026-12-25)
+
+### Features
+
+- **In-app account switching & sign-out (local & SSH remote).** Switch accounts, sign out, copy the manual CLI login command, or trigger an immediate session reconnect directly inside **Settings → Coding agents** (Claude Code, Codex, OpenCode, Antigravity) and **Settings → Remote machines**, plus a quick **Switch account** button on quota/auth failure cards. ([#207](https://github.com/Flitternie/agent-workspace/pull/207))
+- **Automatic credential recovery & turn resume after account switches.** Detects token-refresh / account-switch failures (`access token could not be refreshed`, expired login), clears stale usage limits, recycles idle local subprocesses, restarts the remote `codex app-server daemon`, and automatically reconnects and resumes turns paused by plan limits or auth invalidation—both on in-app account switch and when credentials change in an external terminal. ([#207](https://github.com/Flitternie/agent-workspace/pull/207))
+
+### Bug Fixes
+
+- **Team approvals respect delegated authority.** A team lead can inspect and decide pending requests covered by the user's explicit authorization, even if they were previously escalated to the user. Delegated scopes and limits remain effective until changed or revoked; requests outside those limits still require the user. ([#205](https://github.com/Flitternie/agent-workspace/pull/205))
+- **Project folders stay where you choose them.** Paths beginning with `~/` resolve correctly. Editing a folder clears the previous selection and preserves the draft instead of silently falling back; confirm a Tab-completed folder with Enter or click a folder to select it. ([#205](https://github.com/Flitternie/agent-workspace/pull/205))
+- **Codex conversations reconnect before sending.** Messages wait for connections that are still starting, and disconnected cached sessions reconnect to the original conversation before accepting the next message. ([#205](https://github.com/Flitternie/agent-workspace/pull/205))
+- **Clearer Overview cards.** Shared-folder warnings no longer crowd the cards, archived agents and read-only team leads are excluded from writable-folder warnings, and pinned and unpinned icons have distinct appearances. ([#205](https://github.com/Flitternie/agent-workspace/pull/205))
+
+## [0.25.8](https://github.com/Flitternie/agent-workspace/compare/v0.25.7...v0.25.8) (2026-12-24)
+
+
+### Bug Fixes
+
+* **sidebar,usage:** filter manually hidden local and remote CLIs out of sidebar Limits, sidebar signed-out warnings, `research_usage`, and remote host auto-rechecks
+* **ui:** align `.pinned-monitors` with the composer when the right-side session map is shown (preventing overlap), shorten the Chinese token cache-hit chip to `{n} tok · {p}%` (and `{n} · {p}%` in compact mode), and prevent `.focus-meta` from clipping tokens by eliding trailing folder/branch labels and wrapping on narrow panes
+
+## [0.25.7](https://github.com/Flitternie/agent-workspace/compare/v0.25.6...v0.25.7) (2026-12-24)
+
+
+### Features
+
+* **overview,settings:** right-click **Remove from Overview** on Overview cards (strictly Overview visibility, never deleting or archiving) with one-click restore, and manual hide/restore for expired or signed-out local and SSH remote CLIs across Settings and agent pickers
+
+
+### Bug Fixes
+
+* **runtime,codex,ssh:** keep remote research & approval MCP tools attached and auto-recovering across local disconnects and reconnects — fast half-open SSH `DesktopLink` detection (10s ping heartbeat + 4s pre-call probe with seamless failover to host tools), non-blocking concurrent Python MCP bridge with atomic `tools.json` + retry, bounded-backoff runtime relink & wake-up refresh before resuming remote sessions, Codex daemon `follow()` MCP preservation + pre-turn/post-resume `mcpServerStatus/list` self-healing, single-flight `CodexDaemon.connection()` to eliminate proxy leaks, and keeping remote runtime alive for Codex-only teams
+
 ## [0.25.6](https://github.com/Flitternie/agent-workspace/compare/v0.25.5...v0.25.6) (2026-12-23)
 
 

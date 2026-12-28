@@ -44,6 +44,7 @@ import {
 import { openableKind } from "../shared/preview";
 import type {
   AgentProvider,
+  CodingProvider,
   ImageRef,
   NativeProvider,
   PermissionMode,
@@ -77,9 +78,11 @@ import {
   desktopApps,
   installOnHost,
   loginWithApiKey,
+  logoutCli,
   sendHostLoginCode,
   startHostLogin,
   startLogin,
+  waitLogin,
   type LoginMethod,
 } from "./login";
 
@@ -216,7 +219,11 @@ export function createElectronWorkspaceHost(
       : {}),
   });
   notifyModels = () => workspace.notifyChanged();
-  const acpLogins = new AcpLogins((_provider, host) => void (host ? workspace.checkHost(host, { quiet: true }) : workspace.refreshCapabilities({ localOnly: true })).catch(() => {}));
+  // Signing in to an ACP CLI; on success, recycle stale sessions and resume paused turns (upstream v0.25.9).
+  const acpLogins = new AcpLogins((provider, host, ok) => {
+    if (ok) void workspace.onAccountChanged(provider as CodingProvider, host).catch(() => {});
+    else void (host ? workspace.checkHost(host, { quiet: true }) : workspace.refreshCapabilities({ localOnly: true })).catch(() => {});
+  });
   const keySource = (): "env" | "file" | null =>
     envOpenAiKey() ? "env" : key ? "file" : null;
   if (key)
@@ -477,9 +484,10 @@ export function createElectronWorkspaceHost(
       workspace.setProjectDisplay(i.projectId, i),
     "project:models": (i: Parameters<Workspace["listProjectModels"]>[0]) =>
       workspace.listProjectModels(i),
-    "project:add": (i: { rootPath: string; name?: string; host?: string }) =>
-      workspace.addProject(i.rootPath, i.name, i.host),
+    "project:add": (i: { rootPath: string; name?: string; host?: string; create?: boolean }) =>
+      workspace.addProject(i.rootPath, i.name, i.host, i.create ? { create: true } : undefined),
     "research:get": (i: { researchId: string }) => workspace.researchLoad(i.researchId),
+    "research:refresh": (i: { projectId: string }) => workspace.researchRefresh(i.projectId),
     "research:save": (i: { researchId: string; doc: ResearchDoc }) => workspace.researchSave(i.researchId, i.doc),
     "research:notes": (i: { researchId: string }) => workspace.researchLoadNotes(i.researchId),
     "research:approvals": (i: { researchId: string }) => workspace.researchLoadApprovals(i.researchId),
@@ -534,11 +542,10 @@ export function createElectronWorkspaceHost(
       return r;
     },
     "ssh:login": (i: { host: string; provider: "claude" | "codex" }) =>
-      startHostLogin(
-        i.host,
-        i.provider,
-        () => void workspace.checkHost(i.host, { quiet: true }),
-      ),
+      startHostLogin(i.host, i.provider, (ok) => {
+        if (ok) void workspace.onAccountChanged(i.provider, i.host).catch(() => {});
+        else void workspace.checkHost(i.host, { quiet: true }).catch(() => {});
+      }),
     "ssh:loginCode": (i: {
       host: string;
       provider: "claude" | "codex";
@@ -809,22 +816,33 @@ export function createElectronWorkspaceHost(
     "settings:update": (i: Partial<Settings>) => workspace.updateSettings(i),
     "capabilities:refresh": (i: { localOnly?: boolean }) =>
       workspace.refreshCapabilities({ localOnly: i?.localOnly }),
-    // Sign-in runs the CLI's own login (it opens the browser); the capability check notices success.
+    // Sign-in runs the CLI's own login (it opens the browser); on success, recycle stale sessions and resume paused turns.
     "provider:login": (i: {
       provider: "claude" | "codex";
       method?: LoginMethod;
     }) =>
-      startLogin(
-        i.provider,
-        i.method,
-        () => void workspace.refreshCapabilities(),
-      ),
+      startLogin(i.provider, i.method, (ok) => {
+        if (ok) void workspace.onAccountChanged(i.provider).catch(() => {});
+        else void workspace.refreshCapabilities({ localOnly: true }).catch(() => {});
+      }),
+    "provider:loginWait": (i: { provider: "claude" | "codex"; host?: string }) => waitLogin(i.provider, i.host),
     "provider:loginCancel": (i: { provider: "claude" | "codex" }) =>
       cancelLogin(i.provider),
     "provider:loginApiKey": async (i: { key: string }) => {
       const r = await loginWithApiKey(i.key);
-      await workspace.refreshCapabilities();
+      if (r.ok) await workspace.onAccountChanged("codex").catch(() => {});
+      else await workspace.refreshCapabilities({ localOnly: true }).catch(() => {});
       return r;
+    },
+    "provider:logout": async (i: { provider: "claude" | "codex"; host?: string }) => {
+      if (i.host) workspace.requireHost(i.host);
+      const r = await logoutCli(i.provider, i.host);
+      if (r.ok) await workspace.onAccountChanged(i.provider, i.host, { resumeRecentFailed: false, signedOut: true }).catch(() => {});
+      return r;
+    },
+    "provider:refreshAccount": (i: { provider: CodingProvider; host?: string }) => {
+      if (i.host) workspace.requireHost(i.host);
+      return workspace.onAccountChanged(i.provider, i.host);
     },
     "apps:detect": () => desktopApps(),
     "models:list": async () => workspace.openAi()?.listModels() ?? [],

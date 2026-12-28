@@ -49,6 +49,25 @@ export function splitTyped(raw: string): { parent: string; prefix: string } | nu
   return { parent: q.slice(0, cut), prefix: q.slice(cut) };
 }
 
+export interface DirListing {
+  names: string[];
+  exists: boolean;
+  error?: boolean;
+}
+
+/** True when a typed path points to a folder that does not exist yet (safe to offer "Create & use folder"). */
+export function isNewTypedFolder(
+  typed: { parent: string; prefix: string } | null,
+  listing: DirListing | null | undefined,
+): boolean {
+  if (!typed || !listing || listing.error) return false;
+  const name = typed.prefix.trim();
+  if (name === '.' || name === '..') return false;
+  if (!listing.exists) return typed.parent !== '/' && typed.parent !== '~/';
+  if (!name) return false;
+  return !listing.names.includes(name);
+}
+
 interface Found {
   cwd: string;
   sessions: number;
@@ -61,8 +80,10 @@ type Item =
   | { kind: 'project'; project: Project }
   | { kind: 'found'; found: Found }
   | { kind: 'browse' }
+  | { kind: 'new_folder'; basePath: string; baseName?: string }
   | { kind: 'dir'; path: string; name: string }
-  | { kind: 'use'; path: string };
+  | { kind: 'use'; path: string }
+  | { kind: 'create'; path: string };
 
 export function ProjectChooser({ snapshot, value, onChange }: { snapshot: WorkspaceSnapshot; value: string; onChange: (id: string) => void }) {
   const [open, setOpen] = useState(false);
@@ -70,11 +91,13 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
   /** Where: '' = this computer, else an SSH host. */
   const [place, setPlace] = useState('');
   const [query, setQuery] = useState('');
+  const [draft, setDraft] = useState(false);
+  const completedPath = useRef<string | null>(null);
   const [active, setActive] = useState(0);
   /** Folders where sessions ran, per place (null while being read). */
   const [found, setFound] = useState<Record<string, Found[] | null>>({});
-  /** Subfolder names per listed folder ("place\nfolder"), null while being read. */
-  const [dirs, setDirs] = useState<Record<string, string[] | null>>({});
+  /** Subfolder names & existence per listed folder ("place\nfolder"), null while being read. */
+  const [dirs, setDirs] = useState<Record<string, DirListing | null>>({});
   const [dirError, setDirError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -90,17 +113,26 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
   const typed = stage === 'folder' ? splitTyped(query) : null;
   const dirKey = typed ? `${place}\n${typed.parent}` : '';
 
-  // Opened or closed: reset right away (typing straight after opening never lands on the old search).
-  // A project chosen already: straight to its place's folders; none: the places first.
   const toggle = (next: boolean) => {
-    setQuery('');
     setError('');
     setDirError('');
-    if (next) {
+    if (next && !draft) {
+      setQuery('');
       setPlace(selected?.host ?? '');
       setStage(selected ? 'folder' : 'place');
     }
     setOpen(next);
+  };
+  const beginDraft = () => {
+    setDraft(true);
+    if (value) onChange('');
+  };
+  const confirmProject = (projectId: string) => {
+    setDraft(false);
+    setQuery('');
+    completedPath.current = null;
+    onChange(projectId);
+    setOpen(false);
   };
   /**
    * The box keeps what is typed itself (React only reads it): a re-render while typing (a folder
@@ -112,6 +144,8 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
     if (input.current) input.current.value = v;
   };
   const goTo = (key: string) => {
+    beginDraft();
+    completedPath.current = null;
     setPlace(key);
     setStage('folder');
     setText('');
@@ -120,6 +154,7 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
     input.current?.focus();
   };
   const back = () => {
+    completedPath.current = null;
     setStage('place');
     setText('');
     setError('');
@@ -157,11 +192,11 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
       call('fs:listDirs', { dir: parent, ...(place ? { host: place } : {}) })
         .then((r) => {
           setDirError('');
-          setDirs((d) => ({ ...d, [key]: r.names }));
+          setDirs((d) => ({ ...d, [key]: { names: r.names, exists: r.exists } }));
         })
         .catch((e) => {
           setDirError(errorText(e));
-          setDirs((d) => ({ ...d, [key]: [] }));
+          setDirs((d) => ({ ...d, [key]: { names: [], exists: false, error: true } }));
         });
     }, 120);
     return () => clearTimeout(id);
@@ -182,14 +217,18 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
       return keys.filter((k) => matches(query, placeLabel(k))).map((key) => ({ kind: 'place' as const, key }));
     }
     if (typed) {
-      const names = dirs[dirKey] ?? [];
+      const listingEntry = dirs[dirKey];
+      const names = listingEntry?.names ?? [];
       const want = typed.prefix.toLowerCase();
       const completions = names
         .filter((n) => n.toLowerCase().startsWith(want) && (want.startsWith('.') || !n.startsWith('.')))
         .slice(0, 60)
         .map((name) => ({ kind: 'dir' as const, name, path: `${typed.parent}${name}/` }));
       const use = query.length > 1 ? query.replace(/\/+$/, '') : query;
-      return [{ kind: 'use' as const, path: use }, ...completions];
+      const head: Item = isNewTypedFolder(typed, listingEntry)
+        ? { kind: 'create' as const, path: use }
+        : { kind: 'use' as const, path: use };
+      return [head, ...completions];
     }
     const here = snapshot.projects.filter((p) => (p.host ?? '') === place);
     const known = new Set(here.map((p) => p.rootPath));
@@ -203,7 +242,13 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
       .filter((f) => !known.has(f.cwd) && !inWorktree(f.cwd) && matches(query, f.cwd))
       .slice(0, 12)
       .map((f) => ({ kind: 'found' as const, found: f }));
-    return [...projects, ...folders, ...(place ? [] : [{ kind: 'browse' as const }])];
+    const anchor = selected && (selected.host ?? '') === place ? selected : undefined;
+    const basePath = anchor ? `${tilde(anchor.rootPath).replace(/\/+$/, '')}/` : '~/';
+    const actions: Item[] = [
+      ...(place ? [] : [{ kind: 'browse' as const }]),
+      { kind: 'new_folder' as const, basePath, ...(anchor ? { baseName: anchor.name } : {}) },
+    ];
+    return [...projects, ...folders, ...actions];
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot, stage, place, query, found, dirs, dirKey]);
 
@@ -225,35 +270,52 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
     list.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [active]);
 
-  const add = async (rootPath: string) => {
+  const add = async (rootPath: string, create = false) => {
+    beginDraft();
     setBusy(true);
     try {
-      onChange((await call('project:add', { rootPath, ...(place ? { host: place } : {}) })).projectId);
-      toggle(false);
+      const project = await call('project:add', { rootPath, ...(place ? { host: place } : {}), ...(create ? { create: true } : {}) });
+      if (create) {
+        setDirs((d) => {
+          const next = { ...d };
+          for (const k of Object.keys(next)) if (k.startsWith(`${place}\n`)) delete next[k];
+          return next;
+        });
+      }
+      confirmProject(project.projectId);
     } catch (e) {
       setError(errorText(e));
     } finally {
       setBusy(false);
     }
   };
-  const choose = async (it: Item | undefined) => {
-    if (!it) return;
+  const choose = async (it: Item | undefined, completeOnly = false) => {
+    if (!it || busy) return;
     setError('');
     if (it.kind === 'place') return goTo(it.key);
+    if (it.kind === 'new_folder') {
+      beginDraft();
+      completedPath.current = null;
+      setText(it.basePath);
+      input.current?.focus();
+      input.current?.setSelectionRange(it.basePath.length, it.basePath.length);
+      return;
+    }
     if (it.kind === 'dir') {
-      // Already typed in full (Enter right after Tab): that folder is the one.
-      if ((input.current?.value ?? query) === it.path) return add(it.path.replace(/\/+$/, ''));
+      if (!completeOnly) return add(it.path.replace(/\/+$/, ''));
+      beginDraft();
+      completedPath.current = it.path;
       setText(it.path);
       input.current?.focus();
       return;
     }
     if (it.kind === 'project') {
-      onChange(it.project.projectId);
-      return toggle(false);
+      return confirmProject(it.project.projectId);
     }
     if (it.kind === 'found') return add(it.found.cwd);
     // The path in the box now (a key pressed before the list caught up still means what is typed).
     if (it.kind === 'use') return add((input.current?.value || it.path).replace(/(.)\/+$/, '$1'));
+    if (it.kind === 'create') return add((input.current?.value || it.path).replace(/(.)\/+$/, '$1'), true);
     try {
       const dir = await call('project:pickDirectory', {});
       if (dir) await add(dir);
@@ -267,15 +329,21 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
     // the highlight may still point past its end until it is reset.
     const current = items[Math.min(active, items.length - 1)];
     if (e.key === 'ArrowDown') {
+      completedPath.current = null;
       moved.current = true;
       setActive((i) => Math.min(items.length - 1, i + 1));
     } else if (e.key === 'ArrowUp') {
+      completedPath.current = null;
       moved.current = true;
       setActive((i) => Math.max(0, Math.min(i, items.length - 1) - 1));
     }
-    else if (e.key === 'Enter') void choose(current);
+    else if (e.key === 'Enter') {
+      const completed = completedPath.current;
+      if (completed && input.current?.value === completed) void add(completed);
+      else void choose(current);
+    }
     // Tab completes a folder and goes into it: the highlighted one, else the first that matches (as in a shell).
-    else if (e.key === 'Tab' && typed && items.some((i) => i.kind === 'dir')) void choose(current?.kind === 'dir' ? current : items.find((i) => i.kind === 'dir'));
+    else if (e.key === 'Tab' && typed && items.some((i) => i.kind === 'dir')) void choose(current?.kind === 'dir' ? current : items.find((i) => i.kind === 'dir'), true);
     else if (e.key === 'Backspace' && !query && stage === 'folder') back();
     else if (e.key === 'Escape') toggle(false);
     else return;
@@ -283,22 +351,36 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
   };
 
   const firstFound = items.findIndex((i) => i.kind === 'found');
-  const firstAction = items.findIndex((i) => i.kind === 'browse');
+  const firstAction = items.findIndex((i) => i.kind === 'browse' || i.kind === 'new_folder');
   const firstDir = items.findIndex((i) => i.kind === 'dir');
   const where = (p: Project) => `${p.host ? `${p.host}:` : ''}${tilde(p.rootPath)}`;
   const listing = !!typed && dirs[dirKey] === null;
   const keyOf = (it: Item) =>
-    it.kind === 'place' ? `p:${it.key}` : it.kind === 'project' ? it.project.projectId : it.kind === 'found' ? `f:${it.found.cwd}` : it.kind === 'dir' ? `d:${it.path}` : it.kind;
+    it.kind === 'place'
+      ? `p:${it.key}`
+      : it.kind === 'project'
+        ? it.project.projectId
+        : it.kind === 'found'
+          ? `f:${it.found.cwd}`
+          : it.kind === 'dir'
+            ? `d:${it.path}`
+            : it.kind === 'create'
+              ? `c:${it.path}`
+              : it.kind;
 
   return (
     <div className="field project-chooser" ref={box}>
       <label>{t('Project')}</label>
-      <button type="button" className={`project-current${open ? ' open' : ''}`} onClick={() => toggle(!open)} aria-expanded={open} data-testid="project-current">
+      <button type="button" className={`project-current${open ? ' open' : ''}`} onClick={() => toggle(!open)} disabled={busy} aria-expanded={open} data-testid="project-current">
         <Icon name="folder" />
         {selected ? (
           <span className="project-current-text">
             <span className="project-current-name">{selected.name}</span>
             <span className="project-current-path mono truncate">{where(selected)}</span>
+          </span>
+        ) : draft && query ? (
+          <span className="project-current-text">
+            <span className="project-current-path mono truncate">{place ? `${place}:${query}` : query}</span>
           </span>
         ) : (
           <span className="muted">{t('Choose a project…')}</span>
@@ -322,11 +404,14 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
             autoFocus
             spellCheck={false}
             placeholder={stage === 'place' ? t('Where? This computer or a machine…') : place ? t('Search, or type a path on {host} (~/… or /…)', { host: place }) : t('Search, or type a path (~/… or /…)')}
-            defaultValue=""
+            defaultValue={query}
+            disabled={busy}
             onChange={(e) => {
               // ～ / 、 from a Chinese input method: written back as ~ and / at once.
               const v = asPath(e.target.value);
               if (v !== e.target.value) e.target.value = v;
+              completedPath.current = null;
+              if (stage === 'folder') beginDraft();
               setQuery(v);
             }}
             onKeyDown={keys}
@@ -398,15 +483,38 @@ export function ProjectChooser({ snapshot, value, onChange }: { snapshot: Worksp
                     </>
                   ) : it.kind === 'use' ? (
                     <>
-                      <Icon name="plus" />
+                      <Icon name="folder" />
                       <span className="project-item-text">
                         <span className="project-item-name">{t('Use this folder')}</span>
                         <span className="project-item-path mono truncate">{place ? `${place}:${it.path}` : it.path}</span>
                       </span>
                     </>
-                  ) : (
+                  ) : it.kind === 'create' ? (
                     <>
                       <Icon name="plus" />
+                      <span className="project-item-text">
+                        <span className="project-item-name">{t('Create & use folder')}</span>
+                        <span className="project-item-path mono truncate">{place ? `${place}:${it.path}` : it.path}</span>
+                      </span>
+                      <span className="tag">{t('New')}</span>
+                    </>
+                  ) : it.kind === 'new_folder' ? (
+                    <>
+                      <Icon name="plus" />
+                      <span className="project-item-text">
+                        <span className="project-item-name">
+                          {it.baseName
+                            ? t('New subfolder in {name}…', { name: it.baseName })
+                            : place
+                              ? t('New folder on {host}…', { host: place })
+                              : t('New folder by path…')}
+                        </span>
+                        <span className="project-item-path mono truncate">{place ? `${place}:${it.basePath}` : it.basePath}</span>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="folder" />
                       <span className="project-item-name">{t('Open a folder…')}</span>
                     </>
                   )}

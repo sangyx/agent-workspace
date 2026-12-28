@@ -1475,19 +1475,23 @@ body.resizing .sidebar-resizer {
   white-space: nowrap;
 }
 .focus-meta {
-  min-width: 0;
-  overflow: hidden;
-}
-.focus-meta {
   display: flex;
   /* One line of mixed parts (chips, plain text, a mono path): centred on one line. */
   align-items: center;
   line-height: 16px;
-  gap: 14px;
+  gap: 10px;
   font-size: 11px;
   color: var(--text-3);
   margin-top: 2px;
   min-width: 0;
+  overflow: hidden;
+}
+@container focus-main (max-width: 760px) {
+  .focus-meta {
+    flex-wrap: wrap;
+    row-gap: 3px;
+    overflow: visible;
+  }
 }
 .focus-meta > span {
   display: inline-flex;
@@ -3851,6 +3855,135 @@ details[open] > summary .tool-more {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
+}
+.host-agent-badge {
+  padding-right: 4px;
+}
+.host-agent-hide,
+.host-agent-switch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 2px;
+  padding: 1px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+}
+.host-agent-hide:hover,
+.host-agent-switch:hover,
+.host-agent-switch.on {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.provider-switch-btn {
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+.provider-switch-btn.on {
+  background: var(--hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.provider-hide-btn {
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+.provider-hide-btn:hover {
+  opacity: 1;
+}
+.account-switch-panel {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.account-switch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.account-switch-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.account-switch-primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.account-switch-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding-top: 2px;
+}
+.account-switch-utils {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.account-quiet-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.account-quiet-btn:hover,
+.account-quiet-btn.on {
+  color: var(--text);
+  background: var(--hover);
+}
+.account-quiet-btn.danger:hover {
+  color: var(--risk);
+  background: color-mix(in srgb, var(--risk) 10%, transparent);
+}
+.account-quiet-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.account-manual-cmd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.hidden-providers-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.host-hidden-providers {
+  margin-top: 6px;
+}
+.hidden-provider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-style: dashed;
 }
 .host-addr {
   overflow: hidden;
@@ -7212,6 +7345,7 @@ button.subtask-row:hover {
 .focus-thread.with-map > .focus-attention,
 .focus-thread.with-map > .waiting,
 .focus-thread.with-map > .pinned-plan,
+.focus-thread.with-map > .pinned-monitors,
 .focus-thread.with-map > .composer,
 .focus-thread.with-map .transcript-inner {
   margin-left: max(0px, calc((100cqw - var(--map-room) - var(--chat-w)) / 2));
@@ -9137,7 +9271,7 @@ button.subtask-row:hover {
 }
 /* Sidebar: the research's one row, and starting one */
 .research-mark {
-  background: var(--ink);
+  background: var(--team-color, var(--ink));
   color: #fff;
 }
 .team-new-research {
@@ -9480,6 +9614,64 @@ button.subtask-row:hover {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 /* A research's row: its count of agents waiting stays on one line beside the title (which gives way). */
+.team-entry {
+  align-items: center;
+}
+.team-entry .agent-row-name > .truncate {
+  flex: 1;
+}
+/* Team marks lead the row. Keep aliases aligned before the status dot. */
+:root:is([data-theme="studio"], [data-theme="studio-dark"], [data-theme="editorial"], [data-theme="editorial-dark"]) {
+  .team-entry {
+    gap: 6px;
+    --sidebar-row-name-weight: 550;
+  }
+  .research-mark {
+    width: 18px;
+    height: 18px;
+    border: 1px solid var(--border-strong);
+    border-radius: 5px;
+    background: var(--hover);
+    color: var(--text-2);
+  }
+  .research-mark > .icon {
+    width: 14px;
+    height: 14px;
+    stroke-width: 2;
+  }
+  .research-row.active .research-mark {
+    color: var(--text);
+    border-color: color-mix(in srgb, currentColor 25%, transparent);
+  }
+  .agent-row:not(.editing, .research-row) .agent-row-name > .truncate {
+    flex: 1;
+  }
+  .agent-row:not(.editing) .agent-row-name > .alias-tag {
+    order: 2;
+    margin: 0;
+    width: 48px;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .agent-row-name > .status {
+    order: 3;
+  }
+  .short-wait .agent-row-text {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+  .short-wait .agent-row-name {
+    display: contents;
+  }
+  .short-wait .agent-row-sub {
+    order: 1;
+    flex: none;
+    white-space: nowrap;
+  }
+}
 .research-row .team-count {
   flex: none;
   white-space: nowrap;
@@ -12370,8 +12562,19 @@ code.nowrap {
   color: var(--menu-item-selected);
 }
 
-/* The header's info line keeps its metadata chips crisp without wrapping. */
+/* Keep core chips crisp (memory, pins, approvals, tokens); let trailing path/branch elide cleanly instead of clipping tokens. */
 .focus-meta > * {
+  flex: none;
+}
+.focus-meta > [data-testid='open-files'],
+.focus-meta > span {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.focus-meta > [data-testid='open-files'] > svg,
+.focus-meta > span > svg {
   flex: none;
 }
 
@@ -13345,18 +13548,36 @@ body.mon-sorting * {
   opacity: 0.9;
 }
 .tile-pin-btn {
-  opacity: 0.35;
+  opacity: 0.4;
+  border: 1px solid transparent;
   transition:
     opacity 120ms var(--ease),
-    color 120ms var(--ease);
+    color 120ms var(--ease),
+    background 120ms var(--ease),
+    border-color 120ms var(--ease);
+}
+.tile-pin-btn .icon {
+  transform: rotate(35deg);
+  transition: transform 140ms var(--ease);
 }
 .tile-head:hover .tile-pin-btn,
-.tile-pin-btn:focus-visible,
-.tile-pin-btn.on {
-  opacity: 1;
+.tile-pin-btn:focus-visible {
+  opacity: 0.9;
 }
-.tile-pin-btn.on {
+.tile-pin-btn.on,
+.tile-head:hover .tile-pin-btn.on {
+  opacity: 1;
   color: var(--accent);
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.tile-pin-btn.on .icon {
+  transform: rotate(0deg);
+}
+.tile-pin-btn.on .icon path,
+.row-pin-mark .icon path,
+.mon-card-actions .icon-btn.on .icon path {
+  fill: currentColor;
 }
 .tile.dragging {
   opacity: 0.45;

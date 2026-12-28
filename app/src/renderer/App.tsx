@@ -2,13 +2,13 @@ import { useChatAppearance } from './components/ChatAppearanceSettings';
 import {HostUsage} from './HostUsage';
 import {useWorkspaceEmbedding} from './embedding';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { CODING_PROVIDERS } from '../shared/types';
+import { visibleCodingProviders } from '../shared/types';
 import { isAcpProvider } from '../shared/acp-agents';
-import { archivedProjectIds, fillSlots, IDLE_AFTER_MS, OVERVIEW_SLOTS, overviewCandidates, reorderIds, researchMemberIds, slotsFor, teams, recentConversationTeams, visibleOrder } from '../shared/agent-order';
+import { archivedProjectIds, fillSlots, IDLE_AFTER_MS, OVERVIEW_SLOTS, overviewCandidates, projectAgents, recentConversationTeams, reorderIds, researchMemberIds, slotsFor, teams, visibleOrder } from '../shared/agent-order';
 import { call, errorText } from './api';
 import { AgentCard, OVERVIEW_TILE_DRAG } from './components/AgentCard';
 import { AGENT_DRAG } from './components/Attachments';
-import { toggleOverviewPin } from './components/AgentMenu';
+import { removeFromOverview, toggleOverviewPin } from './components/AgentMenu';
 import { AwayBriefingBanner } from './components/AwayBriefing';
 import { savePreview } from './preview-store';
 import { SideSlot } from './side-slot';
@@ -309,23 +309,25 @@ export function App() {
   const galleryW = useElementWidth(galleryEl);
   const openAll = snapshot?.attention.filter((a) => a.state === 'open') ?? [];
   // A research's agents live on its page (its one row in the sidebar), not one by one in their project's team.
-  const researchIds = new Set(snapshot?.research.flatMap((r) => r.taskIds) ?? []);
   const idleDays = snapshot?.settings.idleAfterDays;
-  const teamList = snapshot ? recentConversationTeams(teams(snapshot.tasks.filter((t) => !researchIds.has(t.taskId)), snapshot.projects, openAll, now, idleDays === undefined ? IDLE_AFTER_MS : idleDays === 0 ? Infinity : idleDays * 86_400_000)) : [];
+  const teamList = snapshot ? recentConversationTeams(teams(projectAgents(snapshot.tasks, snapshot.research), snapshot.projects, openAll, now, idleDays === undefined ? IDLE_AFTER_MS : idleDays === 0 ? Infinity : idleDays * 86_400_000)) : [];
   const order = visibleOrder(teamList, expanded);
   // Overview: pinned agents plus busy/recently busy standalone agents & research leads (unpinned team members stay in their team page).
   const layout = snapshot?.settings.overviewSlots ?? 0;
   const pinnedList = snapshot?.settings.overviewPinned ?? [];
   const pinnedIds = new Set(pinnedList);
+  const hiddenList = snapshot?.settings.overviewHidden ?? [];
+  const hiddenIds = new Set(hiddenList);
   const customOrder = snapshot?.settings.overviewOrder ?? [];
   const hiddenMemberIds = researchMemberIds(snapshot?.research ?? [], snapshot?.tasks);
   const archivedProjects = archivedProjectIds(snapshot?.projects ?? []);
-  const candidates = snapshot ? overviewCandidates(snapshot.tasks, openAll, now, archivedProjects, { pinnedIds, hiddenMemberIds }) : [];
+  const candidates = snapshot ? overviewCandidates(snapshot.tasks, openAll, now, archivedProjects, { pinnedIds, hiddenMemberIds, hiddenIds }) : [];
   const pinnedCandidateCount = candidates.filter((t) => pinnedIds.has(t.taskId)).length;
   const exists = new Set(snapshot?.tasks.map((t) => t.taskId) ?? []);
-  // (Held still under the pointer, an agent still leaves at once when removed, archived, unpinned, or reordered.)
+  // (Held still under the pointer, an agent still leaves at once when removed, archived, unpinned, hidden, or reordered.)
   const asideIds = new Set(snapshot?.tasks.filter((t) => t.setAside || archivedProjects.has(t.projectId)).map((t) => t.taskId) ?? []);
-  const pinOrderSig = `${pinnedList.join(',')}|${customOrder.join(',')}`;
+  const liveHiddenCount = hiddenList.filter((id) => exists.has(id) && !asideIds.has(id)).length;
+  const pinOrderSig = `${pinnedList.join(',')}|${hiddenList.join(',')}|${customOrder.join(',')}`;
   const prevPinOrderSig = useRef(pinOrderSig);
   const pinOrderChanged = prevPinOrderSig.current !== pinOrderSig;
   prevPinOrderSig.current = pinOrderSig;
@@ -485,6 +487,7 @@ export function App() {
     const live = new Set(snapshot.tasks.map((x) => x.taskId));
     const nextPinned = pinnedList.filter((id) => live.has(id));
     if (!nextPinned.includes(agentId)) nextPinned.push(agentId);
+    const nextHidden = hiddenList.filter((id) => live.has(id) && id !== agentId);
     const base = computedIds.filter((id) => id !== agentId);
     const idx = targetId ? base.indexOf(targetId) : -1;
     const nextVisible = idx >= 0 ? [...base.slice(0, idx), agentId, ...base.slice(idx)] : [...base, agentId];
@@ -492,7 +495,11 @@ export function App() {
     slotsRef.current = nextVisible;
     void (async () => {
       if (task.setAside) await call('task:setAside', { taskId: agentId, on: false }).catch(() => {});
-      await call('settings:update', { overviewPinned: nextPinned, overviewOrder: [...nextVisible, ...tail] });
+      await call('settings:update', {
+        overviewPinned: nextPinned,
+        overviewOrder: [...nextVisible, ...tail],
+        ...(nextHidden.length !== hiddenList.length ? { overviewHidden: nextHidden } : {}),
+      });
     })().catch((e) => setError(errorText(e)));
   };
 
@@ -628,6 +635,17 @@ export function App() {
                 {needYou ? <strong className="needs-text">{t('{n} need you', { n: needYou })}</strong> : <span>{t('none waiting on you')}</span>}
               </div>
               <div className="stage-actions">
+                {liveHiddenCount ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => void call('settings:update', { overviewHidden: [] }).catch((e) => setError(errorText(e)))}
+                    title={t('Restore agents removed from Overview')}
+                    data-testid="restore-overview-hidden"
+                  >
+                    {t('Restore {n} hidden', { n: liveHiddenCount })}
+                  </button>
+                ) : null}
                 {customOrder.length ? (
                   <button
                     type="button"
@@ -677,7 +695,7 @@ export function App() {
                   </div>
                   <h2>{t('Your agents meet here')}</h2>
                   <div className="setup-check" data-testid="setup-check">
-                    {CODING_PROVIDERS.filter((p) => !isAcpProvider(p) || snapshot.capabilities.find((x) => x.provider === p)?.available).map((p) => {
+                    {visibleCodingProviders(snapshot.settings, snapshot.capabilities).map((p) => {
                       const c = snapshot.capabilities.find((x) => x.provider === p);
                       return (
                         <div key={p} className="setup-row">
@@ -794,6 +812,7 @@ export function App() {
                     selected={selectedId === t.taskId}
                     pinned={pinnedIds.has(t.taskId)}
                     onTogglePin={() => void toggleOverviewPin(snapshot, t.taskId).catch((e) => setError(errorText(e)))}
+                    onRemoveFromOverview={() => void removeFromOverview(snapshot, t.taskId).catch((e) => setError(errorText(e)))}
                     dragging={dragTileId === t.taskId}
                     pinDropTarget={pinDropTargetId === t.taskId}
                     onDragStartTile={() => {

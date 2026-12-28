@@ -31,7 +31,7 @@ import { AgentMemoryPanel, MemoryChip, RememberButton, RememberDialog } from './
 import { estimateTokens, PinChip, PinDialog, PinnedContextPanel } from './PinnedContext';
 import { extractTranscriptSelection, formatTranscriptItemsForPin } from '../pin-selection';
 import { menuAt, useContextMenu } from './ContextMenu';
-import { agentMenuItems, canFork, EditableAgentName, isOverviewPinned, RemoveAgentDialog, toggleOverviewPin, type AgentField } from './AgentMenu';
+import { agentMenuItems, canFork, EditableAgentName, isOverviewHidden, isOverviewPinned, RemoveAgentDialog, toggleOverviewPin, type AgentField } from './AgentMenu';
 import { RetryNotice } from './Retry';
 import { UsageChips } from './SessionUsage';
 import { FindBar } from './FindBar';
@@ -625,18 +625,21 @@ export function FocusView({
               {/* (Not the coordinator's: it belongs to no project, and its folder is the app's own.) */}
               {placeInFooter || main ? null : (
                 <button className="meta-link" title={`${task.host ? `${task.host}:${task.cwd}` : task.cwd}\n${t('Show its files')}`} onClick={() => openTool('files')} data-testid="open-files">
-                  <Icon name="folder" size={12} /> {task.host ? `${task.host}:` : ''}
-                  {project?.name}
+                  <Icon name="folder" size={12} />{' '}
+                  <span className="truncate">
+                    {task.host ? `${task.host}:` : ''}
+                    {project?.name}
+                  </span>
                 </button>
               )}
               {task.worktree && !placeInFooter ? (
                 <span title={task.worktree.path}>
-                  <Icon name="branch" size={12} /> {task.worktree.branch}
+                  <Icon name="branch" size={12} /> <span className="truncate">{task.worktree.branch}</span>
                 </span>
               ) : null}
               {task.forkedFrom ? (
                 <span>
-                  <Icon name="branch" size={12} /> {t('forked from {name}', { name: task.forkedFrom.alias })}
+                  <Icon name="branch" size={12} /> <span className="truncate">{t('forked from {name}', { name: task.forkedFrom.alias })}</span>
                 </span>
               ) : null}
             </div>
@@ -1174,6 +1177,7 @@ function TaskName({ task, tasks, snapshot }: { task: Task; tasks: Task[]; snapsh
               onRename: setEditing,
               onRemove: () => setRemoving(true),
               pinned: isOverviewPinned(snapshot.settings, task.taskId),
+              hiddenFromOverview: isOverviewHidden(snapshot.settings, task.taskId),
               onTogglePin: () => void toggleOverviewPin(snapshot, task.taskId).catch(() => {}),
             }),
           ),

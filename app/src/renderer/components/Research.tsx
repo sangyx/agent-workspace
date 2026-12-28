@@ -1,11 +1,11 @@
 import { Fragment, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { Select } from './Select';
 import { createPortal } from 'react-dom';
-import type { AgentProvider, AttentionItem, Task, TranscriptItem, WorkspaceSnapshot } from '../../shared/types';
+import { isProviderHidden, type AgentProvider, type AttentionItem, type Task, type TranscriptItem, type WorkspaceSnapshot } from '../../shared/types';
 import { pickBatchAllowOption } from '../../shared/agent-order';
 import type { HealthKind } from '../../shared/research-health';
 import type { MenuItem } from './ContextMenu';
-import { isOverviewPinned, toggleOverviewPin } from './AgentMenu';
+import { isOverviewHidden, isOverviewPinned, toggleOverviewPin } from './AgentMenu';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
   asksTo,
@@ -100,6 +100,7 @@ export function ResearchView({
   const project = snapshot.projects.find((p) => p.projectId === summary?.projectId);
   const [doc, setDoc] = useState<ResearchDoc | null | undefined>(undefined);
   const [error, setError] = useState('');
+  const [reload, setReload] = useState(0);
   const [depth, setDepth] = useState<GraphDepth>('method');
   const [opened, setOpened] = useState<Set<string>>(new Set());
   const [sel, setSel] = useState<string[]>([]);
@@ -278,14 +279,21 @@ export function ResearchView({
     return () => {
       live = false;
     };
-  }, [researchId, stamp]);
+  }, [researchId, stamp, summary?.cached, reload]);
 
   const taskOf = (id?: string) => (id ? snapshot.tasks.find((x) => x.taskId === id) : undefined);
   const statusOf = (n: ResearchNode): ResearchStatus => (n.type === 'experiment' ? experimentStatus(n, taskOf(n.taskId)?.status) : n.type === 'method' && doc ? methodStatus(doc, n, statusOf) : n.status);
 
   if (!project) return null;
   if (doc === undefined) return <div className="research-empty muted">{t('Loading…')}</div>;
-  if (!doc) return <div className="research-empty muted">{error || t('This project has no team yet.')}</div>;
+  if (!doc) return <div className="research-empty muted">
+    <p>{error || t(project.host || summary?.cached ? 'Team data could not be loaded. Check the connection and retry.' : 'This project has no team yet.')}</p>
+    {project.host || error ? <button type="button" className="btn btn-sm" onClick={() => {
+      setError('');
+      setDoc(undefined);
+      void call('research:refresh', { projectId: project.projectId }).then(() => setReload((value) => value + 1)).catch((reason) => { setError(errorText(reason)); setDoc(null); });
+    }}>{t('Retry')}</button> : null}
+  </div>;
 
   // Read as the settings are now (an agent's change shows at the next render).
   UI = parseUi(notes.ui?.text);
@@ -314,7 +322,7 @@ export function ResearchView({
   // The CLIs this research's agents can run on: where its project is (this computer, or its host), signed in.
   const host = snapshot.projects.find((p) => p.projectId === parseResearchId(researchId).projectId)?.host;
   const clis: AgentProvider[] = (host ? (snapshot.remoteHosts.find((h) => h.host === host)?.capabilities ?? []) : snapshot.capabilities)
-    .filter((c) => c.available && c.auth?.loggedIn !== false && (c.provider !== 'mock' || snapshot.demo))
+    .filter((c) => c.available && c.auth?.loggedIn !== false && !isProviderHidden(snapshot.settings, c.provider, host) && (c.provider !== 'mock' || snapshot.demo))
     .map((c) => c.provider);
   /**
    * A right-click on a node: its agent's conversation, going on in another CLI, taking it out of the research (it is an
@@ -326,10 +334,11 @@ export function ResearchView({
     if (task) {
       const busy = task.status === 'running' || task.status === 'starting';
       const pinned = isOverviewPinned(snapshot.settings, task.taskId);
+      const hidden = isOverviewHidden(snapshot.settings, task.taskId);
       items.push({ id: 'node-open', label: t('Open {alias}’s conversation', { alias: task.alias }), onSelect: () => onOpenAgent(task.taskId) });
       items.push({
         id: 'node-pin-overview',
-        label: pinned ? t('Unpin from Overview') : t('Pin to Overview'),
+        label: pinned ? t('Unpin from Overview') : hidden ? t('Show in Overview') : t('Pin to Overview'),
         icon: 'pin',
         onSelect: () => void toggleOverviewPin(snapshot, task.taskId).catch((err) => setError(errorText(err))),
       });
@@ -2204,7 +2213,7 @@ export function ImportResearchPanel({ snapshot, onClose, onImported }: { snapsho
     };
   }, [projectId]);
   const run = () => {
-    if (pick === null) return;
+    if (!projectId || pick === null) return;
     setBusy(true);
     setError('');
     call('research:import', { projectId, ...(pick ? { dir: pick } : {}) })
@@ -2237,7 +2246,7 @@ export function ImportResearchPanel({ snapshot, onClose, onImported }: { snapsho
         <button className="btn" onClick={onClose}>
           {t('Cancel')}
         </button>
-        <button className="btn btn-primary" disabled={busy || pick === null} onClick={run} data-testid="research-import-ok">
+        <button className="btn btn-primary" disabled={busy || !projectId || pick === null} onClick={run} data-testid="research-import-ok">
           {t('Import')}
         </button>
       </div>

@@ -33,6 +33,7 @@ export function AgentCard({
   selected,
   pinned,
   onTogglePin,
+  onRemoveFromOverview,
   dragging,
   pinDropTarget,
   onDragStartTile,
@@ -60,6 +61,7 @@ export function AgentCard({
   selected: boolean;
   pinned?: boolean;
   onTogglePin?: () => void;
+  onRemoveFromOverview?: () => void;
   dragging?: boolean;
   pinDropTarget?: boolean;
   onDragStartTile?: () => void;
@@ -129,6 +131,23 @@ export function AgentCard({
       // Click selects (the voice/typed default target); double-click opens. Controls inside keep their own clicks.
       onClick={(e) => !isControl(e.target) && onSelect()}
       onDoubleClick={(e) => !isControl(e.target) && onOpen()}
+      onContextMenu={(e) => {
+        if (renaming) return;
+        if (e.target instanceof Element && e.target.closest('input, textarea, a, [contenteditable]')) return;
+        menu.open(
+          menuAt(
+            e,
+            agentMenuItems(task, {
+              onRename: setRenaming,
+              onOpen,
+              onRemove: () => setRemoving(true),
+              pinned,
+              onTogglePin,
+              onRemoveFromOverview,
+            }),
+          ),
+        );
+      }}
       onDragOver={(e) => {
         if (onDragOverTile && e.dataTransfer.types.includes(OVERVIEW_TILE_DRAG)) {
           e.preventDefault();
@@ -171,21 +190,6 @@ export function AgentCard({
           onDragStartTile();
         }}
         onDragEnd={() => onDragEndTile?.()}
-        onContextMenu={(e) =>
-          renaming ||
-          menu.open(
-            menuAt(
-              e,
-              agentMenuItems(task, {
-                onRename: setRenaming,
-                onOpen,
-                onRemove: () => setRemoving(true),
-                pinned,
-                onTogglePin,
-              }),
-            ),
-          )
-        }
       >
         {onDragStartTile ? (
           <span className="tile-grip" title={t('Drag to reorder')} aria-hidden>

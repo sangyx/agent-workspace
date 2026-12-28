@@ -14,7 +14,8 @@ export function useConversationActions() {
   return {
     archive: (task: Task) => run(call('task:archive', { taskId: task.taskId, on: !task.archivedAt })),
     remove: (task: Task) => setRemoving(task),
-    element: createPortal(<>
+    // Nothing to show until a dialog opens (and no page body when drawn outside a browser, as in tests).
+    element: (removing || error) && typeof document !== 'undefined' ? createPortal(<>
       {removing ? <ConfirmDialog
         title={t('Delete {name}?', { name: displayName(removing) })}
         message={t('Stops this agent and removes its conversation from this workspace. Project files, worktrees and the original CLI history are kept. You can import the original session again with Continue a session.')}
@@ -24,6 +25,6 @@ export function useConversationActions() {
         onConfirm={() => run(call('task:deleteConversation', { taskId: removing.taskId }))}
       /> : null}
       {error ? <Modal title={t('Conversation could not be updated')} onClose={() => setError('')}><p role="alert">{error}</p></Modal> : null}
-    </>, document.body),
+    </>, document.body) : null,
   };
 }

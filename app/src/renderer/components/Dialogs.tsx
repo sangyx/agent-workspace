@@ -3,7 +3,7 @@ import {sessionTitle,isApprovalReviewTitle,filterImportCandidates} from '../../s
 import {sessionKey} from '../../shared/session-identity';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ImportResearchPanel } from './Research';
-import { CODING_PROVIDERS, type CodingProvider, NATIVE_PROVIDERS, type AgentProvider, type ForkPoint, type ModelOption, type NativeProvider, type NativeSessionInfo, type Task, type WorkspaceSnapshot } from '../../shared/types';
+import { CODING_PROVIDERS, isProviderHidden, NATIVE_PROVIDERS, visibleCodingProviders, type AgentProvider, type CodingProvider, type ForkPoint, type ModelOption, type NativeProvider, type NativeSessionInfo, type Task, type WorkspaceSnapshot } from '../../shared/types';
 import { ACP_IDS, isAcpProvider } from '../../shared/acp-agents';
 import { call, errorText } from '../api';
 import { setDraftText } from '../drafts';
@@ -116,10 +116,16 @@ export function ConfirmDialog({
 
 /** `onContinue`: switch to Continue a session… instead, for someone who meant to pick up an existing conversation. */
 export function NewTaskDialog({ snapshot, initialProjectId, onClose, onCreated, onContinue }: { snapshot: WorkspaceSnapshot; initialProjectId?: string; onClose: () => void; onCreated: (taskId: string) => void; onContinue?: (projectId: string) => void }) {
-  const firstAvailable = NATIVE_PROVIDERS.find(p => snapshot.capabilities.find(c => c.provider === p)?.available) ?? NATIVE_PROVIDERS[0];
   // A project menu supplies its target; global creation still offers the most recently used project.
   const [projectId, setProjectId] = useState(() => snapshot.projects.some(p => p.projectId === initialProjectId) ? initialProjectId! : defaultProject(snapshot));
-  const [provider, setProvider] = useState<AgentProvider>(snapshot.preferredProvider ?? firstAvailable);
+  // The user's preferred CLI (the main agent's, else the one last used), else the first installed & visible.
+  const [provider, setProvider] = useState<AgentProvider>(
+    () =>
+      snapshot.preferredProvider ??
+      visibleCodingProviders(snapshot.settings, snapshot.capabilities).find((p) => snapshot.capabilities.find((c) => c.provider === p)?.available) ??
+      visibleCodingProviders(snapshot.settings, snapshot.capabilities)[0] ??
+      (snapshot.demo ? 'mock' : 'claude'),
+  );
   const [model, setModel] = useState<ModelOption | null>(null);
   const [modelOpen, setModelOpen] = useState(false);
   const [catalog, setCatalog] = useState<{ projectId: string; provider: AgentProvider; models?: ModelOption[]; error?: string } | null>(null);
@@ -131,22 +137,24 @@ export function NewTaskDialog({ snapshot, initialProjectId, onClose, onCreated, 
   const project = snapshot.projects.find((p) => p.projectId === projectId);
   const remote = project?.host ? snapshot.remoteHosts.find((h) => h.host === project.host) : undefined;
   // On a remote folder, what counts is the CLI installed on that machine.
-  const capOf = (p: AgentProvider) => (project?.host ? remote?.capabilities.find((c) => c.provider === p) : snapshot.capabilities.find((c) => c.provider === p));
-  const usable = (p: AgentProvider) => !!capOf(p)?.available && (!project?.host || remote?.ssh === 'ok');
-  // Claude Code and Codex always; an ACP CLI (OpenCode, Antigravity…) once it is installed where the agent would run.
-  const providers: AgentProvider[] = [...CODING_PROVIDERS.filter((p) => !isAcpProvider(p) || !!capOf(p)?.available), ...(snapshot.demo ? (['mock'] as const) : [])];
+  const hostCaps = project?.host ? (remote?.capabilities ?? []) : snapshot.capabilities;
+  const capOf = (p: AgentProvider) => hostCaps.find((c) => c.provider === p);
+  const usable = (p: AgentProvider) => !isProviderHidden(snapshot.settings, p, project?.host) && !!capOf(p)?.available && (!project?.host || remote?.ssh === 'ok');
+  // Claude Code and Codex + installed ACP CLIs, excluding any CLI the user manually hid on this machine.
+  const providers: AgentProvider[] = [...visibleCodingProviders(snapshot.settings, hostCaps, project?.host), ...(snapshot.demo ? (['mock'] as const) : [])];
   const cap = capOf(provider);
   const providerUsable = usable(provider);
+  const providersKey = providers.join(',');
   useEffect(() => {
-    if (!usable(provider)) {
-      const next = providers.find(usable);
-      if (next) {
+    if (!providers.includes(provider) || !usable(provider)) {
+      const next = providers.find(usable) ?? providers[0];
+      if (next && next !== provider) {
         setProvider(next);
         setModel(null);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, remote?.ssh]);
+  }, [projectId, remote?.ssh, providersKey]);
   useEffect(() => {
     if (!modelOpen || !projectId || !providerUsable) return;
     let cancelled = false;
@@ -159,6 +167,7 @@ export function NewTaskDialog({ snapshot, initialProjectId, onClose, onCreated, 
   const modelCatalog = catalog?.projectId === projectId && catalog.provider === provider ? catalog : null;
 
   const create = async () => {
+    if (!projectId || busy) return;
     setBusy(true);
     setError('');
     try {
@@ -197,7 +206,15 @@ export function NewTaskDialog({ snapshot, initialProjectId, onClose, onCreated, 
         <details className="new-chat-model" data-testid="new-chat-model" onToggle={(e) => setModelOpen(e.currentTarget.open)}>
           <summary><span>{t('Model')}</span><span className="truncate">{model?.label ?? t('Default model')}</span></summary>
           <fieldset aria-label={t('Provider')}>
-            <ProviderPicker providers={providers} value={provider} onChange={(next) => { setProvider(next); setModel(null); }} capOf={capOf} usable={usable} note={(p) => project?.host && remote?.ssh !== 'ok' ? t('not connected') : capOf(p)?.available ? t('unavailable') : t('not installed')} />
+            {providers.length ? (
+              <ProviderPicker providers={providers} value={provider} onChange={(next) => { setProvider(next); setModel(null); }} capOf={capOf} usable={usable} note={(p) => project?.host && remote?.ssh !== 'ok' ? t('not connected') : capOf(p)?.available ? t('unavailable') : t('not installed')} />
+            ) : (
+              <div className="muted small">
+                {project?.host
+                  ? t('All CLIs on {host} are hidden. Add one back in Settings › Remote machines.', { host: project.host })
+                  : t('All CLIs on this computer are hidden. Add one back in Settings › Agents.')}
+              </div>
+            )}
           </fieldset>
           <select className="input select" aria-label={t('Model')} value={model?.id ?? ''} disabled={!modelCatalog?.models?.length} onChange={(e) => {
             setModel(modelCatalog?.models?.find((option) => option.id === e.target.value) ?? null);
@@ -257,7 +274,8 @@ export function ImportDialog({ snapshot, initialProjectId, onClose, onImported, 
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [provider, setProvider] = useState<'all' | NativeProvider>('all');
-  const offered = NATIVE_PROVIDERS.filter(p => !isAcpProvider(p) || snapshot.capabilities.find(c => c.provider === p)?.available || snapshot.remoteHosts.some(h => h.capabilities.some(c => c.provider === p && c.available)));
+  // CLIs installed here or on a connected machine, minus any the user hid (upstream v0.25.7).
+  const offered = NATIVE_PROVIDERS.filter(p => !isProviderHidden(snapshot.settings, p) && (!isAcpProvider(p) || snapshot.capabilities.find(c => c.provider === p)?.available || snapshot.remoteHosts.some(h => h.capabilities.some(c => c.provider === p && c.available))));
   const [importing, setImporting] = useState('');
   const [showAutomated, setShowAutomated] = useState(() => readPref(AUTOMATED_KEY) === '1');
   const initialProject = snapshot.projects.find(p => p.projectId === initialProjectId);
@@ -474,8 +492,8 @@ export function ForkDialog({ snapshot, task, onClose, onForked, fromPrompt }: { 
   const usable = (p: AgentProvider) => (p === task.provider ? (remote ? !!capOf(p)?.available : capOf(p)?.fork !== false) : !!capOf(p)?.available && capOf(p)?.auth?.loggedIn !== false);
   const ontoChoices: AgentProvider[] = snapshot.capabilities.find((c) => c.provider === task.provider)?.forkElsewhere
     ? remote
-      ? [...new Set<AgentProvider>([task.provider, ...(hostCaps ?? []).filter((c) => c.available).map((c) => c.provider)])]
-      : [...new Set<AgentProvider>([...CODING_PROVIDERS.filter((p) => !isAcpProvider(p) || !!capOf(p)?.available), ...(snapshot.demo ? (['mock'] as const) : []), task.provider])]
+      ? [...new Set<AgentProvider>([task.provider, ...(hostCaps ?? []).filter((c) => c.available && !isProviderHidden(snapshot.settings, c.provider, task.host)).map((c) => c.provider)])]
+      : [...new Set<AgentProvider>([...visibleCodingProviders(snapshot.settings, snapshot.capabilities, undefined, task.provider !== 'mock' ? { alwaysInclude: [task.provider] } : undefined), ...(snapshot.demo ? (['mock'] as const) : []), task.provider])]
     : [];
   const [onto, setOnto] = useState<AgentProvider>(task.provider);
   useEffect(() => {

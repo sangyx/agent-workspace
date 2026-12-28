@@ -1,10 +1,10 @@
 import { ArchivedConversations } from './ArchivedConversations';
 import { useConversationActions } from './ConversationActions';
 import { ProjectConversationActions, projectConversationItems } from '../../renderer/components/ProjectConversationActions';
-import { useEffect, useState, type MouseEvent } from 'react';
+import { useEffect, useState, type CSSProperties, type MouseEvent } from 'react';
 import { AGENT_DRAG } from './Attachments';
 import { archivedProjectIds, needsYou, projectSection, recentConversations, visibleOrder, type Team } from '../../shared/agent-order';
-import type { Task, WorkspaceSnapshot } from '../../shared/types';
+import { isProviderHidden, type Task, type WorkspaceSnapshot } from '../../shared/types';
 import { Alias, displayName, Icon, Kbd, liveSubtasks, PROVIDER_LABEL, STATUS_LABEL, SubtaskDots, SubtaskThread } from './bits';
 import { AccountLimits } from './SessionUsage';
 import { SidebarMonitors } from './Monitors';
@@ -15,7 +15,7 @@ import { call, errorText } from '../api';
 import { RESEARCH_COLORS, researchColor, type ResearchDoc, type ResearchSummary } from '../../shared/research';
 import { Modal } from './Dialogs';
 import { InlineEdit, menuAt, menuKey, useContextMenu, type MenuItem } from './ContextMenu';
-import { agentMenuItems, canFork, EditableAgentName, isOverviewPinned, type AgentField, RemoveAgentDialog, toggleOverviewPin } from './AgentMenu';
+import { agentMenuItems, canFork, EditableAgentName, isOverviewHidden, isOverviewPinned, type AgentField, RemoveAgentDialog, toggleOverviewPin } from './AgentMenu';
 import { ForkDialog } from './Dialogs';
 import { UpdateNotice } from './Update';
 import { ResearchFolderField } from './ResearchFolderField';
@@ -80,7 +80,9 @@ export function Sidebar({
   onNewResearch: (projectId: string) => void;
 }) {
   const micMode = snapshot.settings.micMode ?? 'open';
-  const signedOut = snapshot.capabilities.filter((c) => c.provider !== 'mock' && c.available && c.auth?.loggedIn === false);
+  const signedOut = snapshot.capabilities.filter(
+    (c) => c.provider !== 'mock' && c.available && c.auth?.loggedIn === false && !isProviderHidden(snapshot.settings, c.provider),
+  );
   const openAll = snapshot.attention.filter((a) => a.state === 'open');
   const open = openAll.filter((a) => a.kind !== 'completion');
   // Archived agents and archived projects are not counted: whatever they were waiting on is hidden with them.
@@ -103,6 +105,7 @@ export function Sidebar({
   }, [opening, snapshot.tasks]);
   const [removing, setRemoving] = useState<Task | null>(null);
   const [editing, setEditing] = useState<{ taskId: string; field: AgentField; needs: boolean } | { projectId: string } | null>(null);
+  const [refreshingResearch, setRefreshingResearch] = useState<Set<string>>(new Set());
   const editingField = (t: Task, needs: boolean) => (editing && 'taskId' in editing && editing.taskId === t.taskId && editing.needs === needs ? editing.field : null);
   const editingProject = (id: string) => !!editing && 'projectId' in editing && editing.projectId === id;
   const projectItems = (projectId: string, archivedView = false): MenuItem[] => {
@@ -221,28 +224,46 @@ export function Sidebar({
   // project holding several repositories may have one per repository (kept in its folder).
   const researchesOf = (projectId: string) => snapshot.research.filter((r) => r.projectId === projectId);
   const researchOf = (projectId: string) => researchesOf(projectId)[0];
-  const researchRows = (projectId: string) => researchesOf(projectId).map((r) => researchRow(r));
+  const researchRows = (projectId: string) => {
+    const pending = snapshot.researchPending?.find((item) => item.projectId === projectId);
+    return <>
+      {researchesOf(projectId).map((research) => researchRow(research))}
+      {pending ? <button type="button" className="agent-row research-row" data-testid="research-retry" disabled={refreshingResearch.has(projectId)} title={pending.error} onClick={() => {
+        setRefreshingResearch((previous) => new Set(previous).add(projectId));
+        void call('research:refresh', { projectId }).catch(() => {}).finally(() => setRefreshingResearch((previous) => { const next = new Set(previous); next.delete(projectId); return next; }));
+      }}>
+        <span className="alias alias-sm research-mark" aria-hidden><Icon name="team" size={12} /></span>
+        <span className="agent-row-text">
+          <span className="agent-row-name truncate">{tr(pending.error ? 'Team information is unavailable' : 'Loading team information…')}</span>
+          <span className="agent-row-sub truncate">{refreshingResearch.has(projectId) ? tr('Loading…') : pending.error ? `${tr('Retry')} · ${pending.error}` : tr('Retry')}</span>
+        </span>
+      </button> : null}
+    </>;
+  };
   const researchRow = (r: (typeof snapshot.research)[number], opts?: { openApprovals?: boolean }) => {
     const ids = new Set(r.taskIds);
     const running = snapshot.tasks.filter((x) => ids.has(x.taskId) && (x.status === 'running' || x.status === 'starting')).length;
     const waiting = new Set(snapshot.attention.filter((a) => a.state === 'open' && a.kind !== 'completion' && ids.has(a.taskId)).map((a) => a.taskId)).size;
     const on = researchOpen === r.id;
+    const details = [
+      tr('Team: {title}', { title: r.title }),
+      r.cached && tr('Saved team information'),
+      r.dir,
+      r.taskIds.length > 0 && (r.taskIds.length === 1 ? tr('1 agent') : tr('{n} agents', { n: r.taskIds.length })),
+      running > 0 && tr('{n} working', { n: running }),
+      waiting > 0 && tr('{n} need you', { n: waiting }),
+    ].filter(Boolean).join(' · ');
     return (
       <div key={`${opts?.openApprovals ? 'needs-' : ''}research-${r.id}`} className={`agent-item${on ? ' active' : ''}`}>
-        <button className={`agent-row research-row${on ? ' active' : ''}${waiting ? ' needs' : ''}`} onClick={() => onOpenResearch(r.id, opts?.openApprovals ? { approvals: true } : undefined)} onContextMenu={(e) => menu.open(menuAt(e, researchMenuItems(r)))} data-testid="research-row" title={tr('Team: {title}', { title: r.title })}>
-          <span className="alias alias-sm research-mark" style={{ background: researchColor(r) }} aria-hidden data-skin-slot="sidebar-avatar">
+        <button className={`agent-row research-row team-entry${on ? ' active' : ''}${waiting ? ' needs' : ''}`} onClick={() => onOpenResearch(r.id, opts?.openApprovals ? { approvals: true } : undefined)} onContextMenu={(e) => menu.open(menuAt(e, researchMenuItems(r)))} data-testid="research-row" title={details} aria-label={details}>
+          <span className="alias alias-sm research-mark" style={{ '--team-color': researchColor(r) } as CSSProperties} aria-hidden data-testid="team-icon">
             <Icon name="team" size={12} />
           </span>
           <span className="agent-row-text">
             <span className="agent-row-name">
               <span className="truncate">{r.title}</span>
+              {running ? <span className="team-count running">{tr('{n} working', { n: running })}</span> : null}
               {waiting ? <span className="team-count needs">⚑ {waiting}</span> : null}
-            </span>
-            <span className="agent-row-sub" data-skin-slot="sidebar-subtitle">
-              {tr('Team')}
-              {r.dir ? ` · ${r.dir}` : ''}
-              {r.taskIds.length ? ` · ${r.taskIds.length === 1 ? tr('1 agent') : tr('{n} agents', { n: r.taskIds.length })}` : ''}
-              {running ? ` · ${tr('{n} working', { n: running })}` : ''}
             </span>
           </span>
         </button>
@@ -250,7 +271,7 @@ export function Sidebar({
     );
   };
   // A project whose agents are all in its research has no team of its own: its research still shows.
-  const teamless = [...new Set(snapshot.research.map((r) => r.projectId))].filter((id) => !teamList.some((team) => team.project.projectId === id) && snapshot.projects.some((p) => p.projectId === id));
+  const teamless = [...new Set([...snapshot.research.map((r) => r.projectId), ...(snapshot.researchPending ?? []).map((item) => item.projectId)])].filter((id) => !teamList.some((team) => team.project.projectId === id) && snapshot.projects.some((p) => p.projectId === id));
   const teamlessLive = teamless.filter((id) => !archivedProjects.has(id));
   const teamlessArchived = teamless.filter((id) => archivedProjects.has(id));
   const live = teamList.filter((team) => team.active && !team.project.chatArchived);
@@ -384,6 +405,7 @@ export function Sidebar({
     const unfolded = !!subs?.length && subOpen.has(t.taskId);
     const field = editingField(t, !!opts.needs);
     const pinned = isOverviewPinned(snapshot.settings, t.taskId);
+    const hiddenFromOverview = isOverviewHidden(snapshot.settings, t.taskId);
     const items = () => [
       ...agentMenuItems(t, {
         onRename: (f) => setEditing({ taskId: t.taskId, field: f, needs: !!opts.needs }),
@@ -391,11 +413,12 @@ export function Sidebar({
         onFork: canFork(snapshot, t) ? () => setForking(t) : undefined,
         onRemove: () => setRemoving(t),
         pinned,
+        hiddenFromOverview,
         onTogglePin: () => void toggleOverviewPin(snapshot, t.taskId).catch(() => {}),
       }),
       ...researchItems(t),
     ];
-    const cls = `agent-row status-${t.status}${t.taskId === focusId ? ' active' : ''}${pending.length ? ' needs' : ''}${opts.needs ? ' compact' : ''}${picked.has(t.taskId) ? ' picked' : ''}`;
+    const cls = `agent-row status-${t.status}${pending.length && !subs?.length && !opts.project && !field ? ' short-wait' : ''}${t.taskId === focusId ? ' active' : ''}${pending.length ? ' needs' : ''}${opts.needs ? ' compact' : ''}${picked.has(t.taskId) ? ' picked' : ''}`;
     const inner = (
       <>
         <Alias alias={t.alias} size="sm" slot="sidebar-avatar" />
@@ -636,7 +659,7 @@ export function Sidebar({
         {/* What each provider account has left (per machine): the account's, not any one agent's. */}
         {/* Monitors pinned here from their agents. */}
         <SidebarMonitors snapshot={snapshot} onOpenAgent={onSelect} />
-        <AccountLimits limits={snapshot.limits ?? {}} now={Date.now()} />
+        <AccountLimits limits={snapshot.limits ?? {}} settings={snapshot.settings} now={Date.now()} />
         {signedOut.length ? (
           // Only a CLI that is installed but signed out is flagged: its agents cannot run. A missing CLI
           // is a choice (one provider is enough), and voice says so where it is used.

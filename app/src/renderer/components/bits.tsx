@@ -397,8 +397,8 @@ export function SubtaskThread({
   );
 }
 
-/** Shared-folder metadata stays in the runtime; it is not a chat notice. */
-export function warningText(text: string): string {
+/** Shared-folder metadata stays in the runtime; it is not a chat notice (Deimos). Other warnings pass through. */
+export function warningText(text: string, _opts?: { maxNames?: number }): string {
   if (/^Shares a writable directory with .+ — edits are not isolated\.$/.test(text) || /^Uses its original directory, shared with .+ — not isolated\.$/.test(text)) return '';
   return text;
 }
