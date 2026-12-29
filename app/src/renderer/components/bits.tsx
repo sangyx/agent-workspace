@@ -136,7 +136,7 @@ type Named = { name: string; alias: string; taskId?: string; title?: string; nam
 /** What the agent is working on ("订单接口迁移"), or its alias while it has no label yet. */
 export function labelOf(t: Named): string {
   if (isMainAgent(t)) return tr('Coordinator');
-  const name = t.name.trim() && t.name !== t.alias ? t.name : t.alias;
+  const name = t.name?.trim() && t.name !== t.alias ? t.name : t.alias;
   // A stopgap label is the first message cut short ("读一下 README.md 和 …") until a model names the work:
   // the whole first line then, so a wider column shows more of it (it is cut by the width, not the text).
   if (t.nameSource !== 'user' && name.endsWith('…') && t.title) {
@@ -226,6 +226,11 @@ const ICONS = {
   // A monitor: a pulse line.
   pulse: 'M3 12h4l3-7 4 14 3-7h4',
   // A conversation: two speech bubbles, one answering the other.
+  // Floating picture-in-picture mini overview window.
+  pip: 'M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z M12 12h6v5h-6z',
+  // System notification bell & muted bell.
+  bell: 'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9 M13.73 21a2 2 0 0 1-3.46 0',
+  bellOff: 'M13.73 21a2 2 0 0 1-3.46 0 M18.63 13A17.89 17.89 0 0 1 18 8 M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14 M18 8a6 6 0 0 0-9.33-5 M1 1l22 22',
   wave: 'M3 10v4 M7 7v10 M12 3v18 M17 7v10 M21 10v4',
   ...WORKSPACE_ICONS,
   gear: WORKSPACE_ICONS.settings,

@@ -7,6 +7,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { fillSlots, IDLE_AFTER_MS, OVERVIEW_SLOTS, overviewCandidates, slotsFor, teams, recentConversationTeams, visibleOrder } from '../shared/agent-order';
 import { call, errorText } from './api';
 import { AgentCard } from './components/AgentCard';
+import type { ComponentProps } from 'react';
+
+/** A tile with its own recent activity (each conversation is loaded on its own, upstream v0.26.0). */
+function ActivityCard(props: Omit<ComponentProps<typeof AgentCard>, 'activity'>) {
+  const recent = useTaskActivity(props.task.taskId, 20);
+  return <AgentCard {...props} activity={recent.filter((x) => x.role !== 'system' && x.tool?.name !== 'ToolSearch').slice(-5)} />;
+}
 import { savePreview } from './preview-store';
 import { SideSlot } from './side-slot';
 import { Icon } from './components/bits';
@@ -20,7 +27,7 @@ import { Onboarding } from './components/Onboarding';
 import { Sidebar } from './components/Sidebar';
 import { VoiceDock } from './components/VoiceDock';
 import { setLanguage, t } from './i18n';
-import { useTick, useTranscripts, useWorkspace } from './state';
+import { useTaskActivity, useTaskTranscript, useTick, useWorkspace } from './state';
 import { useTeamExpansion } from './teams';
 import { pruneDrafts } from './drafts';
 import { ToolsOpenContext } from './components/Content';
@@ -130,7 +137,6 @@ export function App() {
   const [sideEl, setSideEl] = useState<HTMLDivElement | null>(null);
   const [voiceSlot, setVoiceSlot] = useState<HTMLSpanElement | null>(null);
   const snapshot = useWorkspace();
-  const { transcripts, load } = useTranscripts();
   // Merging tasks in a session map is gone (it could not be undone): earlier merges stop applying.
   useEffect(() => {
     for (const k of Object.keys(localStorage)) if (k.startsWith('amw.mapEdits.')) localStorage.removeItem(k);
@@ -229,15 +235,12 @@ export function App() {
 
   // The main agent opens in the same Focus view as any agent.
   const focusTask = snapshot?.tasks.find((t) => t.taskId === focusId) ?? (snapshot?.main?.taskId === focusId ? snapshot.main : undefined);
+  const focusTranscript = useTaskTranscript(focusTask?.taskId ?? null);
+  const mainTranscript = useTaskTranscript(snapshot?.main?.taskId ?? null);
   const chatId = focusTask?.taskId;
   useEffect(() => {
     if (chatId && !settingsOpen && !subView) lastChatId.current = chatId;
   }, [chatId, settingsOpen, subView]);
-  // Tiles show recent activity: transcripts are kept current for what is on screen (not every agent ever).
-  const taskIds = [...shownIds, ...(focusId ? [focusId] : []), ...(snapshot?.main ? [snapshot.main.taskId] : [])].join(',');
-  useEffect(() => {
-    for (const id of taskIds.split(',').filter(Boolean)) load(id);
-  }, [taskIds, load]);
   useEffect(() => {
     if (focusId && snapshot && !focusTask) setFocusId(null);
   }, [focusId, focusTask, snapshot]);
@@ -413,7 +416,7 @@ export function App() {
             onVoiceSlot={setVoiceSlot}
             snapshot={snapshot}
             task={focusTask}
-            transcript={transcripts[focusTask.taskId] ?? []}
+            transcript={focusTranscript}
             now={now}
             // An agent just made (a fork) may not be in the snapshot yet: opened once it is, not dropped.
             onOpen={(id) => (snapshot.tasks.some((x) => x.taskId === id) || snapshot.main?.taskId === id ? setFocusId(id) : setPendingFocus(id))}
@@ -507,12 +510,11 @@ export function App() {
                 onMouseLeave={() => setHovering(false)}
               >
                 {shown.map((t) => (
-                  <AgentCard
+                  <ActivityCard
                     key={t.taskId}
                     task={t}
                     project={snapshot.projects.find((p) => p.projectId === t.projectId)}
                     items={openItems.filter((a) => a.taskId === t.taskId)}
-                    activity={(transcripts[t.taskId] ?? []).filter((x) => x.role !== 'system' && x.tool?.name !== 'ToolSearch').slice(-5)}
                     connected={snapshot.connectedTaskIds.includes(t.taskId)}
                     tasks={snapshot.tasks}
                     flash={flash === t.taskId}
@@ -539,7 +541,7 @@ export function App() {
           </>
         )}
 
-        <VoiceDock snapshot={snapshot} voiceSlot={voiceSlot} focusedTaskId={settingsOpen ? null : focusTask ? focusId : selectedId} composeTo={!settingsOpen && !subView && focusTask ? focusTask.taskId : null} onDispatched={flashTile} onView={setFocusId} mainTranscript={snapshot.main ? (transcripts[snapshot.main.taskId] ?? []) : []} onSettings={() => { setSettingsSection('voice'); setSettingsOpen(true); }} />
+        <VoiceDock snapshot={snapshot} voiceSlot={voiceSlot} focusedTaskId={settingsOpen ? null : focusTask ? focusId : selectedId} composeTo={!settingsOpen && !subView && focusTask ? focusTask.taskId : null} onDispatched={flashTile} onView={setFocusId} mainTranscript={mainTranscript} onSettings={() => { setSettingsSection('voice'); setSettingsOpen(true); }} />
         </div>
         </SideSlot.Provider>
         {/* The agent view's preview and memory panels, full height on the right. */}

@@ -28,7 +28,15 @@ export function useTranscriptScroll(taskId: string, items: TranscriptItem[]) {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const observer = new ResizeObserver(keep);
+    // At most once a frame: no synchronous scrollHeight reflow on every resize while dragging (upstream v0.26.0).
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        keep();
+      });
+    });
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
     const follow = (event: Event) => {
@@ -40,6 +48,7 @@ export function useTranscriptScroll(taskId: string, items: TranscriptItem[]) {
     window.addEventListener('amw:transcript-leave-end', pause);
     window.addEventListener('amw:transcript-follow-end', follow);
     return () => {
+      if (frame) window.cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener('amw:transcript-leave-end', pause);
       window.removeEventListener('amw:transcript-follow-end', follow);

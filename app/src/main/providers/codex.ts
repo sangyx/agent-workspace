@@ -114,17 +114,30 @@ class AppServer {
 
   rpc(method: string, params: unknown, timeoutMs = 60_000): Promise<unknown> {
     const id = ++this.seq;
+    const start = Date.now();
+    // Record only stages and timings. Requests and responses can contain private conversations.
+    const trace = (outcome: string) => {
+      if (process.env.AMW_DEBUG_CODEX && /^(initialize|skills\/extraRoots\/set|thread\/(resume|turns\/list|read|fork))$/.test(method))
+        console.info('[codex]', method, outcome, Date.now() - start, 'ms');
+    };
+    trace('start');
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        trace('timeout');
         reject(new Error(`Codex timed out during ${method}.`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        timer,
+        resolve: (result) => { trace('ok'); resolve(result); },
+        reject: (error) => { trace('failed'); reject(error); },
+      });
       try {
         this.write({ id, method, params });
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
+        trace('write failed');
         reject(error as Error);
       }
     });
@@ -214,13 +227,39 @@ class AppServer {
       if (!p) return;
       this.pending.delete(id);
       clearTimeout(p.timer);
-      if (msg.error) p.reject(new Error(str(rec(msg.error).message) || 'Codex request failed.'));
+      if (msg.error) p.reject(Object.assign(new Error(str(rec(msg.error).message) || 'Codex request failed.'), { rpcCode: rec(msg.error).code }));
       else p.resolve(msg.result);
       return;
     }
     if (method && (typeof id === 'string' || typeof id === 'number')) this.onRequest(id, method, rec(msg.params));
     else if (method) this.onNotification(method, rec(msg.params));
   }
+}
+
+// Keep large histories out of the resume response. Fork pickers only need prompts.
+async function localTurns(server: AppServer, threadId: string, view: 'summary' | 'full'): Promise<unknown[]> {
+  const turns: unknown[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = rec(await server.rpc('thread/turns/list', {
+      threadId, cursor, itemsView: view, sortDirection: 'asc', limit: view === 'summary' ? 32 : 4,
+      ...(view === 'summary' ? { deferImages: true } : {}),
+    }).catch(async (error) => {
+      // Old CLIs without pagination. Never retry a timeout with an even larger response.
+      // Codex 0.162 answers an unknown method with -32600 "unknown variant" rather than -32601.
+      const unknown = [-32601, -32602].includes(error.rpcCode) || (error.rpcCode === -32600 && /unknown variant/i.test(error.message));
+      if (cursor || !unknown) throw error;
+      const { thread } = rec(await server.rpc('thread/read', { threadId, includeTurns: true }));
+      return { data: rec(thread).turns };
+    }));
+    if (!Array.isArray(page.data)) throw new Error('Codex did not return the conversation history.');
+    turns.push(...page.data);
+    cursor = str(page.nextCursor);
+    if (cursor && seen.has(cursor)) throw new Error('Codex repeated a history cursor.');
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return turns;
 }
 
 function itemEvents(value: unknown, history: boolean, completed: boolean, cwd: string): ProviderEvent[] {
@@ -596,8 +635,12 @@ export class CodexAdapter implements ProviderAdapter {
     const server = AppServer.spawn(host || existsSync(cwd) ? cwd : homedir(), host);
     try {
       await server.initialize();
-      const thread = rec(rec(await server.rpc('thread/read', { threadId: nativeSessionId, includeTurns: true })).thread);
-      const turns = Array.isArray(thread.turns) ? thread.turns : [];
+      // On a host, one read; here, the turns page by page (upstream), and the thread itself only for when it last changed.
+      // Locally the thread is read only for when it last changed: optional (an older CLI may not answer).
+      const thread = host
+        ? rec(rec(await server.rpc('thread/read', { threadId: nativeSessionId, includeTurns: true })).thread)
+        : rec(rec(await server.rpc('thread/read', { threadId: nativeSessionId, includeTurns: false }).catch(() => ({}))).thread);
+      const turns = host ? (Array.isArray(thread.turns) ? thread.turns : []) : await localTurns(server, nativeSessionId, 'full');
       const events = turns.flatMap((turn) => (Array.isArray(rec(turn).items) ? (rec(turn).items as unknown[]) : []).flatMap((item) => itemEvents(item, true, true, cwd)));
       const updated = typeof thread.updatedAt === 'number' ? thread.updatedAt * 1000 : Date.parse(str(thread.updatedAt));
       const first = events.find(event => event.type === 'transcriptItem');
@@ -616,6 +659,7 @@ export class CodexAdapter implements ProviderAdapter {
     const server = AppServer.spawn(host || existsSync(cwd) ? cwd : homedir(), host);
     try {
       await server.initialize();
+      if (!host) return codexForkPoints(await localTurns(server, nativeSessionId, 'summary'));
       const thread = rec(rec(await server.rpc('thread/read', { threadId: nativeSessionId, includeTurns: true })).thread);
       return codexForkPoints(Array.isArray(thread.turns) ? thread.turns : []);
     } finally {
@@ -760,7 +804,7 @@ class CodexSession implements ProviderSession {
       let resumed = !!resumeId;
       let result = rec(
         resumeId
-          ? await server.rpc('thread/resume', resume).catch(async (error: Error) => {
+          ? await server.rpc('thread/resume', { ...resume, ...(!this.args.host ? { excludeTurns: true } : {}) }).catch(async (error: Error) => {
               // A thread that never had a message has nothing saved (no rollout) to resume: start it afresh.
               if (!/no rollout found/i.test(error.message)) throw error;
               resumed = false;
@@ -774,6 +818,10 @@ class CodexSession implements ProviderSession {
       let thread = rec(result.thread);
       this.threadId = str(thread.id);
       if (!this.threadId) throw new Error('Codex did not return a thread id.');
+      if (resumed && !this.args.host && !(Array.isArray(thread.turns) && thread.turns.length)) {
+        // The history to show is extra: a CLI without these reads still resumes (its turns are simply not replayed).
+        thread.turns = await localTurns(server, this.threadId, 'full').catch(() => []);
+      }
       // If a managed daemon already held this thread without its research MCP server (e.g. resumed by an
       // older runtime or after a bridge drop), Codex rejoins the in-memory thread and ignores `config.mcp_servers`.
       // Verify the `research` MCP server is actually attached with tools; if not (and idle), unload & reload it.
@@ -803,7 +851,7 @@ class CodexSession implements ProviderSession {
       }
     } catch (error) {
       this.closePeerBridge();
-      server.kill();
+      await server.stop();
       if (this.server === server) this.server = undefined;
       throw error;
     }
@@ -1268,7 +1316,7 @@ class CodexSession implements ProviderSession {
     this.pendingSteers.clear();
     this.stopRemotePoll();
     this.closePeerBridge();
-    this.server?.kill();
+    await this.server?.stop();
   }
 
   private request(rpcId: string | number, method: string, p: Rec): void {

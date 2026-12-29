@@ -1,6 +1,6 @@
 {
   "name": "agent-workspace",
-  "version": "0.25.11",
+  "version": "0.26.0",
   "private": true,
   "description": "Run Claude Code and Codex agents in parallel from one meeting-style workspace, with a main agent and always-on voice.",
   "main": "out/main/index.cjs",
@@ -105,7 +105,8 @@
         "NSDownloadsFolderUsageDescription": "A coding agent you started in Agent Workspace is working with files in your Downloads folder.",
         "NSRemovableVolumesUsageDescription": "A coding agent you started in Agent Workspace is working with files on an external drive.",
         "NSNetworkVolumesUsageDescription": "A coding agent you started in Agent Workspace is working with files on a network drive.",
-        "LSApplicationCategoryType": "public.app-category.developer-tools"
+        "LSApplicationCategoryType": "public.app-category.developer-tools",
+        "NSUserNotificationAlertStyle": "banner"
       }
     },
     "dmg": {

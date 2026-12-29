@@ -34,14 +34,17 @@ import {
   type WebContents,
 } from "electron";
 import {
+  EVENT_APP_ACTION,
   EVENT_TRANSCRIPT,
   EVENT_THEME,
   EVENT_WORKSPACE,
   ipcSchemas,
+  type AppActionEvent,
   type IpcInput,
   type IpcChannel,
 } from "../shared/ipc";
 import { openableKind } from "../shared/preview";
+import { shouldSendSystemNotification } from "../shared/floating";
 import type {
   AgentProvider,
   CodingProvider,
@@ -206,6 +209,32 @@ export function createElectronWorkspaceHost(
       notification.on('click', () => win()?.show());
       notification.show();
     },
+    // Desktop banners when a turn finishes or an agent needs the user (upstream v0.26.0).
+    onFinishNotify: (info) => {
+      const zh = workspace.snapshot().settings.language === 'zh';
+      const suffix = info.failed ? (zh ? '出错停止' : 'stopped with an error') : info.kind === 'research' ? (zh ? '本轮已完成' : 'finished its turn') : zh ? '已完成' : 'finished';
+      void showSystemNotification({
+        title: `${info.title} · ${suffix}`,
+        subtitle: info.subtitle,
+        body: info.body.replace(/\s+/g, ' ').trim().slice(0, 200),
+        onClick: () => bringMainToFront(info.kind === 'research' ? { action: 'focus-research', researchId: info.id } : { action: 'focus-task', taskId: info.id }),
+      });
+    },
+    onAttentionNotify: (info) => {
+      const zh = workspace.snapshot().settings.language === 'zh';
+      const suffix =
+        info.kind === 'approval'
+          ? info.highRisk ? (zh ? '高风险待审批' : 'high-risk approval') : zh ? '等待审批' : 'needs approval'
+          : info.kind === 'signin' ? (zh ? '需要登录' : 'sign-in needed')
+          : info.kind === 'error' ? (zh ? '运行出错' : 'error')
+          : zh ? '等待回复' : 'needs reply';
+      void showSystemNotification({
+        title: `${info.title} · ${suffix}`,
+        subtitle: info.subtitle,
+        body: (info.headline || info.body).replace(/\s+/g, ' ').trim().slice(0, 200),
+        onClick: () => bringMainToFront({ action: 'focus-task', taskId: info.taskId }),
+      });
+    },
     ...options.workspaceOptions,
     log,
     demo: demoMode,
@@ -254,6 +283,56 @@ export function createElectronWorkspaceHost(
 
   const win = () =>
     typeof options.owner === "function" ? options.owner() : options.owner;
+  // Desktop notifications (upstream v0.26.0). Deimos has no floating window: its controls are no-ops.
+  const activeNotifications = new Set<Notification>();
+  let notificationBlocked = false;
+  let notificationLastError: string | undefined;
+  function bringMainToFront(action?: AppActionEvent): void {
+    const w = win();
+    if (!w || w.isDestroyed()) return;
+    if (w.isMinimized()) w.restore();
+    w.show();
+    if (process.platform === "darwin") app.focus({ steal: true });
+    w.focus();
+    if (action) options.sender()?.send(EVENT_APP_ACTION, action);
+  }
+  function showSystemNotification(opts: { title: string; subtitle?: string; body: string; silent?: boolean; force?: boolean; onClick?: () => void }): Promise<{ ok: boolean; blocked?: boolean; error?: string }> {
+    if (!Notification.isSupported()) return Promise.resolve({ ok: false, error: "Notifications are not supported on this system." });
+    if (!opts.force && !shouldSendSystemNotification(workspace.snapshot().settings, !!win()?.isFocused())) return Promise.resolve({ ok: false });
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (res: { ok: boolean; blocked?: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      const body = opts.body.replace(/\s+/g, " ").trim();
+      const n = new Notification({ title: opts.title, body: opts.subtitle ? (body ? `${opts.subtitle} — ${body}` : opts.subtitle) : body, silent: !!opts.silent });
+      // Kept referenced until dismissed or clicked, so its click handler is not collected.
+      activeNotifications.add(n);
+      const release = () => activeNotifications.delete(n);
+      n.once("show", () => {
+        notificationBlocked = false;
+        notificationLastError = undefined;
+        done({ ok: true });
+      });
+      n.once("close", release);
+      n.once("failed", (_e, error) => {
+        release();
+        notificationBlocked = true;
+        notificationLastError = error || "Notification blocked by system settings.";
+        done({ ok: false, blocked: true, error: notificationLastError });
+      });
+      n.once("click", () => {
+        release();
+        opts.onClick?.();
+      });
+      const timer = setTimeout(() => done({ ok: !notificationBlocked, blocked: notificationBlocked, error: notificationLastError }), 1200);
+      timer.unref?.();
+      n.show();
+    });
+  }
   const themeService = new ThemeService(
     dataDir,
     () => workspace.snapshot().settings.appearance,
@@ -469,6 +548,37 @@ export function createElectronWorkspaceHost(
         if (problem) throw new Error(problem);
       },
       'theme:reset': () => themeService.reset(),
+    // The floating status window is the standalone app's; Deimos shows the workspace in its own window.
+    "floating:toggle": () => ({ open: false }),
+    "floating:state": () => ({ open: false }),
+    "floating:resize": () => undefined,
+    "floating:widthDrag": () => null,
+    "floating:moveDrag": () => undefined,
+    "floating:hover": () => undefined,
+    "floating:focusMain": (i: { taskId?: string; researchId?: string; approvals?: boolean }) =>
+      bringMainToFront(i.taskId ? { action: "focus-task", taskId: i.taskId } : i.researchId ? { action: "focus-research", researchId: i.researchId, ...(i.approvals ? { approvals: true } : {}) } : undefined),
+    "notifications:test": (i: { silent?: boolean }) => {
+      const zh = workspace.snapshot().settings.language === "zh";
+      if (!workspace.snapshot().settings.notifications?.permissionPrompted) workspace.updateSettings({ notifications: { permissionPrompted: true } });
+      return showSystemNotification({
+        title: zh ? "Deimos · 测试通知" : "Deimos · Test notification",
+        body: zh ? "系统通知横幅工作正常，点击横幅可切回主窗口。" : "System notification banners are working. Click a banner to jump back to the workspace.",
+        silent: !!i.silent,
+        force: true,
+        onClick: () => bringMainToFront(),
+      });
+    },
+    "notifications:openSystemSettings": async () => {
+      try {
+        if (process.platform === "darwin") await shell.openExternal("x-apple.systempreferences:com.apple.Notifications-Settings.extension");
+        else if (process.platform === "win32") await shell.openExternal("ms-settings:notifications");
+        else return { ok: false };
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
+    },
+    "notifications:status": () => ({ supported: Notification.isSupported(), blocked: notificationBlocked, error: notificationLastError }),
     "workspace:snapshot": () => workspace.snapshot(),
     "briefing:dismiss": () => workspace.dismissBriefing(),
     "transcript:get": (i: { taskId: string }) => workspace.transcript(i.taskId),
