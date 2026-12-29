@@ -5200,7 +5200,8 @@ export class Workspace {
           : undefined;
       const slash = !!matchedCommand;
       const controlCommand = !!matchedCommand && matchedCommand.kind !== 'skill';
-      const sections = slash ? undefined : await this.opts.sessionContext?.load(task, this.contextProject(task), task === this.store.data.mainAgent ? 'ask' : this.permissionModeOf(task));
+      // No extra await without session context: the message is recorded as soon as before (callers that do not wait see it).
+      const sections = slash || !this.opts.sessionContext ? undefined : await this.opts.sessionContext.load(task, this.contextProject(task), task === this.store.data.mainAgent ? 'ask' : this.permissionModeOf(task));
       if (sections && (this.live.get(taskId) !== live || (this.interruptEpoch.get(taskId) || 0) !== epoch)) return { ok: false, taskId, cancelled: true };
       const baseline = live.supplied;
       const compactionAt = live.lastCompactionAt;
