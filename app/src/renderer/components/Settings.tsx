@@ -1503,7 +1503,7 @@ export const SETTINGS_TABS: Array<{ id: SettingsTabId; title: string; icon: impo
 const SECTIONS: Array<{ id: string; tab: SettingsTabId; title: string; keywords: string[] }> = [
   { id: 'language', tab: 'general', title: 'Language', keywords: ['English', '中文', 'locale'] },
   { id: 'sleep', tab: 'general', title: 'Sleep', keywords: ['Keep the computer awake while agents work', 'sleep', 'awake', 'caffeinate', 'lid'] },
-  { id: 'notifications', tab: 'general', title: 'Notifications & floating window', keywords: ['notifications', 'banner', 'popup', 'alert', 'toast', 'floating', 'mini', 'overview', 'always on top', 'HUD', '通知', '横幅', '提醒', '悬浮窗', '后台'] },
+  { id: 'notifications', tab: 'general', title: typeof window !== 'undefined' && window.amwHost ? 'Notifications' : 'Notifications & floating window', keywords: ['notifications', 'banner', 'popup', 'alert', 'toast', 'floating', 'mini', 'overview', 'always on top', 'HUD', '通知', '横幅', '提醒', '悬浮窗', '后台'] },
   { id: 'update', tab: 'general', title: 'Updates', keywords: ['update', 'version', 'Check for updates', 'Restart to update', 'release', 'upgrade'] },
   { id: 'guide', tab: 'general', title: 'Setup guide', keywords: ['guide', 'onboarding', 'first run', 'setup', 'Open the guide'] },
   { id: 'data', tab: 'general', title: 'Data', keywords: ['Workspace data is stored in', 'demo', 'folder'] },

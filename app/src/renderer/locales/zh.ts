@@ -2153,6 +2153,7 @@ export const zh: Record<string, string> = {
   'Will notify when turn finishes': '已设提醒：本轮完成后将弹系统通知',
   'Will notify when team finishes': '已设提醒：团队本轮完成后将弹系统通知',
   'Notifications & floating window': '通知与悬浮窗',
+  Notifications: '通知',
   'Enable floating status window': '启用悬浮状态窗',
   'compact always-on-top status card showing active and waiting agents': '常驻最前的紧凑小卡片，显示正在运行或等待处理的 Agent',
   'Hide floating window when main window is in front': '主窗口在前台时自动隐藏悬浮窗',
