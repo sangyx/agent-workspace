@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tidyAgentNotes } from '../shared/agent-notes';
 import type {
   AttentionItem,
   CoordinatorEntry,
@@ -181,7 +182,8 @@ export class JsonStore {
     if (!items) {
       const file = this.transcriptFile(taskId);
       const loaded = readJsonSafe<TranscriptItem[]>(file, () => []);
-      items = Array.isArray(loaded) ? loaded : [];
+      // Antigravity notes saved before they were tidied: one short line each.
+      items = (Array.isArray(loaded) ? loaded : []).map((item) => (item.role === 'assistant' && typeof item.text === 'string' && item.text.includes('<SYSTEM_MESSAGE>') ? { ...item, text: tidyAgentNotes(item.text) } : item));
       this.transcripts.set(taskId, items);
     }
     return items;

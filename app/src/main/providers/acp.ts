@@ -26,6 +26,7 @@ import { acpApprovalHeadline, acpBlockText, commandOf, readOnlyCommand, acpPlan,
 import type { ApprovalResponse, Delivery, ForkSessionOpts, HistoryImage, ImageInput, ProviderAdapter, ProviderEvent, ProviderSession, StartArgs } from './types';
 import { conversationCopy, COPY_NOTE, parseCopy, type SaidLine } from '../../shared/conversation-copy';
 import { cleanUserText } from './user-text';
+import { holdsAgentNote, tidyAgentNotes } from '../../shared/agent-notes';
 import { AcpSubtasks } from './subtasks';
 import { AntigravitySubagentWatcher, parseAntigravitySubagent } from './antigravity-subagent';
 
@@ -1019,7 +1020,7 @@ class AcpSession implements ProviderSession {
   private instructionsDue?: string;
   /** The slash commands the ACP agent last reported via `available_commands_update`. */
   private commands: SlashCommand[] = [];
-  private seg?: { role: 'assistant' | 'thought' | 'user'; id: string; text: string; messageId?: string; images?: HistoryImage[] };
+  private seg?: { role: 'assistant' | 'thought' | 'user'; id: string; text: string; messageId?: string; images?: HistoryImage[]; held?: boolean };
   private tools = new Map<string, AcpTool>();
   private declined = new Set<string>();
   private requests = new Map<string, PendingPermission>();
@@ -2091,7 +2092,14 @@ class AcpSession implements ProviderSession {
     if (!this.seg) this.seg = { role, id: `${role}-${messageId ?? randomUUID().slice(0, 12)}`, text: '', messageId };
     this.seg.text += text;
     if (image) (this.seg.images ??= []).push(image);
-    if (!this.replaying && role !== 'user') this.emit({ type: 'outputDelta', itemId: this.seg.id, role, delta: text });
+    if (!this.replaying && role !== 'user') {
+      // An Antigravity note: shown once the message is complete, as one short line (flush).
+      if (this.seg.held || (role === 'assistant' && holdsAgentNote(this.seg.text))) {
+        this.seg.held = true;
+        return;
+      }
+      this.emit({ type: 'outputDelta', itemId: this.seg.id, role, delta: text });
+    }
   }
 
   /** The message being streamed is complete (something else came, or the turn ended): its full text. */
@@ -2114,7 +2122,7 @@ class AcpSession implements ProviderSession {
       } else this.skipAck = this.replaying;
       return;
     }
-    const text = s.role === 'user' ? cleanUserText(s.text) : s.text;
+    const text = s.role === 'user' ? cleanUserText(s.text) : s.role === 'assistant' ? tidyAgentNotes(s.text) : s.text;
     if (this.replaying && s.role === 'user' && text.trim()) this.prompts.push({ messageId: s.messageId, text, index: this.said.length });
     if (this.replaying && s.role !== 'thought' && text.trim()) this.said.push({ role: s.role, text });
     else if (!this.replaying && s.role === 'assistant' && text.trim()) this.said.push({ role: 'assistant', text });
