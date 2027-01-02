@@ -49,6 +49,22 @@ export type RemoteReply =
 
 export type RemoteTaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'idle';
 
+/** How far back a conversation counts as recent for a phone. */
+export const PHONE_RECENT_DAYS = 3;
+
+/**
+ * The conversations a phone lists: those active in the last few days, and any that is working,
+ * waiting on the user or unread, however old. The rest stay on the computer, out of the phone's way.
+ */
+export function recentForPhone<T extends { id: string; status: RemoteTaskStatus; unread?: boolean; updatedAt: string }>(tasks: T[], attention: Array<{ taskId: string }>, now = Date.now()): T[] {
+  const asked = new Set(attention.map((a) => a.taskId));
+  const since = now - PHONE_RECENT_DAYS * 86_400_000;
+  return tasks.filter((t) => {
+    const at = Date.parse(t.updatedAt);
+    return t.status === 'working' || t.status === 'waiting' || !!t.unread || asked.has(t.id) || !(at < since);
+  });
+}
+
 /** The workspace as a phone sees it: progress, what waits on the user, and where a new task can go. */
 export interface RemoteState {
   at: string;

@@ -12,7 +12,7 @@ import { ACP_AGENTS } from '../shared/acp-agents';
 import type { AgentProvider } from '../shared/types';
 import { join } from 'node:path';
 import { encryptPush, type PushSubscriptionKeys } from '../main/web-push';
-import { importKey, open, REMOTE_PROTOCOL, seal, type RemoteAttention, type RemoteCall, type RemoteChatItem, type RemoteReply, type RemoteState, type RemoteTask, type RemoteTaskStatus } from '../shared/remote-protocol';
+import { importKey, open, recentForPhone, REMOTE_PROTOCOL, seal, type RemoteAttention, type RemoteCall, type RemoteChatItem, type RemoteReply, type RemoteState, type RemoteTask, type RemoteTaskStatus } from '../shared/remote-protocol';
 import type { RunPhase } from '../shared/research-health';
 import type { HostResearch } from './host';
 import type { Paths } from './research-runtime';
@@ -229,7 +229,7 @@ export class RemoteServer {
     for (const p of this.host.projectsHere()) if (!projects.has(p.id)) projects.set(p.id, { id: p.id, name: p.name, host: this.config?.host });
     const clis = this.clis();
     const host = this.config?.host ?? '';
-    return { at: new Date().toISOString(), host, version: this.config?.version ?? '', projects: [...projects.values()], tasks, attention, teams: [...teams.values()], providers: clis, machines: [{ id: host, name: host, online: true, clis }] };
+    return { at: new Date().toISOString(), host, version: this.config?.version ?? '', projects: [...projects.values()], tasks: recentForPhone(tasks, attention), attention, teams: [...teams.values()], providers: clis, machines: [{ id: host, name: host, online: true, clis }] };
   }
 
   private expand(dir: string): string {

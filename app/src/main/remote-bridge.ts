@@ -4,6 +4,7 @@
 import { acpAgent } from '../shared/acp-agents';
 import type { AgentProvider, AgentStatus, AttentionItem, Task, TranscriptItem, WorkspaceSnapshot } from '../shared/types';
 import type { RemoteAttention, RemoteChatItem, RemoteRequest, RemoteState, RemoteTask, RemoteTaskStatus } from '../shared/remote-protocol';
+import { recentForPhone } from '../shared/remote-protocol';
 import type { ResearchDoc } from '../shared/research';
 
 /** The part of the workspace a phone uses. */
@@ -113,13 +114,15 @@ export function remoteState(ws: RemoteWorkspace, host: string, version: string, 
   // Agents set aside, and those of archived projects, are out of the way here too.
   const archived = new Set(snap.projects.filter((p) => p.archived).map((p) => p.projectId));
   const visible = snap.tasks.filter((t) => !t.setAside && !archived.has(t.projectId));
+  const attention = snap.attention.filter((a) => a.state === 'open' && !a.delegatedTo && !a.geminiWeb && a.kind !== 'completion').map(remoteAttention);
   return {
     at: new Date().toISOString(),
     host,
     version,
     projects: snap.projects.filter((p) => !p.archived).map((p) => ({ id: p.projectId, name: p.name, ...(p.host ? { host: p.host } : {}) })),
-    tasks: visible.map(task),
-    attention: snap.attention.filter((a) => a.state === 'open' && !a.delegatedTo && !a.geminiWeb && a.kind !== 'completion').map(remoteAttention),
+    // Only recent conversations (and any that needs the user): a phone's list stays short.
+    tasks: recentForPhone(visible.map(task), attention),
+    attention,
     teams,
     providers: snap.capabilities.filter((c) => c.available && c.createSession && c.provider !== 'mock').map((c) => ({ id: c.provider, name: c.provider })),
     machines: [
