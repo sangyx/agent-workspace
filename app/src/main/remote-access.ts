@@ -8,6 +8,10 @@ import { remoteChat, remoteState, runRemote, type RemoteWorkspace } from './remo
 import { encryptPush, type PushSubscriptionKeys } from './web-push';
 import { finishNotice, type PhoneNotice } from './phone-notice';
 import { importKey, newKey, open, pairingUrl, PHONE_URL, RELAY_URL, REMOTE_PROTOCOL, seal, type RemoteCall, type RemoteReply } from '../shared/remote-protocol';
+
+/** How often the relay link is checked, and how long it may stay silent before it is made again. */
+export const RELAY_BEAT_MS = 30_000;
+export const RELAY_DEAD_MS = 75_000;
 import type { AttentionItem, Task, TranscriptItem, WorkspaceSnapshot } from '../shared/types';
 
 interface PairedPhone {
@@ -74,6 +78,10 @@ export class RemoteAccess {
   private watching = new Map<string, string>();
   private retry = 0;
   private timer?: NodeJS.Timeout;
+  /** The link's liveness: when the relay was last heard from, and the check that drops a link gone silent (a Mac that slept). */
+  private heard = 0;
+  private beat?: NodeJS.Timeout;
+  private beatAt = 0;
   private stateTimer?: NodeJS.Timeout;
   private cacheTimer?: NodeJS.Timeout;
   private chatTimers = new Map<string, NodeJS.Timeout>();
@@ -232,7 +240,10 @@ export class RemoteAccess {
       return this.again();
     }
     this.ws = ws;
+    this.heard = Date.now();
+    this.watchLink();
     ws.addEventListener('open', () => {
+      this.heard = Date.now();
       this.connected = true;
       this.retry = 0;
       this.problem = undefined;
@@ -242,7 +253,7 @@ export class RemoteAccess {
       clearTimeout(this.cacheTimer);
       this.cacheTimer = setTimeout(() => void this.cache(), 3000);
     });
-    ws.addEventListener('message', (e) => void this.fromRelay(String(e.data)).catch((err) => this.opts.log?.('remote access: message', err)));
+    ws.addEventListener('message', (e) => void ((this.heard = Date.now()), this.fromRelay(String(e.data))).catch((err) => this.opts.log?.('remote access: message', err)));
     ws.addEventListener('close', () => {
       if (this.ws !== ws) return;
       this.ws = null;
@@ -257,6 +268,51 @@ export class RemoteAccess {
     });
   }
 
+  /**
+   * A link can die without a close event (the computer slept, the network changed): it then looks connected,
+   * and what is sent to phones is lost. Every RELAY_BEAT_MS it asks the relay something small; silent for
+   * RELAY_DEAD_MS, no longer open, or this check itself late (the computer slept), it is dropped and made again.
+   */
+  private watchLink(): void {
+    clearInterval(this.beat);
+    this.beatAt = Date.now();
+    this.beat = setInterval(() => {
+      const ws = this.ws;
+      const now = Date.now();
+      const slept = now - this.beatAt > RELAY_BEAT_MS * 3;
+      this.beatAt = now;
+      if (!ws) return void clearInterval(this.beat);
+      const open = ws.readyState === WebSocket.OPEN;
+      const waiting = ws.readyState === WebSocket.CONNECTING;
+      if (slept || (!open && !waiting) || now - this.heard > RELAY_DEAD_MS) return this.drop();
+      if (open && now - this.heard > RELAY_BEAT_MS * 0.8) {
+        try {
+          ws.send(JSON.stringify({ t: 'devices' }));
+        } catch {
+          this.drop();
+        }
+      }
+    }, RELAY_BEAT_MS);
+    this.beat.unref?.();
+  }
+
+  /** Lets a silent link go and makes a new one at once. */
+  private drop(): void {
+    clearInterval(this.beat);
+    const ws = this.ws;
+    this.ws = null;
+    this.connected = false;
+    this.online.clear();
+    this.opts.onStatus?.();
+    try {
+      ws?.close();
+    } catch {
+      /* already gone */
+    }
+    this.retry = 0;
+    if (this.saved.enabled && !this.stopped) this.connect();
+  }
+
   private again(): void {
     if (this.stopped || !this.saved.enabled) return;
     const ms = Math.min(60_000, 1000 * 2 ** Math.min(this.retry++, 6));
@@ -265,6 +321,7 @@ export class RemoteAccess {
 
   private disconnect(): void {
     clearTimeout(this.timer);
+    clearInterval(this.beat);
     const ws = this.ws;
     this.ws = null;
     this.connected = false;
