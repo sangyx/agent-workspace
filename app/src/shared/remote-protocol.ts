@@ -50,7 +50,7 @@ export type RemoteReply =
 export type RemoteTaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'idle';
 
 /** How far back a conversation counts as recent for a phone. */
-export const PHONE_RECENT_DAYS = 3;
+export const PHONE_RECENT_DAYS = 7;
 
 /**
  * The conversations a phone lists: those active in the last few days, and any that is working,
