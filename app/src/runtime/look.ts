@@ -37,6 +37,9 @@ function readTail(file: string, bytes: number): string {
   }
 }
 
+/** How long an ACP run is quiet after its model's last step before its turn is taken as over (as the app does). */
+export const ACP_SETTLE_MS = 20_000;
+
 const pidAlive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -71,7 +74,16 @@ export function lookAtRun(dir: string, protocol: RunProtocol, now = Date.now()):
   let phase: RunPhase = out.trim() ? 'working' : 'idle';
   let text: string | undefined;
   let requestKey: string | undefined;
+  // ACP: the kind of the last update (an Antigravity prompt can stay open for hours while it waits on background work).
+  let lastUpdate = '';
   for (const line of out.split('\n')) {
+    if (protocol === 'acp' && line.includes('"session/update"')) {
+      try {
+        lastUpdate = String(JSON.parse(line)?.params?.update?.sessionUpdate ?? '');
+      } catch {
+        /* a partial line */
+      }
+    }
     const ev = line.trim() ? readLine(protocol, line) : undefined;
     if (!ev) continue;
     if (ev.kind === 'activity') (phase = 'working'), (text = undefined);
@@ -79,6 +91,9 @@ export function lookAtRun(dir: string, protocol: RunProtocol, now = Date.now()):
     else if (ev.kind === 'blocked') (phase = 'blocked'), (text = ev.what);
     else if (ev.kind === 'done') (phase = ev.ok ? 'idle' : 'failed'), (text = ev.ok ? undefined : ev.text);
   }
+  // Its model finished a step and it has been quiet since: it only waits (on a command, a schedule), its turn is over.
+  const outAt = mtime('out');
+  if (phase === 'working' && protocol === 'acp' && lastUpdate === 'usage_update' && outAt && now - outAt >= ACP_SETTLE_MS) phase = 'idle';
   const errTail = readTail(join(dir, 'err'), 2048).trim().split('\n').slice(-6).join('\n') || undefined;
   return { exit, phase, text, requestKey, lastOutputAt: mtime('out') || now, running, appNear: now - mtime('alive') < APP_NEAR_MS, errTail };
 }

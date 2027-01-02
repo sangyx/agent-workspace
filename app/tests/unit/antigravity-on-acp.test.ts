@@ -89,6 +89,22 @@ it('sends a message at once when the agent only waits on background work, and ke
   await until(() => completed().length === before + 2);
 });
 
+it('ends a turn that only waits on background work once the agent is quiet, with no message needed', async () => {
+  // Otherwise the turn (and the phone's finished notice) would end only when the user sends the next message.
+  const adapter = new AcpAdapter(antigravity, { command: ['node', FAKE], handoverMs: 150, settleMs: 300 });
+  const cwd = mkdtempSync(join(tmpdir(), 'amw-agy-acp-work-'));
+  const events: ProviderEvent[] = [];
+  const s = adapter.createSession({ cwd, title: 'settle', permissionMode: 'auto' }, (e) => events.push(e));
+  open.push(s);
+  await s.start();
+  await s.send('agy-wait: start the cache job');
+  await until(() => events.some((e) => e.type === 'turnCompleted'));
+  expect(events.filter((e) => e.type === 'turnCompleted').map((e) => e.type === 'turnCompleted' && e.status)).toEqual(['completed']);
+  expect(logged().filter((m) => m.method === 'session/prompt')).toHaveLength(1);
+  // The next message starts a turn of its own.
+  expect(await s.send('hello there')).toBe('turn');
+});
+
 it.runIf(process.platform !== 'win32')('takes up its CLI left running on a host without reloading the session, and a message reaches that same CLI', async () => {
   const { spawn } = await import('node:child_process');
   const { peekRun, stopRun } = await import('../../src/main/util/detached');

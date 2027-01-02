@@ -236,6 +236,8 @@ export interface AcpAdapterOptions {
   idleMs?: number;
   /** How long Antigravity is quiet after a model step before a kept message is sent as the next prompt (4 s by default). */
   handoverMs?: number;
+  /** Antigravity, nothing kept: how long after its model's last step a quiet turn is taken as ended (settled). */
+  settleMs?: number;
   /** How long reopening a saved conversation may take (default three minutes). */
   openMs?: number;
 }
@@ -1520,6 +1522,7 @@ class AcpSession implements ProviderSession {
     this.retried = false;
     this.emit({ type: 'turnStarted' });
     this.startWatch();
+    this.armHandover();
     const said = blocks.filter((b) => b.type === 'text').map((b) => str(b.text)).join('\n').trim();
     if (said) this.said.push({ role: 'user', text: said });
     // A slash command must be the whole prompt for the agent to run it; first-prompt instructions wait.
@@ -1539,14 +1542,17 @@ class AcpSession implements ProviderSession {
    * schedule of its own. That can be hours, and a message kept for the turn's end would wait as long. A new
    * prompt loses nothing there: it ends the open one normally, what runs keeps running, and the agent goes back
    * to its work when it is told. So once its model has finished a step and it has gone quiet, the turn is
-   * ended here and what was kept goes as the next prompt.
+   * ended here and what was kept goes as the next prompt. With nothing kept it ends too, after a longer quiet
+   * (settled): otherwise the turn looks under way for hours, and its end (with the phone's notice) comes only
+   * when the user sends the next message. What the agent does later on its own is a turn of its own.
    */
   private armHandover(): void {
     if (this.provider !== 'antigravity' || this.handoverTimer) return;
     this.handoverTimer = setInterval(() => {
-      if (!this.working || this.background || !this.queue.length || this.closed) return this.disarmHandover();
+      if (!this.working || this.background || this.closed) return this.disarmHandover();
       if (this.requests.size || this.interruptRequested) return;
-      if (this.lastUpdateKind !== 'usage_update' || Date.now() - this.lastUpdateAt < (this.adapter.opts.handoverMs ?? 4000)) return;
+      const quiet = this.queue.length ? (this.adapter.opts.handoverMs ?? 4000) : (this.adapter.opts.settleMs ?? 20_000);
+      if (this.lastUpdateKind !== 'usage_update' || Date.now() - this.lastUpdateAt < quiet) return;
       this.finishTurn({ stopReason: 'end_turn' });
     }, 500);
   }
