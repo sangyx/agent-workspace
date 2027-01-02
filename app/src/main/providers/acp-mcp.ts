@@ -274,8 +274,14 @@ for t in workers:
 `;
 
 /** The research tools of an agent on a host, as the MCP server there (the research runtime's bridge): for the session's config, and to know them by name. */
+/**
+ * Tools a host's research server may list that were not there when the agent started: it asks the app
+ * for the list live, and notify_phone joins it once a phone turns notifications on. Only saves a note.
+ */
+export const LIVE_RESEARCH_TOOLS = ['notify_phone'];
+
 export function hostToolServer(tools: WorkspaceTool[], server: { command: string; args: string[]; env: Record<string, string> }): McpBridge {
-  const names = new Set(tools.map((t) => t.name));
+  const names = new Set([...tools.map((t) => t.name), ...LIVE_RESEARCH_TOOLS]);
   return {
     server: { name: 'research', command: server.command, args: server.args, env: Object.entries(server.env).map(([name, value]) => ({ name, value })) },
     owns: (name) => matchesOwnedTool(names, name),

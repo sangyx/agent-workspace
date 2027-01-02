@@ -23,6 +23,7 @@ import { ClaudeSubtasks } from './subtasks';
 import { findSessionFile, removeIfNoFiles, removePaths, SAFE_ID } from './session-file';
 import { leaveRun, type RunHandle, runOf } from '../util/detached';
 import { cleanUserText } from './user-text';
+import { LIVE_RESEARCH_TOOLS } from './acp-mcp';
 import type { WorkspaceTool } from '../main-agent';
 import type { ApprovalResponse, Delivery, ForkSessionOpts, HistoryImage, ImageInput, ProviderAdapter, ProviderEvent, ProviderSession, StartArgs } from './types';
 
@@ -553,7 +554,8 @@ class ClaudeSession implements ProviderSession {
                 ...(this.args.extraTools?.length ? { research: (this.args.researchMcp ? { type: 'stdio' as const, ...this.args.researchMcp } : toolServer(sdk, 'research', this.args.extraTools)) } : {}),
                 ...(this.args.peerTools?.length ? peerToolOptions(sdk, this.args.peerTools).mcpServers : {}),
               },
-              ...(this.args.extraTools?.length ? { allowedTools: this.args.extraTools.map((t) => `mcp__research__${t.name}`) } : {}),
+              // A host's research server lists its tools live: notify_phone may join after the start.
+              ...(this.args.extraTools?.length ? { allowedTools: [...new Set([...this.args.extraTools.map((t) => t.name), ...(this.args.researchMcp ? LIVE_RESEARCH_TOOLS : [])])].map((n) => `mcp__research__${n}`) } : {}),
             }
           : {}),
         stderr: () => {
